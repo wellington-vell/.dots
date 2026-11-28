@@ -7,7 +7,6 @@
       # the usual cause of random stutter. Force the GPU paths on.
       preferences = {
         "gfx.webrender.all" = true;
-        "widget.dmabuf.force-enabled" = true;
         "media.ffmpeg.vaapi.enabled" = true;
         "media.hardware-video-decoding.force-enabled" = true;
         "media.rdd-ffmpeg.enabled" = true;
