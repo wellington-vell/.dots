@@ -31,7 +31,6 @@
       libreoffice
       toolchains
       agents
-      claude-desktop
       playwright
       phonebridge
       android

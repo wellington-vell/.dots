@@ -11,10 +11,6 @@
   };
   inputs.flake-parts.url = "github:hercules-ci/flake-parts";
   inputs.import-tree.url = "github:denful/import-tree";
-  inputs.claude-desktop = {
-    url = "github:aaddrick/claude-desktop-debian";
-    inputs.nixpkgs.follows = "nixpkgs";
-  };
   inputs.phonebridge = {
     url = "github:wellington-vell/phonebridge";
     inputs.nixpkgs.follows = "nixpkgs";
