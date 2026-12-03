@@ -10,6 +10,7 @@
         builtins.elem name [
           "cursor"
           "discord"
+          "docker-sbx"
           "nvidia-settings"
           "nvidia-x11"
           "obsidian"

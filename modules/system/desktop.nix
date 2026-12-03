@@ -27,6 +27,7 @@
       vscode
       cursor
       lazydocker
+      sbx
       vlc
       libreoffice
       toolchains
