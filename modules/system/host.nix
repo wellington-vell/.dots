@@ -12,7 +12,7 @@
             type = lib.types.str;
             default = "preferred";
             description = ''
-              Resolution for SDDM xrandr, or "preferred" for Hyprland auto mode.
+              Resolution for Hyprland. "preferred" lets Hyprland pick the mode.
               When not "preferred", Hyprland uses the same string as mode.
             '';
           };
@@ -29,7 +29,7 @@
           primary = lib.mkOption {
             type = lib.types.bool;
             default = false;
-            description = "Mark as primary for SDDM xrandr.";
+            description = "Mark as primary (Hyprland / greeter layout).";
           };
           defaultWorkspace = lib.mkOption {
             type = lib.types.nullOr lib.types.ints.positive;
@@ -49,7 +49,7 @@
         monitors = lib.mkOption {
           type = lib.types.listOf monitorType;
           default = [ ];
-          description = "Per-host monitor layout for Hyprland and SDDM. Empty = auto.";
+          description = "Per-host monitor layout for Hyprland and the greeter. Empty = auto.";
         };
 
         dotsPath = lib.mkOption {
@@ -77,7 +77,7 @@
           };
           fileManager = lib.mkOption {
             type = lib.types.str;
-            default = "nautilus";
+            default = "luciole";
             description = "Default file manager for Hyprland binds.";
           };
           browser = lib.mkOption {

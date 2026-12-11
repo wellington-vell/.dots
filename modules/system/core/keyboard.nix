@@ -1,15 +1,13 @@
 {
   flake.modules.nixos.base = {
-    # Console TTYs (getty). SDDM's X11 greeter ignores these LEDs and needs
-    # services.displayManager.sddm.autoNumlock instead.
+    # Console TTYs (getty). The Noctalia greeter sets Num Lock via
+    # services.displayManager.noctalia-greeter.settings.keyboard.numlock.
     systemd.services.numlock = {
       description = "Turn on NumLock at boot";
       wantedBy = [ "multi-user.target" ];
       serviceConfig.Type = "oneshot";
       script = "for tty in /dev/tty{1..6}; do setleds -D +num < \"$tty\" || true; done";
     };
-
-    services.displayManager.sddm.autoNumlock = true;
 
     # Solid Gear Diamond 60 (SEMICO 1a2c:97f5). Its firmware Fn layer sends
     # empty reports for the four arrow-legend keys and never exposes Fn to the

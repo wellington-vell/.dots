@@ -25,6 +25,9 @@
     url = "github:noctalia-dev/official-plugins";
     flake = false;
   };
+  # No `follows`: overriding nixpkgs misses noctalia.cachix.org for Luciole.
+  inputs.luciole.url = "github:noctalia-dev/luciole/cachix";
+  inputs.noctalia-greeter.url = "github:noctalia-dev/noctalia-greeter/cachix";
   inputs.identity = {
     url = "path:/home/well/.secrets";
     flake = false;

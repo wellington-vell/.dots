@@ -42,11 +42,10 @@
     {
       services.gnome.gnome-keyring.enable = true;
 
-      # Unlock via PAM at graphical login (SDDM)
+      # Unlock via PAM at graphical login (greetd / Noctalia greeter)
       security.pam.services = {
         login.enableGnomeKeyring = true;
-        sddm.enableGnomeKeyring = true;
-        sddm-autologin.enableGnomeKeyring = true;
+        greetd.enableGnomeKeyring = true;
       };
 
       environment.systemPackages = with pkgs; [
