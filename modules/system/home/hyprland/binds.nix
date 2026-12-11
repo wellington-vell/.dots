@@ -15,7 +15,7 @@
         -- Keybindings --
         local mainMod = "SUPER"
 
-        hl.bind(mainMod .. " + Return", hl.dsp.exec_cmd(terminal))
+        hl.bind(mainMod .. " + Return", hl.dsp.exec_cmd(terminal .. " -e tmux"))
         hl.bind(mainMod .. " + W", hl.dsp.window.close())
 
         local function send_shortcut_once(mods, key)
@@ -85,7 +85,7 @@
         hl.bind(mainMod .. " + SHIFT + period",  hl.dsp.layout("colresize +conf"))
         hl.bind(mainMod .. " + SHIFT + comma",   hl.dsp.layout("colresize -conf"))
 
-        hl.bind(mainMod .. " + ALT + Return", hl.dsp.exec_cmd(terminal .. " -e tmux"))
+        hl.bind(mainMod .. " + ALT + Return", hl.dsp.exec_cmd(terminal))
         hl.bind(mainMod .. " + SHIFT + B",    hl.dsp.exec_cmd(browser))
         hl.bind(mainMod .. " + SHIFT + D",    hl.dsp.exec_cmd(terminal .. " -e lazydocker"))
         hl.bind(mainMod .. " + SHIFT + N",    hl.dsp.exec_cmd(terminal .. " -e nvim"))

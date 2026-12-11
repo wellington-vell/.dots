@@ -18,4 +18,14 @@
     "command": "-editor.action.inlineDiffs.acceptPartialEdit",
     "when": "editorTextFocus && inlineDiffs.activeEditorWithDiffs",
   },
+  {
+    "key": "alt+1",
+    "command": "workbench.action.terminal.toggleTerminal",
+    "when": "terminal.active",
+  },
+  {
+    "key": "ctrl+`",
+    "command": "-workbench.action.terminal.toggleTerminal",
+    "when": "terminal.active",
+  },
 ]

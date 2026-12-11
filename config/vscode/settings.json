@@ -68,4 +68,5 @@
   // Nix pins extension versions; marketplace updates leave duplicate copies.
   "extensions.autoUpdate": "off",
   "extensions.autoCheckUpdates": false,
+  "chat.viewSessions.orientation": "stacked",
 }
