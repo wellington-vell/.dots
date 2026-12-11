@@ -30,7 +30,23 @@
             "separator",
             "os",
             "host",
-            "kernel",
+            {
+              "type": "kernel",
+              "key": "Kernel"
+            },
+            {
+              "type": "gpu",
+              "key": "GPU",
+              "hideType": "integrated",
+              "driverSpecific": true,
+              "format": "{vendor} {name}"
+            },
+            {
+              "type": "gpu",
+              "key": "GPU Driver",
+              "hideType": "integrated",
+              "format": "{driver}"
+            },
             "uptime",
             "shell",
             "display",
@@ -48,7 +64,6 @@
             "locale",
             "break",
             "packages",
-            "gpu",
             "disk",
             "battery",
             "swap",
@@ -83,7 +98,23 @@
             "separator",
             "os",
             "host",
-            "kernel",
+            {
+              "type": "kernel",
+              "key": "Kernel"
+            },
+            {
+              "type": "gpu",
+              "key": "GPU",
+              "hideType": "integrated",
+              "driverSpecific": true,
+              "format": "{vendor} {name}"
+            },
+            {
+              "type": "gpu",
+              "key": "GPU Driver",
+              "hideType": "integrated",
+              "format": "{driver}"
+            },
             "uptime",
             "shell",
             "display",
@@ -101,7 +132,6 @@
             "locale",
             "break",
             "packages",
-            "gpu",
             "disk",
             "battery",
             "swap",
