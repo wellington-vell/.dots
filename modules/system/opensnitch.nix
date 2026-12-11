@@ -11,7 +11,20 @@
         settings.DefaultAction = "allow";
       };
 
-      # GUI (tray + rules editor). Launch from the launcher; it ships a desktop entry.
+      # GUI (tray + rules editor). Starts with the graphical session so prompts
+      # appear without launching it by hand.
       environment.systemPackages = [ pkgs.opensnitch-ui ];
+
+      systemd.user.services.opensnitch-ui = {
+        description = "OpenSnitch UI";
+        wantedBy = [ "graphical-session.target" ];
+        after = [ "graphical-session.target" ];
+        partOf = [ "graphical-session.target" ];
+        serviceConfig = {
+          ExecStart = "${pkgs.opensnitch-ui}/bin/opensnitch-ui";
+          Restart = "on-failure";
+          RestartSec = "5s";
+        };
+      };
     };
 }
