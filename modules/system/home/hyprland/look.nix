@@ -82,8 +82,12 @@
       -- Misc --
       hl.config({
           misc = {
-              force_default_wallpaper = -1,
-              disable_hyprland_logo   = false,
+              -- Noctalia draws the wallpaper; don't flash Hyprland's built-in
+              -- anime wallpaper/logo while it starts. Plain black until then.
+              force_default_wallpaper = 0,
+              disable_hyprland_logo   = true,
+              disable_splash_rendering = true,
+              background_color        = "rgb(000000)",
           },
       })
     '';

@@ -1,5 +1,4 @@
 {
-  self,
   inputs,
   ...
 }:
@@ -22,6 +21,27 @@
       # Wayland greetd session; Hyprland does not need an X11 display manager.
       services.xserver.enable = false;
 
+      # Smooth greeter -> Hyprland handoff: keep tty1 blank while the greeter
+      # compositor exits and Hyprland takes over the display. Without this the
+      # VT briefly shows kernel/systemd messages, greeter logs and a cursor.
+      boot.consoleLogLevel = 3;
+      boot.initrd.verbose = false;
+      boot.kernelParams = [
+        "quiet"
+        "udev.log_level=3"
+        "rd.udev.log_level=3"
+        "systemd.show_status=auto"
+        "vt.global_cursor_default=0"
+      ];
+
+      # Same command the noctalia-greeter module sets (mkDefault), but with
+      # the greeter's stdout/stderr going to the journal instead of tty1.
+      services.greetd.settings.default_session.command =
+        "${lib.getExe' pkgs.systemd "systemd-cat"} -t noctalia-greeter "
+        + "${lib.getExe' pkgs.coreutils "env"} "
+        + "XDG_DATA_DIRS=${config.services.displayManager.sessionData.desktops}/share "
+        + "${config.services.displayManager.noctalia-greeter.package}/bin/noctalia-greeter-session --";
+
       users.users.greeter.extraGroups = [
         "video"
         "render"
@@ -35,11 +55,10 @@
           session.default = "Hyprland";
           user.default = "well";
           appearance = {
+            # Wallpaper comes from Noctalia's greeter sync (shell.nix auto_sync)
+            # so the greeter shows the same wallpaper the desktop opens on.
+            # A declared [appearance.wallpaper] here would override it.
             scheme = "Synced";
-            wallpaper = {
-              path = "${self}/assets/wallpapers/nix-wallpaper-moonscape.png";
-              fill_mode = "crop";
-            };
           };
           keyboard = {
             layout = "us";
