@@ -18,6 +18,26 @@
         "type": "github"
       }
     },
+    "hjem": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797214812,
+        "narHash": "sha256-Np6rVRWsKrhy4C3B97fC1Ru7dQ7I7QHRWbiB+uVxj60=",
+        "owner": "feel-co",
+        "repo": "hjem",
+        "rev": "c16b1c02a27e93e6102c2b4814c521bc5127c652",
+        "type": "github"
+      },
+      "original": {
+        "owner": "feel-co",
+        "repo": "hjem",
+        "type": "github"
+      }
+    },
     "identity": {
       "flake": false,
       "locked": {
@@ -265,6 +285,7 @@
     "root": {
       "inputs": {
         "flake-parts": "flake-parts",
+        "hjem": "hjem",
         "identity": "identity",
         "import-tree": "import-tree",
         "luciole": "luciole",

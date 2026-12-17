@@ -273,15 +273,6 @@
         ];
       };
 
-      qt6ctConfFor =
-        home:
-        pkgs.writeText "qt6ct.conf" ''
-          [Appearance]
-          custom_palette=true
-          color_scheme_path=${home}/.config/qt6ct/colors/noctalia.conf
-          style=Fusion
-        '';
-
       # Minimal placeholders so first login before a template resolve is safe.
       hyprNoctaliaSeed = pkgs.writeText "noctalia.lua" ''
         -- Seeded until Noctalia's hyprland template overwrites this file.
@@ -367,9 +358,23 @@
         pkgs.kdePackages.qt6ct
       ];
 
-      # Writable theme targets + qt6ct pointing at Noctalia's generated scheme.
-      # Do not manage gtk.css / qt colors — Noctalia's apply hooks own those.
-      # (Activation PATH has no sed — bake home into qt6ct.conf at eval time.)
+      # qt6ct pointing at Noctalia's generated scheme.
+      hjem.extraModules = [
+        (
+          { config, ... }:
+          {
+            xdg.config.files."qt6ct/qt6ct.conf".text = ''
+              [Appearance]
+              custom_palette=true
+              color_scheme_path=${config.xdg.config.directory}/qt6ct/colors/noctalia.conf
+              style=Fusion
+            '';
+          }
+        )
+      ];
+
+      # Writable theme targets — Noctalia's apply hooks overwrite these at runtime.
+      # Do not manage gtk.css / qt colors / noctalia.lua via hjem.
       system.activationScripts.noctaliaTheming = lib.stringAfter [ "users" ] (
         lib.concatMapStrings (
           home:
@@ -394,8 +399,6 @@
               cp ${ghosttyThemeSeed} ${h}/.config/ghostty/themes/noctalia
               chmod u+w ${h}/.config/ghostty/themes/noctalia
             fi
-
-            ln -sfn ${qt6ctConfFor home} ${h}/.config/qt6ct/qt6ct.conf
 
             # Editors use Bearded Theme now — drop the old Noctalia sideload so
             # VS Code falls back to the Nix-provided BeardedBear theme.

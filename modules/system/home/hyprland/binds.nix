@@ -85,10 +85,11 @@
         hl.bind(mainMod .. " + SHIFT + period",  hl.dsp.layout("colresize +conf"))
         hl.bind(mainMod .. " + SHIFT + comma",   hl.dsp.layout("colresize -conf"))
 
-        hl.bind(mainMod .. " + ALT + Return", hl.dsp.exec_cmd(terminal))
-        hl.bind(mainMod .. " + SHIFT + B",    hl.dsp.exec_cmd(browser))
-        hl.bind(mainMod .. " + SHIFT + D",    hl.dsp.exec_cmd(terminal .. " -e lazydocker"))
-        hl.bind(mainMod .. " + SHIFT + N",    hl.dsp.exec_cmd(terminal .. " -e nvim"))
+        hl.bind(mainMod .. " + ALT + Return",   hl.dsp.exec_cmd(terminal))
+        hl.bind(mainMod .. " + SHIFT + Return", hl.dsp.exec_cmd(terminal))
+        hl.bind(mainMod .. " + SHIFT + B",      hl.dsp.exec_cmd(browser))
+        hl.bind(mainMod .. " + SHIFT + D",      hl.dsp.exec_cmd(terminal .. " -e lazydocker"))
+        hl.bind(mainMod .. " + SHIFT + N",      hl.dsp.exec_cmd(terminal .. " -e nvim"))
 
         hl.bind(mainMod .. " + Print", hl.dsp.exec_cmd("pkill hyprpicker || hyprpicker -a"))
 

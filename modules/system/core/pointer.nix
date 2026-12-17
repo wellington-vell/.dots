@@ -3,7 +3,6 @@
     {
       pkgs,
       lib,
-      config,
       ...
     }:
     let
@@ -24,12 +23,6 @@
         mkdir -p $out/share/icons/default
         ln -s ${defaultIndexTheme} $out/share/icons/default/index.theme
       '';
-
-      normalHomes = lib.pipe config.users.users [
-        lib.attrValues
-        (lib.filter (u: u.isNormalUser))
-        (map (u: u.home))
-      ];
     in
     {
       environment.systemPackages = [ cursorPackage ];
@@ -45,16 +38,17 @@
         HYPRCURSOR_SIZE = toString size;
       };
 
-      # Apply on switch: per-user default theme (first on XCURSOR_PATH) + live session.
+      # Per-user default theme (first on XCURSOR_PATH).
+      hjem.extraModules = [
+        {
+          xdg.data.files."icons/default/index.theme".source = defaultIndexTheme;
+        }
+      ];
+
+      # Apply to running sessions on switch.
       system.activationScripts.applyPointer = lib.stringAfter [ "users" ] ''
         theme=${lib.escapeShellArg theme}
         size=${toString size}
-
-        for home in ${lib.escapeShellArgs normalHomes}; do
-          mkdir -p "$home/.local/share/icons/default"
-          ln -sfn ${defaultIndexTheme} "$home/.local/share/icons/default/index.theme"
-          chown -R --reference="$home" "$home/.local/share/icons" 2>/dev/null || true
-        done
 
         for runtime in /run/user/*; do
           [ -d "$runtime" ] || continue

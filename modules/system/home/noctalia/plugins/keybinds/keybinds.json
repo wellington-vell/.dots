@@ -4,8 +4,8 @@
     "glyph": "layout-dashboard",
     "items": [
       { "keys": "SUPER + K", "label": "Show this helper", "details": "Toggles this keybinds panel (Noctalia plugin wellington-vell/keybinds)." },
-      { "keys": "SUPER + Return", "label": "Open terminal", "details": "Launches the host terminal (Ghostty)." },
-      { "keys": "SUPER + ALT + Return", "label": "Terminal with tmux", "details": "Opens the terminal running a tmux session." },
+      { "keys": "SUPER + Return", "label": "Terminal with tmux", "details": "Launches the host terminal (Ghostty) running a tmux session." },
+      { "keys": "SUPER + SHIFT + Return", "label": "Open terminal (no tmux)", "details": "Launches the host terminal (Ghostty) directly without tmux (SUPER + ALT + Return also works)." },
       { "keys": "SUPER + Space", "label": "App launcher", "details": "Toggles the Noctalia launcher panel." },
       { "keys": "SUPER + R", "label": "Run menu", "details": "Opens the host menu app (host.apps.menu)." },
       { "keys": "SUPER + E", "label": "File manager", "details": "Opens the host file manager." },

@@ -148,17 +148,20 @@ Set per-machine values on the **host** deferred module via `options.host.*`
   (`monitors`, `look`, `input`, `binds`, `rules`).
 - `host.hyprland.extraLua` — shells (e.g. noctalia) append Lua after the fragments.
 
-### App / shell config (Nix-native first)
+### App / shell config (Nix-native first + Hjem for `$HOME` files)
 
-Prefer declaring config inside the feature module with NixOS options or in-module
-strings — no home-manager. Examples:
+Prefer declaring config inside the feature module with NixOS options, store-wrapped
+binaries, or `hjem` (`modules/system/core/hjem.nix`) — no home-manager. Examples:
 
 - Bash aliases → `programs.bash.shellAliases` in `modules/system/home/cli/bash.nix`
   (and per-tool files like `home/cli/eza.nix`); shell functions stay in `interactiveShellInit`.
-- Starship → `programs.starship` in `modules/system/home/cli/starship.nix`.
+- Starship → `programs.starship` in `modules/system/home/cli/starship.nix` (with a writable
+  seed for Noctalia's dynamic palette).
 - Tmux → `programs.tmux` options + `extraConfig` under `modules/system/home/tmux/`.
-- Ghostty → `pkgs.writeText` in `modules/system/home/terminal/ghostty.nix`, then activation
-  symlink into `~/.config/ghostty/` (Ghostty does not read `/etc`).
+- `$HOME` / XDG files (Ghostty, Neovim, Fastfetch, VS Code, Bitcoin, cursor, qt6ct) →
+  declare via `hjem.extraModules` (`xdg.config.files`, `xdg.data.files`, `files`) inside
+  the feature's NixOS module instead of `system.activationScripts`. Keep runtime-mutated
+  files (e.g. Noctalia's theme outputs) out of `hjem`.
 
 Keep files under `config/` only when the app needs a non-Nix format that is
 impractical to embed (prefer in-module `pkgs.writeText` strings first). Static

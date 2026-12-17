@@ -1,11 +1,6 @@
 {
   flake.modules.nixos.base =
-    {
-      pkgs,
-      config,
-      lib,
-      ...
-    }:
+    { pkgs, ... }:
     let
       # JSONC config for fastfetch — uses the built-in NixOS ASCII avatar.
       fastfetchConfig = pkgs.writeText "fastfetch-config.jsonc" ''
@@ -139,12 +134,6 @@
           ]
         }
       '';
-
-      normalHomes = lib.pipe config.users.users [
-        lib.attrValues
-        (lib.filter (u: u.isNormalUser))
-        (map (u: u.home))
-      ];
     in
     {
       environment.systemPackages = with pkgs; [
@@ -156,11 +145,10 @@
       environment.etc."xdg/fastfetch/config.jsonc".source = fastfetchConfig;
       environment.etc."xdg/fastfetch/config-image.jsonc".source = fastfetchImageConfig;
 
-      system.activationScripts.fastfetchConfig = lib.stringAfter [ "users" ] ''
-        for home in ${lib.escapeShellArgs normalHomes}; do
-          mkdir -p "$home/.config/fastfetch"
-          ln -sfn ${fastfetchConfig} "$home/.config/fastfetch/config.jsonc"
-        done
-      '';
+      hjem.extraModules = [
+        {
+          xdg.config.files."fastfetch/config.jsonc".source = fastfetchConfig;
+        }
+      ];
     };
 }

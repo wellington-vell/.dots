@@ -61,26 +61,19 @@ in
         ];
       };
 
-      normalHomes = lib.pipe config.users.users [
-        lib.attrValues
-        (lib.filter (u: u.isNormalUser))
-        (map (u: u.home))
-      ];
-
       dots = config.host.dotsPath;
     in
     {
       environment.sessionVariables.NIXOS_OZONE_WL = "1";
       environment.systemPackages = [ vscodePackage ];
 
-      system.activationScripts.vscodeConfig = lib.stringAfter [ "users" ] ''
-        for home in ${lib.escapeShellArgs normalHomes}; do
-          mkdir -p "$home/.config/Code/User" "$home/.vscode/extensions" "$home/.local/share/code-extensions"
-          ln -sfn ${lib.escapeShellArg "${dots}/config/vscode/settings.json"} "$home/.config/Code/User/settings.json"
-          ln -sfn ${lib.escapeShellArg "${dots}/config/vscode/keybindings.json"} "$home/.config/Code/User/keybindings.json"
-          rm -f "$home/.vscode/extensions/.obsolete" "$home/.local/share/code-extensions/.obsolete"
-          find "$home/.vscode/extensions" -mindepth 1 -maxdepth 1 -type l -exec rm -f {} +
-        done
-      '';
+      hjem.extraModules = [
+        {
+          xdg.config.files = {
+            "Code/User/settings.json".source = "${dots}/config/vscode/settings.json";
+            "Code/User/keybindings.json".source = "${dots}/config/vscode/keybindings.json";
+          };
+        }
+      ];
     };
 }
