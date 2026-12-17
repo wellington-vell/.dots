@@ -8,12 +8,9 @@
           name = lib.getName pkg;
         in
         builtins.elem name [
-          "cursor"
-          "discord"
           "docker-sbx"
           "nvidia-settings"
           "nvidia-x11"
-          "obsidian"
           "steam"
           "steam-unwrapped"
           "vscode"

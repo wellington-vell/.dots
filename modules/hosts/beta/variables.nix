@@ -1,6 +1,6 @@
 {
   flake.modules.nixos.beta = {
-    # host.dotsPath = "/home/well/.dots";
+    host.dotsPath = "/home/well/.dots";
 
     # host.monitors = [ ];
     # host.locale = "en_US.UTF-8";

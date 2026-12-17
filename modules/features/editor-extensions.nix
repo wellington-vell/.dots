@@ -1,6 +1,6 @@
 # Shared extension set, per-project profiles and launcher wrapper for the
-# VS Code and Cursor features. A function so each editor resolves extensions
-# from its own nixpkgs (Cursor tracks unstable).
+# VS Code feature. A function so the editor resolves extensions from its own
+# nixpkgs (VS Code tracks unstable).
 {
   flake.lib.mkEditorWrapper =
     {

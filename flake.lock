@@ -228,11 +228,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1794441895,
-        "narHash": "sha256-ClpUi1HhrSao4s+Tm/Me7YwBT7KG+Q+YU+oA80fx8Hw=",
+        "lastModified": 1797167626,
+        "narHash": "sha256-PcMTqqnEx1CJVpwiOh6tPrPjJm1sNth2FC+zoJ8MPcs=",
         "owner": "wellington-vell",
         "repo": "phonebridge",
-        "rev": "96fe57606ecd02b3f01e5bddb7dd974c8ecd9578",
+        "rev": "cefbce21cbe1b9428e260d92a71d13be6403aae3",
         "type": "github"
       },
       "original": {

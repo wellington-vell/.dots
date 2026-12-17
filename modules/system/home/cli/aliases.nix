@@ -7,9 +7,11 @@
       "...." = "cd ../../..";
 
       # Tools
+      ag = "agy";
       c = "opencode";
       cc = "claude";
       d = "docker";
+      f = "fastfetch";
       g = "git";
       t = "tmux attach || tmux new -s Work";
 

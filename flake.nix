@@ -2,8 +2,7 @@
   description = "NixOS dotfiles";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-  # Cursor lags in the SCM commit box on 3.5.x; fix landed in 3.8+.
-  # Keep system on 26.05, pull a newer code-cursor from unstable.
+  # Keep system on 26.05; pull faster-moving apps (agents, editors) from unstable.
   inputs.nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
   inputs.rust-overlay = {
     url = "github:oxalica/rust-overlay";

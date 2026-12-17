@@ -19,13 +19,12 @@
       # Apps / tools (modules/features/)
       chromium
       firefox
-      obsidian
       gaming
       syncplay
       qbittorrent
       neovim
       vscode
-      cursor
+      discord
       lazydocker
       sbx
       vlc

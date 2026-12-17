@@ -189,7 +189,6 @@
           community_ids = [
             "opencode"
             "neovim"
-            "obsidian"
             "steam"
             "fzf"
             "lazygit"
@@ -249,6 +248,7 @@
           glyph_recording = "screen-share";
         };
 
+        shell.avatar_path = "${self}/assets/avatar.jpg";
         shell.screenshot = {
           pipe_to_command = true;
           pipe_command = lib.getExe noctaliaScreenshotNotify;
@@ -398,11 +398,9 @@
             ln -sfn ${qt6ctConfFor home} ${h}/.config/qt6ct/qt6ct.conf
 
             # Editors use Bearded Theme now — drop the old Noctalia sideload so
-            # VS Code / Cursor fall back to the Nix-provided BeardedBear theme.
+            # VS Code falls back to the Nix-provided BeardedBear theme.
             rm -rf ${h}/.vscode/extensions/noctalia.noctaliatheme-0.0.5 \
-                   ${h}/.vscode/extensions/noctalia.noctaliatheme-*-universal \
-                   ${h}/.cursor/extensions/noctalia.noctaliatheme-0.0.5 \
-                   ${h}/.cursor/extensions/noctalia.noctaliatheme-*-universal
+                   ${h}/.vscode/extensions/noctalia.noctaliatheme-*-universal
 
             chown -R --reference=${h} \
               ${h}/.config/hypr \
