@@ -81,8 +81,6 @@
 
       wallpapers = "${self}/assets/wallpapers";
 
-      phonebridgePkg = inputs.phonebridge.packages.${pkgs.stdenv.hostPlatform.system}.default;
-
       # Local plugins: the official screen_recorder under its own id, patched with a
       # "pick" video source (hover-highlight a screen with slurp, click to record it)
       # and bar tooltips; plus the SUPER+K keybinds cheat sheet (./plugins/keybinds).
@@ -151,8 +149,6 @@
             "clipboard"
             "screenshot"
             "wellington-vell/screen_recorder:recorder"
-            "wellington-vell/phonebridge:toggle"
-            "wellington-vell/phonebridge:camera"
             "network"
             "bluetooth"
             "volume"
@@ -206,11 +202,10 @@
 
         plugins.enabled = [
           "wellington-vell/screen_recorder"
-          "wellington-vell/phonebridge"
           "wellington-vell/keybinds"
         ];
         # Declaring sources replaces Noctalia's defaults, so keep official +
-        # community listed. The Phonebridge bar toggle ships inside its package.
+        # community listed.
         plugins.source = [
           {
             name = "official";
@@ -225,19 +220,13 @@
             enabled = true;
           }
           {
-            name = "phonebridge";
-            kind = "path";
-            location = "${phonebridgePkg}/share/noctalia-plugins";
-            enabled = true;
-          }
-          {
             name = "patched";
             kind = "path";
             location = "${patchedPlugins}";
             enabled = true;
           }
         ];
-        # Screen glyphs so the recorder doesn't share "video" with the Phonebridge camera.
+        # Screen glyphs instead of the default "video" one.
         # AAC audio: the default Opus-in-MP4 is rejected by WhatsApp and some players.
         plugin_settings."wellington-vell/screen_recorder" = {
           video_source = "pick";

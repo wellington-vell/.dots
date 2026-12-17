@@ -15,7 +15,7 @@
 
         # Motherboard audio is unused (no mic, no optical out); disabling the
         # card drops its analog input and IEC958 sink (and that sink's monitor)
-        # so only Phonebridge shows up as a capture device.
+        # so only external (USB) microphones show up as capture devices.
         wireplumber.extraConfig."51-disable-onboard-audio" = {
           "monitor.alsa.rules" = [
             {

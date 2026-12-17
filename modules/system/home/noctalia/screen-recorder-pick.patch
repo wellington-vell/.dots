@@ -1,17 +1,17 @@
 diff --git a/plugin.toml b/plugin.toml
-index 1219c6b..6fa14f8 100644
+index 864ebbc..6bbdd9e 100644
 --- a/plugin.toml
 +++ b/plugin.toml
-@@ -10,7 +10,7 @@
+@@ -11,7 +11,7 @@
  # Settings are plugin-level ([[setting]] at the root): one set shared by every
  # entry, edited from Settings → Plugins, seeded into noctalia.getConfig everywhere.
  
 -id = "noctalia/screen_recorder"
 +id = "wellington-vell/screen_recorder"
  name = "Screen Recorder"
- version = "1.4.1"
- plugin_api = 17
-@@ -31,6 +31,7 @@ options = [
+ version = "1.6.2"
+ plugin_api = 56
+@@ -32,6 +32,7 @@ options = [
    { value = "focused", label_key = "settings.video_source.options.focused" },
    { value = "portal", label_key = "settings.video_source.options.portal" },
    { value = "region", label_key = "settings.video_source.options.region"},
@@ -58,7 +58,7 @@ index 4bcc020..778df54 100644
          barWidget.setGlyphColor("on_surface")
          barWidget.setVisible(not hideInactive)
 diff --git a/recorder_service.luau b/recorder_service.luau
-index e2d9709..7e7a3d0 100644
+index c3f4740..2ae4214 100644
 --- a/recorder_service.luau
 +++ b/recorder_service.luau
 @@ -27,6 +27,7 @@ local checkedAvailability = false
@@ -69,15 +69,15 @@ index e2d9709..7e7a3d0 100644
  local pickInProcess = false
  local updateDisplay
  local lastStatusKey
-@@ -121,6 +122,7 @@ local function setState(nextState)
+@@ -140,6 +141,7 @@ local function setState(nextState)
      stateGeneration += 1
      if nextState == "idle" then
          regionGeometry = nil
 +        pickedOutput = nil
      end
+     updateRegionOverlay()
  end
- 
-@@ -206,6 +208,17 @@ local function signalRecorder(signal, replayOnly, forceAfterDelay)
+@@ -242,6 +244,17 @@ local function signalRecorder(signal, replayOnly, forceAfterDelay)
      noctalia.runAsync(cmd)
  end
  
@@ -95,16 +95,23 @@ index e2d9709..7e7a3d0 100644
  -- notifyIfMissing: when the recorder ended on its own (not a user stop) and no
  -- output file exists, gpu-screen-recorder died early - surface its captured output.
  local function notifyRecordingSavedIfPresent(notifyIfMissing)
-@@ -226,7 +239,7 @@ local function notifyRecordingSavedIfPresent(notifyIfMissing)
+@@ -262,14 +275,7 @@ local function notifyRecordingSavedIfPresent(notifyIfMissing)
          end
  
          log(`recording saved: {savedPath}`)
--        noctalia.notify(noctalia.tr("notify.recording-saved"), savedPath)
+-        noctalia.notify(noctalia.tr("notify.recording-saved"), savedPath, {
+-            actions = {
+-                { id = "open", label = noctalia.tr("notify.action-open") },
+-                { id = "reveal", label = noctalia.tr("notify.action-show-in-folder") },
+-            },
+-            onAction = "onRecordingSavedAction",
+-            context = savedPath,
+-        })
 +        notifySaved(noctalia.tr("notify.recording-saved"), savedPath)
          if cfg("copy_to_clipboard") then
              copyToClipboard(savedPath)
          end
-@@ -291,7 +304,7 @@ end
+@@ -334,7 +340,7 @@ end
  -- Capture modes a caller may request. An IPC override outside this set is
  -- discarded so an arbitrary payload can never reach the gpu-screen-recorder
  -- command line.
@@ -113,7 +120,7 @@ index e2d9709..7e7a3d0 100644
  
  local function selectedVideoSource(sourceOverride)
      if sourceOverride ~= nil and VIDEO_SOURCES[sourceOverride] then
-@@ -304,6 +317,9 @@ end
+@@ -347,6 +353,9 @@ end
  
  local function resolveVideoSource(errorTitle, focusedOutputName, sourceOverride)
      local source = selectedVideoSource(sourceOverride)
@@ -123,7 +130,7 @@ index e2d9709..7e7a3d0 100644
      if source ~= "focused" then
          return source
      end
-@@ -354,6 +370,61 @@ local function pickRegionThen(errorTitle, proceed)
+@@ -397,6 +406,61 @@ local function pickRegionThen(errorTitle, proceed)
      end)
  end
  
@@ -185,7 +192,7 @@ index e2d9709..7e7a3d0 100644
  local function buildGsrPrefix()
      return [[
  _gpuscreenrecorder_flatpak_installed() {
-@@ -491,6 +562,12 @@ local function startRecording(focusedOutputName, sourceOverride)
+@@ -536,6 +600,12 @@ local function startRecording(focusedOutputName, sourceOverride)
          end)
          return
      end
@@ -198,7 +205,7 @@ index e2d9709..7e7a3d0 100644
  
      setState("pending")
      pendingSince = tickCount
-@@ -551,6 +628,12 @@ local function startReplay(focusedOutputName, sourceOverride)
+@@ -596,6 +666,12 @@ local function startReplay(focusedOutputName, sourceOverride)
          end)
          return
      end
@@ -211,7 +218,7 @@ index e2d9709..7e7a3d0 100644
  
      setState("replay_pending")
      pendingSince = tickCount
-@@ -616,14 +699,20 @@ local function saveReplay()
+@@ -661,14 +737,20 @@ local function saveReplay()
          local attempts = 50
          local function poll()
              noctalia.runAsync(`sleep 0.2; {claim}`, function(result)
@@ -234,10 +241,10 @@ index e2d9709..7e7a3d0 100644
  
      noctalia.notify(noctalia.tr("notify.replay-saved"))
 diff --git a/translations/en.json b/translations/en.json
-index ad738b5..fd18957 100644
+index de7715e..7c9d46b 100644
 --- a/translations/en.json
 +++ b/translations/en.json
-@@ -10,7 +10,8 @@
+@@ -12,7 +12,8 @@
      "replay-active": "Replay buffer active",
      "replay-failed": "Replay failed",
      "replay-saved": "Replay saved",
@@ -247,11 +254,11 @@ index ad738b5..fd18957 100644
    },
    "settings": {
      "audio_bitrate": {
-@@ -171,12 +172,13 @@
+@@ -177,12 +178,13 @@
        }
      },
      "video_source": {
--      "description": "Capture mode: Focused records Noctalia's focused monitor, Region asks you to drag an area first",
+-      "description": "GPU Screen Recorder capture mode; Focused records Noctalia's focused monitor",
 +      "description": "Capture mode: Focused records Noctalia's focused monitor, Pick highlights the screen under the mouse and records the one you click, Region asks you to drag an area first",
        "label": "Video Source",
        "options": {
@@ -263,7 +270,7 @@ index ad738b5..fd18957 100644
        }
      }
    },
-@@ -184,5 +186,14 @@
+@@ -190,5 +192,14 @@
      "record-screen": "Record Screen",
      "recording": "Recording",
      "replay-buffer": "Replay Buffer"

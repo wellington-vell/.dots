@@ -1,24 +1,24 @@
 diff --git a/src/capture/screenshot_region_overlay.cpp b/src/capture/screenshot_region_overlay.cpp
-index 90093a9..418fe4e 100644
+index cbda5d8..29db320 100644
 --- a/src/capture/screenshot_region_overlay.cpp
 +++ b/src/capture/screenshot_region_overlay.cpp
-@@ -47,6 +47,10 @@ namespace capture {
+@@ -45,6 +45,10 @@ namespace capture {
+     constexpr float kDimensionFontSize = 14.0F;
+     constexpr float kDimensionPaddingX = 6.0F;
      constexpr float kDimensionPaddingY = 4.0F;
-     constexpr float kSelectionBorderWidth = 2.0F;
-     constexpr float kDimOpacity = 0.65F;
 +    constexpr float kPickBorderWidth = 4.0F;
 +    constexpr float kPickFontSize = 18.0F;
 +    constexpr float kPickPaddingX = 14.0F;
 +    constexpr float kPickPaddingY = 8.0F;
  
-     [[nodiscard]] capture::DragMode hitTestSelection(double x, double y, double x0, double y0, double x1, double y1) {
-       constexpr double kHandleMargin = 15.0; // Hitbox size in pixels
-@@ -172,40 +176,6 @@ namespace capture {
+     std::uint32_t cursorShapeForDragMode(capture::DragMode mode) {
+       switch (mode) {
+@@ -136,40 +140,6 @@ namespace capture {
        return "Display";
      }
  
 -    std::unique_ptr<Flex>
--    buildFullscreenPickerBar(const WaylandConnection& wayland, std::function<void(wl_output*)> onPick) {
+-    buildFullscreenPickerBar(const WaylandConnection& wayland, const std::function<void(wl_output*)>& onPick) {
 -      auto bar = ui::row(
 -          {
 -              .align = FlexAlign::Center,
@@ -43,7 +43,7 @@ index 90093a9..418fe4e 100644
 -            ui::button({
 -                .text = outputPickerLabel(out),
 -                .variant = ButtonVariant::Outline,
--                .onClick = [onPick, output = out.output]() { onPick(output); },
+-                .onClick = [onPick, output = out.output] { onPick(output); },
 -            })
 -        );
 -      }
@@ -54,7 +54,7 @@ index 90093a9..418fe4e 100644
      std::unique_ptr<Flex> buildConfirmHintBar(Label*& hintOut) {
        return ui::row(
            {
-@@ -316,6 +286,7 @@ namespace capture {
+@@ -340,6 +310,7 @@ namespace capture {
      m_confirming = false;
      m_freezeScreen = false;
      m_fullscreenPick = false;
@@ -62,14 +62,13 @@ index 90093a9..418fe4e 100644
      m_confirmRegion = false;
      m_frozenScreenshots.clear();
      destroySurfaces();
-@@ -487,11 +458,18 @@ namespace capture {
- 
+@@ -512,10 +483,17 @@ namespace capture {
      auto input = ui::inputArea({
-         .acceptedButtons = InputArea::buttonMask(BTN_LEFT),
+         .acceptedButtons =
+             modifierMode() ? InputArea::buttonMask({BTN_LEFT, BTN_RIGHT}) : InputArea::buttonMask(BTN_LEFT),
 -        .cursorShape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR,
 +        .cursorShape = m_fullscreenPick ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
 +                                        : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR,
-         .focusable = true,
      });
 +    // Full-surface bounds: onClick only fires when the release lands inside the area.
 +    input->setSize(w, h);
@@ -82,18 +81,7 @@ index 90093a9..418fe4e 100644
        input->setOnClick([this, surfaceOutput = inst.output](const InputArea::PointerData& data) {
          if (data.pressed || data.button != BTN_LEFT) {
            return;
-@@ -663,6 +641,10 @@ namespace capture {
-       if (!key.pressed) {
-         return;
-       }
-+      if (m_fullscreenPick && m_hoveredOutput != nullptr && KeySymbol::isEnterOrSpace(key.sym)) {
-+        DeferredCall::callLater([this]() { completeFullscreenPick(m_hoveredOutput); });
-+        return;
-+      }
-       if (m_confirming) {
-         if (KeybindMatcher::matches(KeybindAction::Copy, key.sym, key.modifiers)) {
-           DeferredCall::callLater([this]() { confirmPendingSelection(ConfirmAction::ForceClipboard); });
-@@ -741,23 +723,18 @@ namespace capture {
+@@ -784,23 +762,18 @@ namespace capture {
          .color = fixedColorSpec(border),
      });
  
@@ -114,7 +102,7 @@ index 90093a9..418fe4e 100644
  
 -    if (m_fullscreenPick) {
 -      auto pickerBar = buildFullscreenPickerBar(*m_wayland, [this](wl_output* output) {
--        DeferredCall::callLater([this, output]() { completeFullscreenPick(output); });
+-        DeferredCall::callLater([this, output] { completeFullscreenPick(output); });
 -      });
 -      Flex* pickerBarPtr = pickerBar.get();
 -      inst.sceneRoot->addChild(std::move(pickerBar));
@@ -125,7 +113,7 @@ index 90093a9..418fe4e 100644
        auto hintBar = buildConfirmHintBar(inst.confirmHintLabel);
        inst.confirmHint = hintBar.get();
        inst.sceneRoot->addChild(std::move(hintBar));
-@@ -813,6 +790,9 @@ namespace capture {
+@@ -853,6 +826,9 @@ namespace capture {
        if (onTarget) {
          target->pointerInside = true;
          target->inputDispatcher.pointerEnter(static_cast<float>(event.sx), static_cast<float>(event.sy), event.serial);
@@ -135,18 +123,18 @@ index 90093a9..418fe4e 100644
        }
        return onTarget;
      case PointerEvent::Type::Leave:
-@@ -874,6 +854,10 @@ namespace capture {
+@@ -912,6 +888,10 @@ namespace capture {
+       cancelSelection();
+       return;
      }
- 
-     if (!KeybindMatcher::matches(KeybindAction::Cancel, event.sym, event.modifiers)) {
-+      if (m_fullscreenPick && m_hoveredOutput != nullptr && KeySymbol::isEnterOrSpace(event.sym)) {
-+        completeFullscreenPick(m_hoveredOutput);
-+        return true;
-+      }
-       if (m_confirming) {
-         if (KeybindMatcher::matches(KeybindAction::Copy, event.sym, event.modifiers)) {
-           confirmPendingSelection(ConfirmAction::ForceClipboard);
-@@ -941,6 +925,47 @@ namespace capture {
++    if (m_fullscreenPick && m_hoveredOutput != nullptr && KeySymbol::isEnterOrSpace(event.sym)) {
++      completeFullscreenPick(m_hoveredOutput);
++      return;
++    }
+     if (m_confirming) {
+       if (KeybindMatcher::matches(KeybindAction::Copy, event.sym, event.modifiers)) {
+         confirmPendingSelection(ConfirmAction::ForceClipboard);
+@@ -986,6 +966,47 @@ namespace capture {
        }
      };
  
@@ -175,7 +163,7 @@ index 90093a9..418fe4e 100644
 +        if (!hovered || m_renderContext == nullptr) {
 +          continue;
 +        }
-+        const auto* out = findOutput(*m_wayland, inst->output);
++        const auto* out = m_wayland->findOutputByWl(inst->output);
 +        std::string text = out != nullptr ? outputPickerLabel(*out) : std::string("Display");
 +        if (out != nullptr) {
 +          text += "  " + std::to_string(out->logicalWidth) + "x" + std::to_string(out->logicalHeight);
@@ -194,7 +182,7 @@ index 90093a9..418fe4e 100644
      if (!m_dragging && !m_confirming) {
        for (auto& inst : m_instances) {
          if (inst->surface != nullptr) {
-@@ -1168,6 +1193,19 @@ namespace capture {
+@@ -1260,6 +1281,19 @@ namespace capture {
      }
    }
  
@@ -215,27 +203,27 @@ index 90093a9..418fe4e 100644
      if (!m_active || output == nullptr || m_wayland == nullptr) {
        if (m_onComplete) {
 diff --git a/src/capture/screenshot_region_overlay.h b/src/capture/screenshot_region_overlay.h
-index ac21143..c6ac3b8 100644
+index f3b69ad..c7f485f 100644
 --- a/src/capture/screenshot_region_overlay.h
 +++ b/src/capture/screenshot_region_overlay.h
-@@ -47,6 +47,8 @@ namespace capture {
-     void setFailureCallback(FailureCallback callback);
-     void setConfirmKeybindLabels(std::string copyLabel, std::string saveLabel, std::string cancelLabel);
-     void setFrozenScreenshots(std::vector<FrozenScreenshot> screenshots);
+@@ -37,6 +37,8 @@ namespace capture {
+     void setDimOpacity(float opacity);
+     void setShowRegionHint(bool show);
+     void setShowRegionDimensions(bool show);
 +    // Output highlighted when a fullscreen pick starts, before the pointer moves.
 +    void setInitialPickOutput(wl_output* output) noexcept { m_hoveredOutput = output; }
      [[nodiscard]] std::vector<FrozenScreenshot> takeFrozenScreenshots();
      void begin(
          bool freezeScreen, bool fullscreenPick = false, bool confirmRegion = false,
-@@ -81,6 +83,7 @@ namespace capture {
-     void completeSelection();
+@@ -84,6 +86,7 @@ namespace capture {
+     void selectEntireDesktop();
      void confirmPendingSelection(ConfirmAction action = ConfirmAction::None);
      void completeFullscreenPick(wl_output* output);
 +    void setHoveredOutput(wl_output* output);
-     [[nodiscard]] std::optional<LogicalRect> selectionRectIfValid() const;
+     std::optional<LogicalRect> selectionRectIfValid() const;
  
      WaylandConnection* m_wayland = nullptr;
-@@ -96,6 +99,7 @@ namespace capture {
+@@ -106,6 +109,7 @@ namespace capture {
      bool m_active = false;
      bool m_freezeScreen = false;
      bool m_fullscreenPick = false;
@@ -244,10 +232,10 @@ index ac21143..c6ac3b8 100644
      bool m_confirming = false;
      bool m_dragging = false;
 diff --git a/src/capture/screenshot_service.cpp b/src/capture/screenshot_service.cpp
-index 31eeda0..bdc7f0d 100644
+index 15a3f80..2b19a33 100644
 --- a/src/capture/screenshot_service.cpp
 +++ b/src/capture/screenshot_service.cpp
-@@ -878,6 +878,7 @@ void ScreenshotService::startFullscreenOverlay(RenderContext& renderContext) {
+@@ -1430,6 +1430,7 @@ void ScreenshotService::startFullscreenOverlay(RenderContext& renderContext) {
    m_regionFullscreenPick = true;
    ensureRegionOverlay();
    m_regionOverlay->setFrozenScreenshots({});
@@ -255,7 +243,7 @@ index 31eeda0..bdc7f0d 100644
    m_regionOverlay->begin(false, true, false);
  }
  
-@@ -976,6 +977,9 @@ void ScreenshotService::finishFreezeCapture() {
+@@ -1546,6 +1547,9 @@ void ScreenshotService::finishFreezeCapture() {
  
    ensureRegionOverlay();
    m_regionOverlay->setFrozenScreenshots(std::move(m_frozenScreenshots));

@@ -19,28 +19,7 @@ in
         inherit (pkgs.stdenv.hostPlatform) system;
         config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) [ "vscode" ];
       };
-      vscodeVersion = "1.127.0";
-      vscodeRev = "4fe60c8b1cdac1c4c174f2fb180d0d758272d713";
-      vscodeBase = unstable.vscode.overrideAttrs (old: {
-        version = vscodeVersion;
-        src = pkgs.fetchurl {
-          name = "VSCode_${vscodeVersion}_linux-x64.tar.gz";
-          url = "https://update.code.visualstudio.com/${vscodeVersion}/linux-x64/stable";
-          hash = "sha256-4G+zZ5HJuvdJXUt9wPWqqCVOfRpgpe5D5sfevAXJYrU=";
-        };
-        passthru = old.passthru // {
-          rev = vscodeRev;
-          vscodeServer = pkgs.srcOnly {
-            name = "vscode-server-${vscodeRev}.tar.gz";
-            src = pkgs.fetchurl {
-              name = "vscode-server-${vscodeRev}.tar.gz";
-              url = "https://update.code.visualstudio.com/commit:${vscodeRev}/server-linux-x64/stable";
-              hash = "sha256-JpcbzKdVlfRRKCzG/aDoWEGG7Yg0BcjuqCcg/Nez/9U=";
-            };
-            stdenv = pkgs.stdenvNoCC;
-          };
-        };
-      });
+      vscodeBase = unstable.vscode;
       codeBin = mkEditorWrapper {
         inherit pkgs lib;
         inherit (pkgs) vscode-extensions vscode-utils;

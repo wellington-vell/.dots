@@ -32,7 +32,6 @@
       toolchains
       agents
       playwright
-      phonebridge
       android
     ];
   };
