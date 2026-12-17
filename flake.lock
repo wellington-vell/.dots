@@ -209,22 +209,6 @@
         "type": "github"
       }
     },
-    "noctalia-plugins": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1797365676,
-        "narHash": "sha256-AQEHeqL1bsGZ/CZhgmmvIXBCsTBV6kz7/dUPZUHgMDI=",
-        "owner": "noctalia-dev",
-        "repo": "official-plugins",
-        "rev": "21e572e96396b032b1c493f3686e5c68672d4f83",
-        "type": "github"
-      },
-      "original": {
-        "owner": "noctalia-dev",
-        "repo": "official-plugins",
-        "type": "github"
-      }
-    },
     "root": {
       "inputs": {
         "flake-parts": "flake-parts",
@@ -236,7 +220,6 @@
         "nixpkgs-unstable": "nixpkgs-unstable",
         "noctalia": "noctalia",
         "noctalia-greeter": "noctalia-greeter",
-        "noctalia-plugins": "noctalia-plugins",
         "rust-overlay": "rust-overlay"
       }
     },

@@ -80,12 +80,12 @@ stack and apps contribute to **named** deferred modules (`hyprland`, `gaming`, �
 ```
 
 ```nix
-# modules/features/discord.nix — named feature; included only via desktop
+# modules/features/vlc.nix — named feature; included only via desktop
 {
-  flake.modules.nixos.discord =
+  flake.modules.nixos.vlc =
     { pkgs, ... }:
     {
-      environment.systemPackages = [ pkgs.discord ];
+      environment.systemPackages = [ pkgs.vlc ];
     };
 }
 ```

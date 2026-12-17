@@ -38,7 +38,7 @@
       { "keys": "Print", "label": "Region screenshot", "details": "Select a region; the saved toast opens it in Loupe." },
       { "keys": "SHIFT + Print", "label": "Fullscreen screenshot", "details": "Captures the whole screen (hover to pick a monitor)." },
       { "keys": "SUPER + Print", "label": "Color picker", "details": "Runs hyprpicker and copies the picked color; press again to cancel." },
-      { "keys": "SUPER + SHIFT + R", "label": "Toggle recording", "details": "Starts/stops the screen recorder (hover to pick a screen); the saved toast opens the video." },
+      { "keys": "SUPER + SHIFT + R", "label": "Toggle recording", "details": "Starts/stops the screen recorder; the saved toast can open the video or show it in its folder." },
       { "keys": "SUPER + M", "label": "Exit Hyprland", "details": "Runs hyprshutdown if available, otherwise exits the compositor." }
     ]
   },

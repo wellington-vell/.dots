@@ -50,52 +50,13 @@
         '';
       };
 
-      # Screen recorder "saved" toast (called by the patched plugin, since
-      # noctalia.notify has no actions): click/Open plays the file with the
-      # default video app (xdg-mime video/mp4).
-      noctaliaMediaNotify = pkgs.writeShellApplication {
-        name = "noctalia-media-notify";
-        runtimeInputs = [
-          pkgs.libnotify
-          pkgs.xdg-utils
-        ];
-        text = ''
-          title="$1"
-          path="$2"
-          if [[ ! -f "$path" ]]; then
-            exit 0
-          fi
-          action="$(notify-send \
-            --app-name="Screen Recorder" \
-            --icon=video-x-generic \
-            --action=default=Open \
-            --wait \
-            --expire-time=10000 \
-            "$title" \
-            "$path")"
-          if [[ "$action" == "default" ]]; then
-            xdg-open "$path"
-          fi
-        '';
-      };
-
       wallpapers = "${self}/assets/wallpapers";
 
-      # Local plugins: the official screen_recorder under its own id, patched with a
-      # "pick" video source (hover-highlight a screen with slurp, click to record it)
-      # and bar tooltips; plus the SUPER+K keybinds cheat sheet (./plugins/keybinds).
-      patchedPlugins = pkgs.linkFarm "noctalia-patched-plugins" [
+      # Local plugins: the SUPER+K keybinds cheat sheet (./plugins/keybinds).
+      localPlugins = pkgs.linkFarm "noctalia-local-plugins" [
         {
           name = "keybinds";
           path = ./plugins/keybinds;
-        }
-        {
-          name = "screen_recorder";
-          path = pkgs.applyPatches {
-            name = "noctalia-screen-recorder";
-            src = "${inputs.noctalia-plugins}/screen_recorder";
-            patches = [ ./screen-recorder-pick.patch ];
-          };
         }
       ];
 
@@ -148,7 +109,7 @@
             "notifications"
             "clipboard"
             "screenshot"
-            "wellington-vell/screen_recorder:recorder"
+            "noctalia/screen_recorder:recorder"
             "network"
             "bluetooth"
             "volume"
@@ -201,7 +162,7 @@
         widget.network.show_label = false;
 
         plugins.enabled = [
-          "wellington-vell/screen_recorder"
+          "noctalia/screen_recorder"
           "wellington-vell/keybinds"
         ];
         # Declaring sources replaces Noctalia's defaults, so keep official +
@@ -220,16 +181,15 @@
             enabled = true;
           }
           {
-            name = "patched";
+            name = "local";
             kind = "path";
-            location = "${patchedPlugins}";
+            location = "${localPlugins}";
             enabled = true;
           }
         ];
         # Screen glyphs instead of the default "video" one.
         # AAC audio: the default Opus-in-MP4 is rejected by WhatsApp and some players.
-        plugin_settings."wellington-vell/screen_recorder" = {
-          video_source = "pick";
+        plugin_settings."noctalia/screen_recorder" = {
           audio_codec = "aac";
           glyph_unavailable = "screen-share-off";
           glyph_idle = "screen-share";
@@ -258,7 +218,7 @@
           { type = "nightlight"; }
           { type = "notification"; }
           { type = "power_profile"; }
-          { type = "wellington-vell/screen_recorder:toggle"; }
+          { type = "noctalia/screen_recorder:toggle"; }
         ];
       };
 
@@ -276,13 +236,7 @@
         foreground = #c0caf5
       '';
 
-      # Fullscreen display pick: highlight the output under the pointer (seeded from
-      # Hyprland's focused monitor) and click it, instead of the "Choose display" bar.
-      noctaliaPkg =
-        inputs.noctalia.packages.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs
-          (old: {
-            patches = (old.patches or [ ]) ++ [ ./screenshot-hover-pick.patch ];
-          });
+      noctaliaPkg = inputs.noctalia.packages.${pkgs.stdenv.hostPlatform.system}.default;
 
       # Store-managed config home: Noctalia reads $NOCTALIA_CONFIG_HOME/noctalia/*.toml
       # (no ~/.config symlink / activationScripts).
@@ -338,7 +292,6 @@
 
       environment.systemPackages = [
         noctaliaScreenshotNotify
-        noctaliaMediaNotify
         pkgs.slurp
         pkgs.libnotify
         pkgs.xdg-utils

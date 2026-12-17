@@ -15,11 +15,6 @@
     inputs.nixpkgs.follows = "nixpkgs";
   };
   inputs.noctalia.url = "github:noctalia-dev/noctalia/cachix";
-  # Source for the patched screen_recorder plugin (modules/system/home/noctalia).
-  inputs.noctalia-plugins = {
-    url = "github:noctalia-dev/official-plugins";
-    flake = false;
-  };
   # No `follows`: overriding nixpkgs misses noctalia.cachix.org for Luciole.
   inputs.luciole.url = "github:noctalia-dev/luciole/cachix";
   inputs.noctalia-greeter.url = "github:noctalia-dev/noctalia-greeter/cachix";
