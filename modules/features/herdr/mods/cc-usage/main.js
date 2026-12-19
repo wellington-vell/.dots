@@ -10,6 +10,8 @@ const AGENTS = [
   { key: "antigravity", name: "Antigravity", short: "Agy" },
 ];
 const HEADER = 32, PROV_HEAD = 22, ROW = 46, ROW_SHORT = 28, GAP = 8, BAR_GAP = 6, PAD_B = 10;
+const ANIM_H = { duration: 190, easing: "ease-out" };
+const ANIM_O = { duration: 150, easing: "ease-out" };
 
 // "resets in 25m", "resets at 14:20" (today), "resets on Mon 02:29" (another day).
 function resets(at) {
@@ -82,6 +84,7 @@ function summaryInfo(agentKey, entry) {
 export default class Usage extends View {
   init(_props, cx) {
     this.height = 0;
+    this.resizeSeq = 0;
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem("cc-usage.ui") || "{}"); } catch {}
     this.open = saved.open !== false;
@@ -131,26 +134,40 @@ export default class Usage extends View {
       return { pct, mode, color, alert, pace: null, tip: null };
     };
 
-    // Resize the layout slot to fit either the collapsed 1-line header or the expanded bars.
-    let height = 0;
-    if (shown.length) {
-      if (!this.open) {
-        height = HEADER + 2;
-      } else {
-        const bodyH = shown.reduce((h, a) => {
-          const folded = Boolean(this.collapsed[a.key]);
-          const ws = folded ? [] : visibleWindows(a.key, data[a.key]);
-          const rowsH = ws.length
-            ? 4 + ws.reduce((sum, w) => sum + (w.resetsAt ? ROW : ROW_SHORT), 0) + (ws.length - 1) * BAR_GAP
-            : 0;
-          return h + PROV_HEAD + rowsH;
-        }, 0) + GAP * (shown.length - 1);
-        height = HEADER + bodyH + PAD_B + 4;
-      }
+    // Compute exact heights for each provider body and the outer body so GPUI can animate height smoothly.
+    const provHeights = {};
+    for (const a of shown) {
+      const ws = visibleWindows(a.key, data[a.key]);
+      provHeights[a.key] = ws.length
+        ? 4 + ws.reduce((sum, w) => sum + (w.resetsAt ? ROW : ROW_SHORT), 0) + (ws.length - 1) * BAR_GAP
+        : 0;
     }
-    if (height !== this.height) {
-      this.height = height;
-      cx.spawn(async () => { run("layout.resize", { id: "usage", px: Math.max(height, 1) }); });
+
+    const openBodyH = shown.length
+      ? shown.reduce((h, a) => h + PROV_HEAD + (this.collapsed[a.key] ? 0 : provHeights[a.key]), 0)
+        + GAP * Math.max(0, shown.length - 1)
+        + PAD_B
+      : 0;
+
+    // Resize the layout slot: expand immediately (so inner drawer glides up inside the slot),
+    // and shrink after the collapse animation finishes so the drawer glides smoothly down first.
+    let targetHeight = 0;
+    if (shown.length) {
+      targetHeight = this.open ? HEADER + openBodyH + 4 : HEADER + 2;
+    }
+    if (targetHeight !== this.height) {
+      const growing = targetHeight > this.height || this.height === 0;
+      const seq = ++this.resizeSeq;
+      if (growing) {
+        this.height = targetHeight;
+        cx.spawn(async () => { run("layout.resize", { id: "usage", px: Math.max(targetHeight, 1) }); });
+      } else {
+        this.height = targetHeight;
+        cx.timer.after(ANIM_H.duration + 15, () => {
+          if (this.resizeSeq !== seq) return;
+          run("layout.resize", { id: "usage", px: Math.max(targetHeight, 1) });
+        });
+      }
     }
 
     if (!shown.length) return div().id("cc-usage").size_full().bg(t.chrome);
@@ -178,53 +195,70 @@ export default class Usage extends View {
         .when(Boolean(resetLine), (el) => el.child(div().text_size(10.5).text_color(t.dim).truncate().child(resetLine)));
     };
 
-    return v_flex().id("cc-usage").size_full().overflow_hidden().bg(t.chrome).border_t(1).border_color(t.border)
-      // Expandable section header
-      .child(h_flex().id("usage-toggle").h(HEADER).flex_none().px(12).gap(6).items_center().cursor_pointer()
-        .hover((s) => s.bg(t.hover))
-        .tooltip(this.open ? "Collapse usage limits" : "Expand usage limits")
-        .on_click((_e, cx) => this.toggleAll(cx))
-        .child(svg(`mods/workspace-chrome/chevron-${this.open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
-        .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Usage"))
-        .child(div().flex_1())
-        .when(!this.open && summary.length > 0, (el) => el.child(
-          h_flex().flex_none().gap(8).items_center().text_size(11).children(summary.map(({ a, info, err }) => {
-            const st = info ? statusFor(a.key, info.win) : null;
-            return h_flex().id(`usum-${a.key}`).gap(3).items_center()
-              .child(div().text_color(t.dim).child(a.short))
-              .child(div().font_medium().text_color(err ? t.blocked : st?.alert ? st.color : t.muted).child(err ? "!" : `${info.pct}%`));
-          }))
-        ))
-        .when(this.open, (el) => el.child(
-          div().id("usage-refresh").size(20).flex().items_center().justify_center().rounded(4)
-            .text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
-            .tooltip("Refresh usage limits")
-            .on_mouse_down("left", stop)
-            .on_click((_e, cx) => { cx.stop_propagation(); setShared("cc.usage.request", Date.now()); })
-            .child("↻")
-        )))
-      // Provider sections (each individually collapsible too)
-      .when(this.open, (el) => el.child(
-        v_flex().px(14).pb(PAD_B).gap(GAP).children(shown.map((a) => {
-          const folded = Boolean(this.collapsed[a.key]);
-          const info = summaryInfo(a.key, data[a.key]);
-          const err = data[a.key].error;
-          const ws = visibleWindows(a.key, data[a.key]);
-          return v_flex()
-            .child(h_flex().id(`uprov-${a.key}`).h(PROV_HEAD).gap(5).items_center().rounded(4).cursor_pointer()
-              .hover((s) => s.bg(t.hover))
-              .on_click((_e, cx) => this.toggleProvider(a.key, cx))
-              .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
-              .child(div().text_size(11.5).font_medium().text_color(t.foreground).child(a.name))
-              .when(Boolean(err), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.blocked).child(err)))
-              .when(!err && folded && info !== null, (e) => {
-                const st = statusFor(a.key, info.win);
-                return e.child(div().flex_1()).child(div().text_size(11).font_medium().text_color(st.alert ? st.color : t.dim).child(`${info.pct}%`));
+    // Pin drawer to the bottom of the layout slot so border_t glides smoothly up/down on open/close.
+    return v_flex().id("cc-usage").size_full().justify_end().overflow_hidden().bg(t.chrome)
+      .child(
+        v_flex().w_full().border_t(1).border_color(t.border).bg(t.chrome)
+          // Expandable section header
+          .child(h_flex().id("usage-toggle").h(HEADER).flex_none().px(12).gap(6).items_center().cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .tooltip(this.open ? "Collapse usage limits" : "Expand usage limits")
+            .on_click((_e, cx) => this.toggleAll(cx))
+            .child(svg(`mods/workspace-chrome/chevron-${this.open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
+            .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Usage"))
+            .child(div().flex_1())
+            .when(!this.open && summary.length > 0, (el) => el.child(
+              h_flex().flex_none().gap(8).items_center().text_size(11).children(summary.map(({ a, info, err }) => {
+                const st = info ? statusFor(a.key, info.win) : null;
+                return h_flex().id(`usum-${a.key}`).gap(3).items_center()
+                  .child(div().text_color(t.dim).child(a.short))
+                  .child(div().font_medium().text_color(err ? t.blocked : st?.alert ? st.color : t.muted).child(err ? "!" : `${info.pct}%`));
               }))
-            .when(!folded && ws.length > 0, (e) => e.child(
-              v_flex().pt(4).gap(BAR_GAP).children(ws.map((w, n) => bar(a.key, w, `${a.key}-${n}`)))
-            ));
-        }))
-      ));
+            ))
+            .when(this.open, (el) => el.child(
+              div().id("usage-refresh").size(20).flex().items_center().justify_center().rounded(4)
+                .text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
+                .tooltip("Refresh usage limits")
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => { cx.stop_propagation(); setShared("cc.usage.request", Date.now()); })
+                .child("↻")
+            )))
+          // Smoothly animated outer usage body
+          .child(
+            div().id("usage-body").w_full().flex_none().overflow_hidden()
+              .h(this.open ? openBodyH : 0)
+              .opacity(this.open ? 1 : 0)
+              .transition("height", ANIM_H)
+              .transition("opacity", ANIM_O)
+              .child(
+                v_flex().w_full().px(14).pb(PAD_B).gap(GAP).children(shown.map((a) => {
+                  const folded = Boolean(this.collapsed[a.key]);
+                  const info = summaryInfo(a.key, data[a.key]);
+                  const err = data[a.key].error;
+                  const ws = visibleWindows(a.key, data[a.key]);
+                  const rowsH = provHeights[a.key];
+                  return v_flex().w_full()
+                    .child(h_flex().id(`uprov-${a.key}`).h(PROV_HEAD).gap(5).items_center().rounded(4).cursor_pointer()
+                      .hover((s) => s.bg(t.hover))
+                      .on_click((_e, cx) => this.toggleProvider(a.key, cx))
+                      .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
+                      .child(div().text_size(11.5).font_medium().text_color(t.foreground).child(a.name))
+                      .when(Boolean(err), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.blocked).child(err)))
+                      .when(!err && folded && info !== null, (e) => {
+                        const st = statusFor(a.key, info.win);
+                        return e.child(div().flex_1()).child(div().text_size(11).font_medium().text_color(st.alert ? st.color : t.dim).child(`${info.pct}%`));
+                      }))
+                    .when(ws.length > 0, (e) => e.child(
+                      div().id(`uprov-body-${a.key}`).w_full().flex_none().overflow_hidden()
+                        .h(folded ? 0 : rowsH)
+                        .opacity(folded ? 0 : 1)
+                        .transition("height", ANIM_H)
+                        .transition("opacity", ANIM_O)
+                        .child(v_flex().w_full().pt(4).gap(BAR_GAP).children(ws.map((w, n) => bar(a.key, w, `${a.key}-${n}`))))
+                    ));
+                }))
+              )
+          )
+      );
   }
 }

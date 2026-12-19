@@ -1,16 +1,37 @@
-// Media extraction, authenticated GitHub download/cache, and ffmpeg video-to-WebP playback helper.
+// Media extraction, authenticated GitHub download/cache (including legacy attachments & Git LFS),
+// HTML <table> / <picture> / multi-line <video> parsing, and ffmpeg video-to-WebP playback helper.
 // Cached files live under ~/.config/herdr-app/data/cc-gh-media/ so GPUI's image("data/cc-gh-media/...")
 // can render PNG/JPEG/GIF/SVG and play animated WebP clips natively on the GPU.
 
 import * as fs from "fs/promises";
 import { exec, appHome } from "herdr";
-import { parseMarkdownBlocks, extractHtmlLinkMap, unescapeHtml } from "./markdown.js";
+import { parseMarkdownBlocks, extractHtmlLinkMap, extractReferenceDefinitions, unescapeHtml } from "./markdown.js";
 
-const MEDIA_EXT_RE = /\.(png|jpe?g|gif|webp|svg|mp4|mov|webm|m4v|mkv)(?:[?#].*)?$/i;
-const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|mkv)(?:[?#].*)?$/i;
-const MD_VIDEO_LINK_RE = /(?<!!)\[[^\]]*\]\(https?:\/\/[^\s)]+\.(?:mp4|mov|webm|m4v|mkv)(?:[?#][^\s)]*)?\)/i;
-const ATTACHMENT_RE = /https?:\/\/github\.com\/user-attachments\/assets\/([0-9a-f-]+)/i;
+const MEDIA_EXT_RE = /\.(png|jpe?g|gif|webp|avif|svg|mp4|mov|webm|m4v|mkv|ogv)(?:[?#].*)?$/i;
+const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|mkv|ogv)(?:[?#].*)?$/i;
+const MD_VIDEO_LINK_RE = /(?<!!)\[[^\]]*\]\((?:https?:|\/\/|\/)[^\s)]+\.(?:mp4|mov|webm|m4v|mkv|ogv)(?:[?#][^\s)]*)?\)/i;
+const ATTACHMENT_RE = /https?:\/\/github\.com\/(?:user-attachments\/assets\/[\w-]+|[^/]+\/[^/]+\/assets\/\d+\/[\w-]+)/i;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+export function normalizeGitHubMediaUrl(rawUrl, repoName = "") {
+  const s = unescapeHtml(String(rawUrl || "").trim());
+  if (!s) return "";
+  if (/^\/\/(?![/\\])/.test(s)) return `https:${s}`;
+  if (/^\/(?![/\\])/.test(s)) return `https://github.com${s}`;
+  if (!/^[a-z][a-z\d+.-]*:/i.test(s) && repoName && !s.startsWith("#")) {
+    // Repo-relative media path (e.g. "docs/demo.png")
+    const clean = s.replace(/^\.\//, "");
+    return `https://github.com/${repoName}/raw/HEAD/${clean}`;
+  }
+  return s;
+}
+
+function detectThemeHint(url) {
+  const lower = String(url || "").toLowerCase();
+  if (lower.endsWith("#gh-dark-mode-only")) return "dark";
+  if (lower.endsWith("#gh-light-mode-only")) return "light";
+  return null;
+}
 
 export function mediaKey(url) {
   // Strip ephemeral JWT tokens so signed private-user-images URLs reuse the same cache entry.
@@ -31,14 +52,14 @@ export function resolveHtmlMediaMap(bodyHtml) {
   const html = String(bodyHtml);
 
   // <video ... src="..."> and <source ... src="...">
-  for (const m of html.matchAll(/<(?:video|source)\b[^>]*\bsrc="([^"]+)"[^>]*>/gi)) {
+  for (const m of html.matchAll(/<(?:video|source)\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)) {
     const src = unescapeHtml(m[1]);
     map.set(src, { resolvedUrl: src, hint: "video" });
     const u = src.match(UUID_RE);
     if (u) map.set(`uuid:${u[0].toLowerCase()}`, { resolvedUrl: src, hint: "video" });
   }
   // <a href="orig">...<img src="signed">...</a>
-  for (const m of html.matchAll(/<a\b[^>]*\bhref="([^"]+)"[^>]*>[\s\S]*?<img\b[^>]*\bsrc="([^"]+)"[^>]*>[\s\S]*?<\/a>/gi)) {
+  for (const m of html.matchAll(/<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>[\s\S]*?<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>[\s\S]*?<\/a>/gi)) {
     const href = unescapeHtml(m[1]), src = unescapeHtml(m[2]);
     map.set(href, { resolvedUrl: src, hint: "image" });
     map.set(src, { resolvedUrl: src, hint: "image" });
@@ -47,11 +68,19 @@ export function resolveHtmlMediaMap(bodyHtml) {
     if (u2) map.set(`uuid:${u2[0].toLowerCase()}`, { resolvedUrl: src, hint: "image" });
   }
   // Standalone <img ... src="...">
-  for (const m of html.matchAll(/<img\b[^>]*\bsrc="([^"]+)"[^>]*>/gi)) {
+  for (const m of html.matchAll(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)) {
     const src = unescapeHtml(m[1]);
     if (!map.has(src)) map.set(src, { resolvedUrl: src, hint: "image" });
     const u = src.match(UUID_RE);
     if (u && !map.has(`uuid:${u[0].toLowerCase()}`)) map.set(`uuid:${u[0].toLowerCase()}`, { resolvedUrl: src, hint: "image" });
+  }
+  // <source ... srcset="..."> inside <picture>
+  for (const m of html.matchAll(/<source\b[^>]*\bsrcset=["']([^"']+)["'][^>]*>/gi)) {
+    const firstUrl = unescapeHtml(m[1]).trim().split(/\s+/)[0]?.replace(/,+$/, "");
+    if (!firstUrl) continue;
+    if (!map.has(firstUrl)) map.set(firstUrl, { resolvedUrl: firstUrl, hint: "image" });
+    const u = firstUrl.match(UUID_RE);
+    if (u && !map.has(`uuid:${u[0].toLowerCase()}`)) map.set(`uuid:${u[0].toLowerCase()}`, { resolvedUrl: firstUrl, hint: "image" });
   }
   return map;
 }
@@ -59,6 +88,8 @@ export function resolveHtmlMediaMap(bodyHtml) {
 function lookupResolved(url, htmlMap) {
   const direct = htmlMap.get(url);
   if (direct) return direct;
+  const stripped = String(url || "").replace(/#gh-(?:dark|light)-mode-only$/i, "");
+  if (stripped !== url && htmlMap.has(stripped)) return htmlMap.get(stripped);
   const u = url.match(UUID_RE);
   if (u) {
     const byUuid = htmlMap.get(`uuid:${u[0].toLowerCase()}`);
@@ -67,50 +98,152 @@ function lookupResolved(url, htmlMap) {
   return { resolvedUrl: url, hint: VIDEO_EXT_RE.test(url) ? "video" : "unknown" };
 }
 
-function extractInlineMedia(text, htmlMap) {
-  const items = [];
-  let cleaned = text;
+function parseAttr(tag, attrName) {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'<>]+))`, "i");
+  const m = tag.match(re);
+  return m ? unescapeHtml(m[1] ?? m[2] ?? m[3] ?? "") : "";
+}
 
-  // Linked markdown image: [![alt](imgUrl)](linkUrl)
-  cleaned = cleaned.replace(/\[!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)\]\((https?:\/\/[^\s)]+)\)/g, (_m, alt, imgUrl) => {
-    const res = lookupResolved(imgUrl, htmlMap);
-    items.push({ url: imgUrl, resolvedUrl: res.resolvedUrl, alt: alt.trim(), hint: res.hint === "unknown" ? "image" : res.hint });
-    return "";
-  });
+// Parses a <picture>...</picture> block into a theme-aware media item (darkUrl / lightUrl / fallback url).
+function parsePictureTag(html, htmlMap, repoName) {
+  const clean = html.replace(/<!--[\s\S]*?-->/g, "");
+  let darkUrl = null;
+  let lightUrl = null;
+  for (const m of clean.matchAll(/<source\b[^>]*>/gi)) {
+    const tag = m[0];
+    const mediaAttr = parseAttr(tag, "media");
+    const schemeM = mediaAttr.match(/\(\s*prefers-color-scheme\s*:\s*(dark|light)\s*\)/i);
+    if (!schemeM) continue;
+    const srcset = parseAttr(tag, "srcset");
+    const first = srcset.trim().split(/\s+/)[0]?.replace(/,+$/, "") || "";
+    if (!first) continue;
+    const norm = normalizeGitHubMediaUrl(first, repoName);
+    if (schemeM[1].toLowerCase() === "dark" && !darkUrl) darkUrl = norm;
+    if (schemeM[1].toLowerCase() === "light" && !lightUrl) lightUrl = norm;
+  }
+  const imgM = clean.match(/<img\b[^>]*>/i);
+  const fallbackRaw = imgM ? parseAttr(imgM[0], "src") : "";
+  const alt = imgM ? parseAttr(imgM[0], "alt").trim() : "";
+  const fallbackUrl = fallbackRaw ? normalizeGitHubMediaUrl(fallbackRaw, repoName) : (darkUrl || lightUrl || "");
+  if (!fallbackUrl) return null;
 
-  // Markdown image: ![alt](url)
-  cleaned = cleaned.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (_m, alt, imgUrl) => {
-    const res = lookupResolved(imgUrl, htmlMap);
-    items.push({ url: imgUrl, resolvedUrl: res.resolvedUrl, alt: alt.trim(), hint: res.hint === "unknown" ? "image" : res.hint });
-    return "";
-  });
+  const makeEntry = (u) => {
+    if (!u) return null;
+    const res = lookupResolved(u, htmlMap);
+    return { url: u, resolvedUrl: res.resolvedUrl, alt, hint: "image" };
+  };
+  const base = makeEntry(fallbackUrl);
+  if (darkUrl) base.dark = makeEntry(darkUrl);
+  if (lightUrl) base.light = makeEntry(lightUrl);
+  return base;
+}
 
-  // HTML <video ...>...</video>
-  cleaned = cleaned.replace(/<video\b[^>]*>[\s\S]*?<\/video>|<video\b[^>]*\/?>/gi, (tag) => {
-    const srcM = tag.match(/\bsrc=["']([^"']+)["']/i);
-    if (srcM) {
-      const url = unescapeHtml(srcM[1]);
-      const res = lookupResolved(url, htmlMap);
-      items.push({ url, resolvedUrl: res.resolvedUrl, alt: "", hint: "video" });
-      return "";
+function parseVideoHtml(html, htmlMap, repoName) {
+  const clean = html.replace(/<!--[\s\S]*?-->/g, "");
+  for (const m of clean.matchAll(/<(?:video|source)\b[^>]*>/gi)) {
+    const src = parseAttr(m[0], "src");
+    if (src) {
+      const url = normalizeGitHubMediaUrl(src, repoName);
+      if (/^https?:\/\//i.test(url)) {
+        const res = lookupResolved(url, htmlMap);
+        return { url, resolvedUrl: res.resolvedUrl, alt: "", hint: "video" };
+      }
     }
+  }
+  return null;
+}
+
+function extractInlineMedia(text, htmlMap, refDefs = null, repoName = "") {
+  const items = [];
+  let cleaned = String(text || "");
+
+  // 1. HTML <picture>...</picture>
+  cleaned = cleaned.replace(/<picture\b[^>]*>[\s\S]*?<\/picture>/gi, (tag) => {
+    const pic = parsePictureTag(tag, htmlMap, repoName);
+    if (!pic) return tag;
+    items.push(pic);
+    return "";
+  });
+
+  // 2. Linked markdown image: [![alt](imgUrl)](linkUrl)
+  cleaned = cleaned.replace(/\[!\[([^\]]*)\]\(([^\s)]+)(?:\s+"[^"]*")?\)\]\(([^\s)]+)\)/g, (_m, alt, imgUrl) => {
+    const url = normalizeGitHubMediaUrl(imgUrl, repoName);
+    const res = lookupResolved(url, htmlMap);
+    items.push({
+      url,
+      resolvedUrl: res.resolvedUrl,
+      alt: alt.trim(),
+      hint: res.hint === "unknown" ? "image" : res.hint,
+      themeOnly: detectThemeHint(imgUrl),
+    });
+    return "";
+  });
+
+  // 3. Markdown image: ![alt](url)
+  cleaned = cleaned.replace(/!\[([^\]]*)\]\(([^\s)]+)(?:\s+"[^"]*")?\)/g, (_m, alt, imgUrl) => {
+    const url = normalizeGitHubMediaUrl(imgUrl, repoName);
+    if (!/^https?:\/\//i.test(url)) return _m;
+    const res = lookupResolved(url, htmlMap);
+    items.push({
+      url,
+      resolvedUrl: res.resolvedUrl,
+      alt: alt.trim(),
+      hint: res.hint === "unknown" ? "image" : res.hint,
+      themeOnly: detectThemeHint(imgUrl),
+    });
+    return "";
+  });
+
+  // 4. Reference-style markdown image: ![alt][ref] or ![alt][]
+  if (refDefs && refDefs.size > 0) {
+    cleaned = cleaned.replace(/!\[([^\]]*)\]\[([^\]]*)\]/g, (full, alt, ref) => {
+      const key = (ref || alt).trim().replace(/\s+/g, " ").toLowerCase();
+      const def = refDefs.get(key);
+      if (!def?.url) return full;
+      const url = normalizeGitHubMediaUrl(def.url, repoName);
+      if (!/^https?:\/\//i.test(url)) return full;
+      const res = lookupResolved(url, htmlMap);
+      items.push({
+        url,
+        resolvedUrl: res.resolvedUrl,
+        alt: alt.trim(),
+        hint: res.hint === "unknown" ? "image" : res.hint,
+        themeOnly: detectThemeHint(def.url),
+      });
+      return "";
+    });
+  }
+
+  // 5. HTML <video ...>...</video> (including child <source src="...">)
+  cleaned = cleaned.replace(/<video\b[^>]*>[\s\S]*?<\/video>|<video\b[^>]*\/?>/gi, (tag) => {
+    const vid = parseVideoHtml(tag, htmlMap, repoName);
+    if (vid) { items.push(vid); return ""; }
     return tag;
   });
 
-  // HTML <img ...>
+  // 6. HTML <img ...>
   cleaned = cleaned.replace(/<img\b[^>]*>/gi, (tag) => {
-    const srcM = tag.match(/\bsrc=["']([^"']+)["']/i);
-    if (!srcM) return tag;
-    const url = unescapeHtml(srcM[1]);
-    const altM = tag.match(/\balt=["']([^"']*)["']/i);
+    const rawSrc = parseAttr(tag, "src");
+    if (!rawSrc) return tag;
+    const url = normalizeGitHubMediaUrl(rawSrc, repoName);
+    if (!/^https?:\/\//i.test(url)) return tag;
+    const alt = parseAttr(tag, "alt").trim();
     const res = lookupResolved(url, htmlMap);
-    items.push({ url, resolvedUrl: res.resolvedUrl, alt: altM ? unescapeHtml(altM[1]).trim() : "", hint: res.hint === "unknown" ? "image" : res.hint });
+    items.push({
+      url,
+      resolvedUrl: res.resolvedUrl,
+      alt,
+      hint: res.hint === "unknown" ? "image" : res.hint,
+      themeOnly: detectThemeHint(rawSrc),
+    });
     return "";
   });
 
-  // Markdown video links: [▶ antes.webm](https://...webm?raw=true)
+  // 7. Markdown video links: [▶ antes.webm](https://...webm?raw=true)
   const videoLinkLabels = [];
-  cleaned = cleaned.replace(/(?<!!)\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (full, label, linkUrl) => {
+  cleaned = cleaned.replace(/(?<!!)\[([^\]]*)\]\(([^\s)]+)\)/g, (full, label, rawUrl) => {
+    const linkUrl = normalizeGitHubMediaUrl(rawUrl, repoName);
+    if (!/^https?:\/\//i.test(linkUrl)) return full;
     const res = lookupResolved(linkUrl, htmlMap);
     if (!VIDEO_EXT_RE.test(linkUrl) && res.hint !== "video") return full;
     const cleanLabel = label.replace(/^[▶▸►\s]+/, "").trim();
@@ -140,22 +273,109 @@ function splitTableRow(line) {
   return trimmed.split("|").map((c) => c.trim());
 }
 
-// Splits GitHub markdown into rich GFM blocks (headings, paragraphs, tables, fenced code,
-// collapsible <details>, lists, blockquotes, standalone media, and side-by-side media grids)
+// Parses a raw HTML <table>...</table> block into either a media_grid (if any cell has media)
+// or a regular GFM table block.
+function parseHtmlTable(html, htmlMap, refDefs, repoName, registerMedia) {
+  const rowMatches = [...html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)];
+  if (!rowMatches.length) return null;
+
+  const parsedRows = [];
+  for (const rm of rowMatches) {
+    const cells = [];
+    for (const cm of rm[1].matchAll(/<(th|td)\b([^>]*)>([\s\S]*?)<\/\1>/gi)) {
+      const isHeader = cm[1].toLowerCase() === "th";
+      const attrs = cm[2] || "";
+      const alignM = attrs.match(/\balign=["']?(left|center|right)["']?/i);
+      const rawContent = cm[3].trim();
+      cells.push({
+        isHeader,
+        align: alignM ? alignM[1].toLowerCase() : "left",
+        raw: rawContent,
+      });
+    }
+    if (cells.length) parsedRows.push(cells);
+  }
+  if (!parsedRows.length) return null;
+
+  // Check if any cell contains media (<img>, <video>, <picture>, markdown image, or attachment URL).
+  let hasMedia = false;
+  const extractedRows = parsedRows.map((row) =>
+    row.map((cell) => {
+      let raw = cell.raw;
+      // Also handle bare attachment/media URLs inside <td>
+      const bareM = raw.trim().match(/^<(https?:\/\/[^>]+)>$/) || raw.trim().match(/^(https?:\/\/\S+)$/);
+      if (bareM && (ATTACHMENT_RE.test(bareM[1]) || MEDIA_EXT_RE.test(bareM[1]) || htmlMap.has(bareM[1]))) {
+        const url = normalizeGitHubMediaUrl(bareM[1], repoName);
+        const res = lookupResolved(url, htmlMap);
+        hasMedia = true;
+        const item = { url, resolvedUrl: res.resolvedUrl, alt: "", hint: res.hint };
+        return { isHeader: cell.isHeader, align: cell.align, text: "", media: [item] };
+      }
+      const { cleaned, items } = extractInlineMedia(raw, htmlMap, refDefs, repoName);
+      if (items.length) hasMedia = true;
+      // Clean leftover simple wrapper tags (<p>, <div>, <br>) inside table cells.
+      const cleanText = cleaned
+        .replace(/<\/?(?:p|div|center)\b[^>]*>/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      return { isHeader: cell.isHeader, align: cell.align, text: cleanText, media: items };
+    })
+  );
+
+  const firstAllHeader = extractedRows[0].every((c) => c.isHeader);
+  const colCount = Math.max(...extractedRows.map((r) => r.length));
+
+  if (hasMedia) {
+    for (const row of extractedRows) {
+      for (const cell of row) cell.media.forEach(registerMedia);
+    }
+    const headers = firstAllHeader
+      ? extractedRows[0].map((c) => c.text)
+      : Array.from({ length: colCount }, () => "");
+    const bodyRows = (firstAllHeader ? extractedRows.slice(1) : extractedRows).map((r) => {
+      const padded = r.map((c) => ({ text: c.text, media: c.media }));
+      while (padded.length < colCount) padded.push({ text: "", media: [] });
+      return padded;
+    });
+    return { type: "media_grid", headers, rows: bodyRows };
+  }
+
+  // Regular HTML table -> standard GFM table block
+  const headers = extractedRows[0].map((c) => c.text);
+  const aligns = extractedRows[0].map((c) => c.align || "left");
+  const rows = extractedRows.slice(1).map((r) => {
+    const vals = r.map((c) => c.text);
+    while (vals.length < headers.length) vals.push("");
+    return vals.slice(0, headers.length);
+  });
+  return { type: "table", headers, aligns, rows };
+}
+
+// Splits GitHub markdown into rich GFM blocks (headings, paragraphs, tables, HTML tables,
+// fenced/indented code, collapsible <details>, lists + task offsets, blockquotes + alerts,
+// footnotes, math, mermaid, standalone media, <picture>, and side-by-side media grids)
 // plus extracts GitHub's resolved HTML links from body_html.
-export function parseRichBody(markdown, bodyHtml) {
+export function parseRichBody(markdown, bodyHtml, repoName = "") {
   const htmlMap = resolveHtmlMediaMap(bodyHtml);
   const htmlLinks = extractHtmlLinkMap(bodyHtml);
+  const refDefs = extractReferenceDefinitions(markdown);
   const seenUrls = new Map();
 
-  const registerMedia = (item) => {
+  const registerOne = (item) => {
     if (!item?.url) return item;
     if (!seenUrls.has(item.url)) seenUrls.set(item.url, item);
     return item;
   };
+  const registerMedia = (item) => {
+    if (!item) return item;
+    registerOne(item);
+    if (item.dark) registerOne(item.dark);
+    if (item.light) registerOne(item.light);
+    return item;
+  };
 
   const isBareMediaUrl = (line) => {
-    const bareM = line.trim().match(/^(https?:\/\/\S+)$/);
+    const bareM = line.trim().match(/^<?(https?:\/\/\S+?)>?$/);
     if (!bareM) return null;
     const url = bareM[1];
     if (ATTACHMENT_RE.test(url) || MEDIA_EXT_RE.test(url) || htmlMap.has(url)) return url;
@@ -163,19 +383,69 @@ export function parseRichBody(markdown, bodyHtml) {
   };
 
   const hasInlineMedia = (line) =>
-    /!\[[^\]]*\]\(https?:\/\/|<img\b|<video\b/i.test(line) || MD_VIDEO_LINK_RE.test(line);
+    /!\[[^\]]*\]\([^\s)]+\)|!\[[^\]]*\]\[[^\]]*\]|<img\b|<video\b|<picture\b/i.test(line) || MD_VIDEO_LINK_RE.test(line);
 
   const hooks = {
+    refDefs,
     isMediaLine: (line) => Boolean(isBareMediaUrl(line) || hasInlineMedia(line)),
+    isMultiLineMediaStart: (line) => /^\s*<(?:picture|video|table)\b/i.test(line),
+    tryMultiLineBlock: (lines, startIdx) => {
+      const first = lines[startIdx] || "";
+      // 1. Multi-line <picture>...</picture>
+      if (/^\s*<picture\b/i.test(first)) {
+        const maxEnd = Math.min(lines.length, startIdx + 16);
+        let j = startIdx;
+        while (j < maxEnd && !/<\/picture>/i.test(lines[j])) j++;
+        if (j < maxEnd && /<\/picture>/i.test(lines[j])) {
+          const chunk = lines.slice(startIdx, j + 1).join("\n");
+          const pic = parsePictureTag(chunk, htmlMap, repoName);
+          if (pic) {
+            registerMedia(pic);
+            return { nextIdx: j + 1, block: { type: "media", items: [pic] } };
+          }
+        }
+      }
+      // 2. Multi-line <video>...</video> (supports nested <source src="...">)
+      if (/^\s*<video\b/i.test(first)) {
+        const maxEnd = Math.min(lines.length, startIdx + 16);
+        let j = startIdx;
+        while (j < maxEnd && !/<\/video>/i.test(lines[j])) j++;
+        if (j < maxEnd && /<\/video>/i.test(lines[j])) {
+          const chunk = lines.slice(startIdx, j + 1).join("\n");
+          const vid = parseVideoHtml(chunk, htmlMap, repoName);
+          if (vid) {
+            registerMedia(vid);
+            return { nextIdx: j + 1, block: { type: "media", items: [vid] } };
+          }
+        }
+      }
+      // 3. Raw HTML <table>...</table> (up to 80 lines)
+      if (/^\s*<table\b/i.test(first)) {
+        const maxEnd = Math.min(lines.length, startIdx + 80);
+        let depth = 0;
+        let j = startIdx;
+        for (; j < maxEnd; j++) {
+          const ln = lines[j];
+          depth += (ln.match(/<table\b/gi) || []).length - (ln.match(/<\/table\s*>/gi) || []).length;
+          if (depth <= 0) break;
+        }
+        if (depth === 0 && j < maxEnd && /<\/table\s*>/i.test(lines[j])) {
+          const chunk = lines.slice(startIdx, j + 1).join("\n");
+          const tbl = parseHtmlTable(chunk, htmlMap, refDefs, repoName, registerMedia);
+          if (tbl) return { nextIdx: j + 1, block: tbl };
+        }
+      }
+      return null;
+    },
     tryMediaTable: (tableLines) => {
       const hasMedia = tableLines.slice(2).some((l) =>
-        /!\[[^\]]*\]\(https?:\/\/|<img\b|<video\b|user-attachments\/assets\//i.test(l) || MD_VIDEO_LINK_RE.test(l)
+        /!\[[^\]]*\]\([^\s)]+\)|!\[[^\]]*\]\[[^\]]*\]|<img\b|<video\b|<picture\b|user-attachments\/assets\/|\/assets\/\d+\//i.test(l) || MD_VIDEO_LINK_RE.test(l)
       );
       if (!hasMedia) return null;
       const headers = splitTableRow(tableLines[0]);
       const rows = tableLines.slice(2).map((l) =>
         splitTableRow(l).map((cell) => {
-          const { cleaned, items } = extractInlineMedia(cell, htmlMap);
+          const { cleaned, items } = extractInlineMedia(cell, htmlMap, refDefs, repoName);
           items.forEach(registerMedia);
           return { text: cleaned, media: items };
         })
@@ -185,12 +455,19 @@ export function parseRichBody(markdown, bodyHtml) {
     tryMediaLine: (line) => {
       const bareUrl = isBareMediaUrl(line);
       if (bareUrl) {
-        const res = lookupResolved(bareUrl, htmlMap);
-        const item = registerMedia({ url: bareUrl, resolvedUrl: res.resolvedUrl, alt: "", hint: res.hint });
+        const url = normalizeGitHubMediaUrl(bareUrl, repoName);
+        const res = lookupResolved(url, htmlMap);
+        const item = registerMedia({
+          url,
+          resolvedUrl: res.resolvedUrl,
+          alt: "",
+          hint: res.hint,
+          themeOnly: detectThemeHint(bareUrl),
+        });
         return { cleaned: "", mediaBlock: { type: "media", items: [item] } };
       }
       if (hasInlineMedia(line)) {
-        const { cleaned, items } = extractInlineMedia(line, htmlMap);
+        const { cleaned, items } = extractInlineMedia(line, htmlMap, refDefs, repoName);
         if (items.length) {
           items.forEach(registerMedia);
           return { cleaned, mediaBlock: { type: "media", items } };
@@ -212,7 +489,7 @@ export function parseRichBody(markdown, bodyHtml) {
     }
   }
 
-  return { blocks, mediaList: [...seenUrls.values()], htmlLinks };
+  return { blocks, mediaList: [...seenUrls.values()], htmlLinks, refDefs };
 }
 
 // Lightweight avatar downloader/cache for GitHub user avatars (32-64px PNG/JPEG).
@@ -251,10 +528,15 @@ function downloadTarget(url, resolvedUrl) {
   if (/private-user-images\.githubusercontent\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com/i.test(target)) {
     return { fetchUrl: target, useAuth: false };
   }
-  if (/raw\.githubusercontent\.com|github\.com\/user-attachments\//i.test(target)) {
+  if (/raw\.githubusercontent\.com|media\.githubusercontent\.com|github\.com\/(?:user-attachments\/|[^/]+\/[^/]+\/assets\/\d+\/)/i.test(target)) {
     return { fetchUrl: target, useAuth: true };
   }
   return { fetchUrl: target, useAuth: false };
+}
+
+function gitHubLfsUrl(fetchUrl) {
+  const m = String(fetchUrl || "").match(/^https:\/\/raw\.githubusercontent\.com(\/[^?#]+(?:\?[^#]*)?)/i);
+  return m ? `https://media.githubusercontent.com/media${m[1]}` : null;
 }
 
 async function exists(path) {
@@ -300,7 +582,7 @@ function extFromContentType(ct, url) {
   if (c.startsWith("image/")) return { kind: "image", ext: "png" };
   const extM = String(url || "").match(/\.([a-z0-9]+)(?:[?#].*)?$/i);
   const e = extM ? extM[1].toLowerCase() : "";
-  if (["mp4", "mov", "webm", "m4v", "mkv"].includes(e)) return { kind: "video", ext: e === "m4v" ? "mp4" : e };
+  if (["mp4", "mov", "webm", "m4v", "mkv", "ogv"].includes(e)) return { kind: "video", ext: e === "m4v" ? "mp4" : e };
   if (["png", "jpg", "jpeg", "gif", "webp", "svg"].includes(e)) return { kind: "image", ext: e === "jpeg" ? "jpg" : e };
   return null;
 }
@@ -355,7 +637,6 @@ export async function fetchMedia(item, token) {
       if (cached.kind === "image" && cached.absPath && await exists(cached.absPath)) return cached;
       if (cached.kind === "video" && cached.absPath && await exists(cached.absPath) && await exists(`${appHome()}/${cached.posterRel}`)) {
         let dirty = false;
-        // Invalidate older looping clip filenames so play-once clips are generated cleanly.
         if (cached.clipRel && (!cached.clipRel.endsWith(".clip1.webp") || !(await exists(`${appHome()}/${cached.clipRel}`)))) {
           cached.clipRel = null;
           dirty = true;
@@ -373,13 +654,26 @@ export async function fetchMedia(item, token) {
   await fs.mkdir(dir, { recursive: true });
   const tmpPath = `${dir}/${key}.dl.tmp`;
   const { fetchUrl, useAuth } = downloadTarget(item.url, item.resolvedUrl);
-  const dl = await exec("sh", ["-c", FETCH_SCRIPT, "sh", fetchUrl, useAuth ? "1" : "0", tmpPath, token || ""], { timeout: 50_000 });
+  let dl = await exec("sh", ["-c", FETCH_SCRIPT, "sh", fetchUrl, useAuth ? "1" : "0", tmpPath, token || ""], { timeout: 50_000 });
   if (dl.code !== 0) {
     await exec("rm", ["-f", tmpPath]).catch(() => {});
     throw new Error((dl.stderr || "download failed").trim().split("\n")[0].slice(0, 120));
   }
 
-  const ct = (dl.stdout || "").trim().split("\n").pop() || "";
+  let ct = (dl.stdout || "").trim().split("\n").pop() || "";
+
+  // Git LFS fallback: raw.githubusercontent.com returns a text/plain LFS pointer -> fetch from media.githubusercontent.com.
+  const lfsUrl = gitHubLfsUrl(fetchUrl);
+  if (lfsUrl && /^text\/plain\b/i.test(ct)) {
+    const head = await fs.readFile(tmpPath, "utf8").catch(() => "");
+    if (head.startsWith("version https://git-lfs.github.com/spec/v1")) {
+      const lfsDl = await exec("sh", ["-c", FETCH_SCRIPT, "sh", lfsUrl, "1", tmpPath, token || ""], { timeout: 50_000 }).catch(() => null);
+      if (lfsDl?.code === 0) {
+        ct = (lfsDl.stdout || "").trim().split("\n").pop() || ct;
+      }
+    }
+  }
+
   if (/text\/html/i.test(ct)) {
     await exec("rm", ["-f", tmpPath]).catch(() => {});
     throw new Error("Received HTML instead of media (auth or link issue)");
@@ -399,7 +693,6 @@ export async function fetchMedia(item, token) {
   }
   if (!detected) detected = item.hint === "video" ? { kind: "video", ext: "mp4" } : { kind: "image", ext: "png" };
 
-  // Reclassify octet-stream videos that came back with generic extension.
   if (detected.kind === "image" && probe && /mp4|mov|matroska|webm/i.test(probe.formatName)) {
     detected = { kind: "video", ext: /webm/i.test(probe.formatName) ? "webm" : "mp4" };
   }

@@ -3,7 +3,10 @@
 // and opening diffs/commits in new Herdr tabs via viewer-material.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, HoverCard } from "gpui-base";
-import { spaces, panes, focused, exec, watchFolder, theme, window, props, run, shared, setShared } from "herdr";
+import { spaces, panes, focused, exec, watchFolder, theme, settings, window, props, run, shared, setShared } from "herdr";
+
+const ANIM_H = { duration: 190, easing: "ease-out" };
+const ANIM_O = { duration: 150, easing: "ease-out" };
 
 function publishChanges(contextKey, root, count) {
   const prev = shared("cc.changes");
@@ -307,6 +310,9 @@ export default class Changes extends View {
       ...(saved.collapsed || {}),
     };
     this.extra = { graph: [], branches: [], remotes: [], stashes: [] };
+    this.panelHeight = 720;
+    this.closingSections = new Set();
+    this._closeSeq = {};
     this.handle = cx.focus_handle();
     this.input = InputState.new({ placeholder: "Message (Ctrl+Enter to commit)" });
     this.input.on("change", (_e, cx) => {
@@ -513,15 +519,28 @@ export default class Changes extends View {
   }
 
   toggleSection(section, cx) {
-    this.collapsed[section] = !this.collapsed[section];
+    const nextCollapsed = !this.collapsed[section];
+    this.collapsed[section] = nextCollapsed;
     this.saveUi();
-    if (!this.collapsed[section] && ["graph", "branches", "remotes", "stashes"].includes(section)) {
-      const context = this.context;
-      cx.spawn(async (cx) => {
-        try { await this.loadSection(section, context); }
-        catch {}
-        cx.notify();
+    const seq = (this._closeSeq[section] = (this._closeSeq[section] ?? 0) + 1);
+    if (nextCollapsed) {
+      this.closingSections.add(section);
+      cx.timer.after(ANIM_H.duration + 25, (cx2) => {
+        if (this._closeSeq[section] === seq) {
+          this.closingSections.delete(section);
+          cx2.notify();
+        }
       });
+    } else {
+      this.closingSections.delete(section);
+      if (["graph", "branches", "remotes", "stashes"].includes(section)) {
+        const context = this.context;
+        cx.spawn(async (cx) => {
+          try { await this.loadSection(section, context); }
+          catch {}
+          cx.notify();
+        });
+      }
     }
     cx.notify();
   }
@@ -891,8 +910,9 @@ export default class Changes extends View {
       .content(card);
   }
 
-  renderGraphSection(t) {
+  renderGraphSection(t, targetH) {
     const collapsed = this.collapsed.graph;
+    const showBody = !collapsed || this.closingSections.has("graph");
     const actionBtn = (id, label, tip, onClick) => div()
       .id(id)
       .h(20)
@@ -914,8 +934,7 @@ export default class Changes extends View {
       : "Graph: All branches — click for Auto";
 
     return v_flex()
-      .when(!collapsed, (el) => el.flex_1().min_h(140))
-      .when(collapsed, (el) => el.flex_none())
+      .flex_none()
       .border_t(1).border_color(t.border)
       .child(h_flex().id("acc-graph").h(28).flex_none().px(10).gap(6).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => this.toggleSection("graph", cx))
@@ -934,24 +953,39 @@ export default class Changes extends View {
             .child(actionBtn("graph-push", "↑", "Push to remote", (cx) => this.runGitAction([["push"]], cx)))
             .child(actionBtn("graph-refresh", "↻", "Refresh source control", (cx) => this.refresh(cx, true)))
         )))
-      .when(!collapsed, (el) => el.child(
-        div().flex_1().min_h(0).overflow_hidden().child(
-          v_flex().id("acc-body-graph").size_full().overflow_y_scrollbar().pb(4)
-            .children(this.extra.graph.length
-              ? this.extra.graph.map((c) => this.renderGraphRow(c, t))
-              : [div().px(10).py(6).text_size(11.5).text_color(t.dim).child("No commits")])
-        )
-      ));
+      .child(
+        div().id("acc-wrap-graph").w_full().flex_none().overflow_hidden()
+          .h(collapsed ? 0 : targetH)
+          .opacity(collapsed ? 0 : 1)
+          .transition("height", ANIM_H)
+          .transition("opacity", ANIM_O)
+          .when(showBody, (el) => el.child(
+            v_flex().id("acc-body-graph").w_full().h(targetH).overflow_y_scrollbar().pb(4)
+              .children(this.extra.graph.length
+                ? this.extra.graph.map((c) => this.renderGraphRow(c, t))
+                : [div().px(10).py(6).text_size(11.5).text_color(t.dim).child("No commits")])
+          ))
+      );
   }
 
-  renderBottomSection(id, title, body, t) {
+  renderBottomSection(id, title, body, bodyH, t) {
     const collapsed = this.collapsed[id];
+    const showBody = !collapsed || this.closingSections.has(id);
     return v_flex().flex_none().border_t(1).border_color(t.border)
       .child(h_flex().id(`acc-${id}`).h(28).flex_none().px(10).gap(6).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => this.toggleSection(id, cx))
         .child(svg(`mods/workspace-chrome/chevron-${collapsed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
         .child(div().text_size(12).font_medium().text_color(t.foreground).child(title)))
-      .when(!collapsed, (el) => el.child(v_flex().id(`acc-body-${id}`).max_h(160).overflow_y_scrollbar().px(10).pb(6).gap(2).children(body)));
+      .child(
+        div().id(`acc-wrap-${id}`).w_full().flex_none().overflow_hidden()
+          .h(collapsed ? 0 : bodyH)
+          .opacity(collapsed ? 0 : 1)
+          .transition("height", ANIM_H)
+          .transition("opacity", ANIM_O)
+          .when(showBody, (el) => el.child(
+            v_flex().id(`acc-body-${id}`).w_full().h(bodyH).overflow_y_scrollbar().px(10).pb(6).gap(2).children(body)
+          ))
+      );
   }
 
   render(cx) {
@@ -962,7 +996,33 @@ export default class Changes extends View {
 
     const total = this.staged.length + this.unstaged.length;
     const enabled = Boolean(this.message.trim() && this.root && total > 0 && !this.busy && !this.loading);
-    const graphOpen = !this.collapsed.graph;
+
+    const stagedH = this.staged.length ? this.staged.length * 25 + (this.staged.length - 1) * 2 : 0;
+    const changesH = this.unstaged.length ? this.unstaged.length * 25 + (this.unstaged.length - 1) * 2 : 0;
+    const branchesH = Math.min(160, Math.max(26, this.extra.branches.length * 24 + Math.max(0, this.extra.branches.length - 1) * 2 + 8));
+    const remotesH = Math.min(160, Math.max(26, this.extra.remotes.length * 22 + Math.max(0, this.extra.remotes.length - 1) * 2 + 8));
+    const stashesH = Math.min(160, Math.max(26, this.extra.stashes.length * 22 + Math.max(0, this.extra.stashes.length - 1) * 2 + 8));
+
+    const otherBottomH = 29 * 3
+      + (this.collapsed.branches ? 0 : branchesH)
+      + (this.collapsed.remotes ? 0 : remotesH)
+      + (this.collapsed.stashes ? 0 : stashesH);
+    const topChromeH = (bare ? 32 : 42) + 84 + (this.note ? 20 : 0) + (this.pendingDiscard ? 90 : 0);
+    const availBelowTop = Math.max(160, this.panelHeight - topChromeH - otherBottomH - 29);
+    const changesDesiredH = total === 0
+      ? 34
+      : Math.min(
+          Math.round(availBelowTop * 0.48),
+          (this.staged.length ? 28 + (this.collapsed.staged ? 0 : stagedH) : 0)
+            + (this.unstaged.length ? 28 + (this.collapsed.changes ? 0 : changesH) : 0)
+            + 12
+        );
+    const graphMaxH = Math.max(120, availBelowTop - changesDesiredH);
+    const graphContentH = Math.max(36, this.extra.graph.length * GRAPH_ROW_H + 8);
+    const graphTargetH = total === 0 ? graphMaxH : Math.min(Math.max(140, graphContentH), graphMaxH);
+
+    const showStagedRows = !this.collapsed.staged || this.closingSections.has("staged");
+    const showChangesRows = !this.collapsed.changes || this.closingSections.has("changes");
 
     const branchBody = this.extra.branches.length
       ? this.extra.branches.map((b) => h_flex().id(`branch-${b.name}`).h(24).px(6).gap(6).items_center().rounded(5).cursor_pointer().hover((s) => s.bg(t.hover))
@@ -994,6 +1054,13 @@ export default class Changes extends View {
     return v_flex().id("changes").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
       .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .track_focus(this.handle)
+      .on_size_change(({ height }, cx) => {
+        const next = Math.round(height / (settings().zoom || 1));
+        if (next > 0 && Math.abs(next - this.panelHeight) > 4) {
+          this.panelHeight = next;
+          cx.notify();
+        }
+      })
       .on_key_down((e, cx) => {
         if (e.key === "escape" && this.pendingDiscard) { this.cancelDiscard(cx); cx.stop_propagation(); }
         else if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
@@ -1046,35 +1113,49 @@ export default class Changes extends View {
                 .on_click((_e, cx) => this.confirmDiscard(cx))
                 .child(req.kind === "all" ? "Discard All" : req.file.fresh ? "Delete" : "Discard")));
         }))
-      // Scrollable Staged Changes & Changes sections (yields height to Graph when empty)
-      .when(graphOpen && total === 0, (el) => el.child(
-        div().flex_none().px(14).pb(8).text_size(12).text_color(t.dim)
-          .child(this.error || (this.loading ? "Loading changes…" : this.root ? "No uncommitted changes" : "No folder"))
-      ))
-      .when(!graphOpen || total > 0, (el) => el.child(
+      // Scrollable Staged Changes & Changes sections (smoothly yields height as Graph expands/collapses)
+      .child(
         div().flex_1().min_h(0).overflow_hidden().child(
           v_flex().id("changes-list").size_full().overflow_y_scrollbar().px(4).pb(8).gap(2)
             .when(this.staged.length > 0, (g) => g
               .child(this.renderGroupHeader("staged", "Staged Changes", this.staged.length, [
                 { id: "unstage-all", icon: "mods/workspace-chrome/minus.svg", tip: "Unstage all changes", onClick: (cx) => this.unstageAll(cx) },
               ], t))
-              .when(!this.collapsed.staged, (list) => list.children(this.staged.map((f) => this.renderFileRow(f, t, light)))))
+              .child(
+                div().id("sec-body-staged").w_full().flex_none().overflow_hidden()
+                  .h(this.collapsed.staged ? 0 : stagedH)
+                  .opacity(this.collapsed.staged ? 0 : 1)
+                  .transition("height", ANIM_H)
+                  .transition("opacity", ANIM_O)
+                  .when(showStagedRows, (list) => list.child(
+                    v_flex().w_full().gap(2).children(this.staged.map((f) => this.renderFileRow(f, t, light)))
+                  ))
+              ))
             .when(this.unstaged.length > 0, (g) => g
               .child(this.renderGroupHeader("changes", "Changes", this.unstaged.length, [
                 { id: "discard-all", icon: "mods/changes-material/discard.svg", size: 12, tip: "Discard all changes", onClick: (cx) => this.askDiscardAll(cx) },
                 { id: "stage-all", icon: "mods/workspace-chrome/plus.svg", tip: "Stage all changes", onClick: (cx) => this.stageAll(cx) },
               ], t))
-              .when(!this.collapsed.changes, (list) => list.children(this.unstaged.map((f) => this.renderFileRow(f, t, light)))))
+              .child(
+                div().id("sec-body-changes").w_full().flex_none().overflow_hidden()
+                  .h(this.collapsed.changes ? 0 : changesH)
+                  .opacity(this.collapsed.changes ? 0 : 1)
+                  .transition("height", ANIM_H)
+                  .transition("opacity", ANIM_O)
+                  .when(showChangesRows, (list) => list.child(
+                    v_flex().w_full().gap(2).children(this.unstaged.map((f) => this.renderFileRow(f, t, light)))
+                  ))
+              ))
             .when(total === 0, (g) => g.child(div().px(10).py(8).text_size(12).text_color(t.dim)
               .child(this.error || (this.loading ? "Loading changes…" : this.root ? "No uncommitted changes" : "No folder"))))
             .when(this.limited, (g) => g.child(div().px(10).py(4).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files per group")))
         )
-      ))
+      )
       // Bottom collapsible sections matching VS Code Source Control
       .when(Boolean(this.root), (el) => el
-        .child(this.renderGraphSection(t))
-        .child(this.renderBottomSection("branches", "Branches", branchBody, t))
-        .child(this.renderBottomSection("remotes", "Remotes", remoteBody, t))
-        .child(this.renderBottomSection("stashes", "Stashes", stashBody, t)));
+        .child(this.renderGraphSection(t, graphTargetH))
+        .child(this.renderBottomSection("branches", "Branches", branchBody, branchesH, t))
+        .child(this.renderBottomSection("remotes", "Remotes", remoteBody, remotesH, t))
+        .child(this.renderBottomSection("stashes", "Stashes", stashBody, stashesH, t)));
   }
 }

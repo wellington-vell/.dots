@@ -9,13 +9,15 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, exec, theme, settings, props, checking, openOverlay, nextCommand } from "herdr";
 import { parseRichBody, fetchMedia, fetchAvatar, prepareVideoClip } from "./media.js";
-import { renderMarkdownBlocks, renderInlineText, prewarmBlocks } from "./markdown.js";
+import { renderMarkdownBlocks, renderInlineText, prewarmBlocks, estimateBlocksHeight } from "./markdown.js";
 import { highlightCode, highlightKey, getCachedHighlight } from "./highlight.js";
+import { renderMermaidDiagram, mermaidKey } from "./diagrams.js";
 import { ghTheme } from "./theme.js";
 import Lightbox from "./lightbox.js";
 
 const ghTabs = globalThis[Symbol.for("herdr.ghTabs.v1")] ??= new Map();
 const ghCompare = globalThis[Symbol.for("herdr.ghComparePick.v1")] ??= { pick: null };
+const ghExpandedComments = globalThis[Symbol.for("herdr.ghExpandedComments.v1")] ??= new Map();
 
 const ICON = {
   prOpen: "mods/cc-gh-view/icons/git-pull-request.svg",
@@ -188,8 +190,12 @@ export default class GhView extends View {
     this.collapsedThreads = new Set();
     this.openDetails = new Map(); // detKey -> boolean (overrides default open attr)
     this.expandedCode = new Set();
+    this.wrappedCode = new Set();
+    this.mermaidSourceMode = new Set();
     this.copiedKey = null;
+    this.taskError = null;
     this._hiRequested = new Set();
+    this._mmdRequested = new Set();
     this.registerTab();
     if (checking()) return;
     cx.timer.every(120, (cx) => {
@@ -258,22 +264,74 @@ export default class GhView extends View {
     });
   }
 
+  requestMermaid(code, isLight, cx) {
+    const key = mermaidKey(code, isLight);
+    if (this._mmdRequested.has(key)) return;
+    this._mmdRequested.add(key);
+    const seq = this.seq;
+    cx.spawn(async (cx) => {
+      const res = await renderMermaidDiagram(code, isLight);
+      if (res && this.seq === seq) cx.notify();
+    });
+  }
+
+  toggleTaskCheckbox(target, markerOffset, nextChecked, cx) {
+    if (!target || typeof target.getBody !== "function" || !target.endpoint) return;
+    const prevBody = target.getBody();
+    if (typeof prevBody !== "string" || markerOffset < 0 || markerOffset >= prevBody.length) return;
+    const curChar = prevBody[markerOffset];
+    if (curChar !== " " && curChar !== "x" && curChar !== "X") return;
+
+    const nextBody = prevBody.slice(0, markerOffset) + (nextChecked ? "x" : " ") + prevBody.slice(markerOffset + 1);
+    const prevParsed = target.getParsed();
+    const nextParsed = parseRichBody(nextBody, target.bodyHtml || "", this.p?.repoName || "");
+    const baseCtx = this.makeLinkCtx(nextParsed);
+    prewarmBlocks(nextParsed.blocks, baseCtx);
+
+    target.setBody(nextBody, nextParsed);
+    this.taskError = null;
+    cx.notify();
+
+    const seq = this.seq;
+    const method = target.method || "PATCH";
+    const payload = JSON.stringify({ body: nextBody });
+    cx.spawn(async (cx) => {
+      const res = await exec("sh", [
+        "-c",
+        'printf "%s" "$1" | gh api -X "$2" "$3" --input - >/dev/null',
+        "sh",
+        payload,
+        method,
+        target.endpoint,
+      ], { cwd: this.p?.repo || undefined, timeout: 20_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      if (!res || res.code !== 0) {
+        target.setBody(prevBody, prevParsed);
+        this.taskError = `Couldn't update checkbox: ${(res?.stderr || "permission denied or API error").trim().split("\n")[0].slice(0, 120)}`;
+        cx.notify();
+        cx.timer.after(4500, (cx2) => {
+          this.taskError = null;
+          cx2.notify();
+        });
+      }
+    });
+  }
+
   toggleDetails(detKey, defaultOpen, cx, innerBlocks = null) {
     const cur = this.openDetails.has(detKey) ? this.openDetails.get(detKey) : Boolean(defaultOpen);
     const next = !cur;
     this.openDetails.set(detKey, next);
     if (next && innerBlocks?.length) {
       const ghPalette = ghTheme(theme());
-      const seq = this.seq;
       const walk = (bs) => {
         for (const b of bs ?? []) {
           if (b.type === "code" && b.lang) this.requestHighlight(b.code, b.lang, ghPalette.batTheme, cx);
+          else if (b.type === "mermaid") this.requestMermaid(b.code, ghPalette.isLight, cx);
           else if (b.type === "blockquote") walk(b.blocks);
           else if (b.type === "list") for (const it of b.items ?? []) walk(it.children);
         }
       };
       walk(innerBlocks);
-      void seq;
     }
     cx.notify();
   }
@@ -340,18 +398,19 @@ export default class GhView extends View {
         const avatarUrls = new Set();
         if (issue.user?.avatar_url) avatarUrls.add(issue.user.avatar_url);
 
-        const bodyParsed = parseRichBody(issue.body || "", issue.body_html || "");
+        const bodyParsed = parseRichBody(issue.body || "", issue.body_html || "", p.repoName);
         const allMedia = new Map();
         for (const m of bodyParsed.mediaList) allMedia.set(m.url, m);
 
         const timeline = [];
         for (const c of comments) {
           if (c.user?.avatar_url) avatarUrls.add(c.user.avatar_url);
-          const parsed = parseRichBody(c.body || "", c.body_html || "");
+          const parsed = parseRichBody(c.body || "", c.body_html || "", p.repoName);
           for (const m of parsed.mediaList) if (!allMedia.has(m.url)) allMedia.set(m.url, m);
           const author = c.user?.login ?? "unknown";
           timeline.push({
             id: `c-${c.id}`,
+            dbId: c.id,
             kind: "comment",
             author,
             avatarUrl: c.user?.avatar_url || "",
@@ -359,6 +418,7 @@ export default class GhView extends View {
             badge: formatRoleBadge(c.author_association, author === issueAuthor),
             at: Date.parse(c.created_at || "") || 0,
             rawBody: c.body || "",
+            bodyHtml: c.body_html || "",
             parsed,
             reactions: c.reactions || null,
             url: c.html_url,
@@ -404,17 +464,19 @@ export default class GhView extends View {
             };
             threadsByRoot.set(root.id, th);
           }
-          const parsed = parseRichBody(rc.body || "", rc.body_html || "");
+          const parsed = parseRichBody(rc.body || "", rc.body_html || "", p.repoName);
           for (const m of parsed.mediaList) if (!allMedia.has(m.url)) allMedia.set(m.url, m);
           const author = rc.user?.login ?? "unknown";
           th.comments.push({
             id: `rc-${rc.id}`,
+            dbId: rc.id,
             author,
             avatarUrl: rc.user?.avatar_url || "",
             isAuthor: author === issueAuthor,
             badge: formatRoleBadge(rc.author_association, author === issueAuthor),
             at: Date.parse(rc.created_at || "") || 0,
             rawBody: rc.body || "",
+            bodyHtml: rc.body_html || "",
             parsed,
             reactions: rc.reactions || null,
             url: rc.html_url,
@@ -442,12 +504,13 @@ export default class GhView extends View {
           const state = String(r.state || "COMMENTED").toUpperCase();
           if (!hasBody && state === "COMMENTED" && !threads.length) continue;
           matchedReviewIds.add(r.id);
-          const parsed = hasBody ? parseRichBody(r.body || "", r.body_html || "") : { blocks: [], mediaList: [], htmlLinks: new Map() };
+          const parsed = hasBody ? parseRichBody(r.body || "", r.body_html || "", p.repoName) : { blocks: [], mediaList: [], htmlLinks: new Map(), refDefs: new Map() };
           for (const m of parsed.mediaList) if (!allMedia.has(m.url)) allMedia.set(m.url, m);
           threads.sort((a, b) => a.at - b.at);
           const author = r.user?.login ?? "unknown";
           timeline.push({
             id: `rev-${r.id}`,
+            dbId: r.id,
             kind: "review",
             state,
             author,
@@ -456,6 +519,7 @@ export default class GhView extends View {
             badge: formatRoleBadge(r.author_association, author === issueAuthor),
             at: Date.parse(r.submitted_at || "") || (threads[0]?.at ?? 0),
             rawBody: r.body || "",
+            bodyHtml: r.body_html || "",
             parsed,
             threads,
             url: r.html_url || issue.html_url,
@@ -477,9 +541,11 @@ export default class GhView extends View {
         const yieldTick = () => new Promise((r) => cx.timer.after(0, () => r()));
         const ghPalette = ghTheme(theme());
         const codeQueue = [];
+        const mermaidQueue = [];
         const collectCode = (blocks) => {
           for (const b of blocks ?? []) {
             if (b.type === "code" && b.lang) codeQueue.push({ code: b.code, lang: b.lang });
+            else if (b.type === "mermaid") mermaidQueue.push(b.code);
             else if (b.type === "blockquote") collectCode(b.blocks);
             else if (b.type === "details" && b.open) collectCode(b.blocks);
             else if (b.type === "list") for (const it of b.items ?? []) collectCode(it.children);
@@ -502,13 +568,19 @@ export default class GhView extends View {
           state: pr?.state || (issue.state || "open").toUpperCase(),
           isDraft: Boolean(pr?.isDraft),
         };
-        prewarmBlocks(bodyParsed.blocks, { ...baseCtx, htmlLinks: bodyParsed.htmlLinks });
+        const ctxFor = (parsed) => ({
+          ...baseCtx,
+          htmlLinks: parsed?.htmlLinks || new Map(),
+          refDefs: parsed?.refDefs || null,
+          footnoteIndex: parsed?.blocks?.footnoteIndex || null,
+        });
+        prewarmBlocks(bodyParsed.blocks, ctxFor(bodyParsed));
         collectCode(bodyParsed.blocks);
         for (const item of timeline) {
           await yieldTick();
           if (this.seq !== seq) return;
           if (item.parsed) {
-            prewarmBlocks(item.parsed.blocks, { ...baseCtx, htmlLinks: item.parsed.htmlLinks });
+            prewarmBlocks(item.parsed.blocks, ctxFor(item.parsed));
             collectCode(item.parsed.blocks);
           }
           if (item.kind === "review") {
@@ -516,14 +588,14 @@ export default class GhView extends View {
               if (collapsedThreads.has(th.id)) continue;
               collectThreadHunk(th);
               for (const c of th.comments ?? []) {
-                prewarmBlocks(c.parsed.blocks, { ...baseCtx, htmlLinks: c.parsed.htmlLinks });
+                prewarmBlocks(c.parsed.blocks, ctxFor(c.parsed));
                 collectCode(c.parsed.blocks);
               }
             }
           } else if (item.kind === "thread" && !collapsedThreads.has(item.id)) {
             collectThreadHunk(item);
             for (const c of item.comments ?? []) {
-              prewarmBlocks(c.parsed.blocks, { ...baseCtx, htmlLinks: c.parsed.htmlLinks });
+              prewarmBlocks(c.parsed.blocks, ctxFor(c.parsed));
               collectCode(c.parsed.blocks);
             }
           }
@@ -531,6 +603,13 @@ export default class GhView extends View {
 
         this.loading = false;
         cx.notify();
+
+        // Render Mermaid diagrams asynchronously in background.
+        if (mermaidQueue.length) {
+          for (const mCode of mermaidQueue) {
+            this.requestMermaid(mCode, ghPalette.isLight, cx);
+          }
+        }
 
         // Highlight visible code blocks asynchronously in background via bat.
         if (codeQueue.length) {
@@ -858,7 +937,11 @@ export default class GhView extends View {
       ));
   }
 
-  renderMediaItem(item, maxWidth, idPrefix, gh, cx, headerLabel = "") {
+  renderMediaItem(rawItem, maxWidth, idPrefix, gh, cx, headerLabel = "") {
+    if (!rawItem) return null;
+    if (rawItem.themeOnly === "dark" && gh.isLight) return null;
+    if (rawItem.themeOnly === "light" && !gh.isLight) return null;
+    const item = gh.isLight ? (rawItem.light || rawItem) : (rawItem.dark || rawItem);
     const entry = this.media.get(item.url);
     const wCap = Math.max(160, Math.floor(maxWidth));
 
@@ -1019,12 +1102,15 @@ export default class GhView extends View {
       state,
       isDraft: Boolean(this.pr?.isDraft),
       htmlLinks: parsed?.htmlLinks || new Map(),
+      refDefs: parsed?.refDefs || null,
+      footnoteIndex: parsed?.blocks?.footnoteIndex || null,
     };
   }
 
-  renderBlocks(parsed, contentW, scopeId, gh, cx) {
-    const blocks = parsed?.blocks ?? [];
-    if (!blocks.length) return [div().text_size(13.5).italic().text_color(gh.fgMuted).child("No description provided.")];
+  renderBlocks(parsed, contentW, scopeId, gh, cx, taskTarget = null, blockLimit = null) {
+    const allBlocks = parsed?.blocks ?? [];
+    if (!allBlocks.length) return [div().text_size(13.5).italic().text_color(gh.fgMuted).child("No description provided.")];
+    const blocks = blockLimit != null ? allBlocks.slice(0, blockLimit) : allBlocks;
     const mono = settings().font_family ?? "JetBrains Mono";
     const ctx = this.makeLinkCtx(parsed);
 
@@ -1043,38 +1129,77 @@ export default class GhView extends View {
         else this.expandedCode.add(codeId);
         cx2.notify();
       },
+      wrappedCode: this.wrappedCode,
+      toggleWrapCode: (codeId, cx2) => {
+        if (this.wrappedCode.has(codeId)) this.wrappedCode.delete(codeId);
+        else this.wrappedCode.add(codeId);
+        cx2.notify();
+      },
+      mermaidSourceMode: this.mermaidSourceMode,
+      toggleMermaidMode: (mmdId, cx2) => {
+        if (this.mermaidSourceMode.has(mmdId)) this.mermaidSourceMode.delete(mmdId);
+        else this.mermaidSourceMode.add(mmdId);
+        cx2.notify();
+      },
+      onOpenMermaidLightbox: (mmd) => {
+        if (!mmd?.relPath) return;
+        this.openLightbox([{
+          kind: "image",
+          url: mmd.relPath,
+          relPath: mmd.relPath,
+          absPath: mmd.absPath,
+          width: mmd.width || 720,
+          height: mmd.height || 360,
+          alt: "Mermaid diagram",
+          label: "Mermaid diagram",
+        }]);
+      },
       copiedKey: this.copiedKey,
       onCopyCode: (key, code, cx2) => this.copyWithFeedback(key, code, cx2),
+      onToggleTask: taskTarget
+        ? (markerOffset, nextChecked, cx2) => this.toggleTaskCheckbox(taskTarget, markerOffset, nextChecked, cx2)
+        : null,
       requestHighlight: null,
-      renderMediaBlock: (b, idx, id) =>
-        v_flex().id(id).flex_none().w_full().gap(10).children(
-          b.items.map((item, j) => this.renderMediaItem(item, contentW, `${id}-m${j}`, gh, cx))
-        ),
+      renderMediaBlock: (b, idx, id) => {
+        const rendered = b.items.map((item, j) => this.renderMediaItem(item, contentW, `${id}-m${j}`, gh, cx)).filter(Boolean);
+        return rendered.length ? v_flex().id(id).flex_none().w_full().gap(10).children(rendered) : div();
+      },
       renderMediaGridBlock: (b, idx, id) => {
         const cols = Math.max(b.headers.length, ...b.rows.map((r) => r.length), 1);
         const cellW = Math.max(160, Math.floor((contentW - 24 - (cols - 1) * 12) / cols));
+        const hasHeaders = b.headers.some((h) => String(h || "").trim().length > 0);
         return v_flex().id(id).flex_none().w_full().rounded(6).border_1().border_color(gh.border).overflow_hidden().bg(gh.canvas)
-          .child(h_flex().w_full().px(12).py(7).gap(12).border_b(1).border_color(gh.border).bg(gh.surface)
-            .children(b.headers.map((h, ci) => div().id(`${id}-gh-${ci}`).flex_1().min_w(0).text_size(12.5).font_semibold().text_color(gh.fgStrong).child(h))))
+          .when(hasHeaders, (el) => el.child(
+            h_flex().w_full().px(12).py(7).gap(12).border_b(1).border_color(gh.border).bg(gh.surface)
+              .children(b.headers.map((h, ci) => div().id(`${id}-gh-${ci}`).flex_1().min_w(0).text_size(12.5).font_semibold().text_color(gh.fgStrong).child(h)))
+          ))
           .children(b.rows.map((row, ri) =>
             h_flex().id(`${id}-gr-${ri}`).w_full().p(10).gap(12).items_start()
               .when(ri > 0, (el) => el.border_t(1).border_color(gh.border))
-              .children(row.map((cell, ci) =>
-                v_flex().id(`${id}-gc-${ri}-${ci}`).flex_1().min_w(0).gap(6)
-                  .children(cell.media.map((item, mi) => this.renderMediaItem(item, cellW, `${id}-gc-${ri}-${ci}-${mi}`, gh, cx, b.headers?.[ci] ?? "")))
+              .children(row.map((cell, ci) => {
+                const mediaEls = cell.media
+                  .map((item, mi) => this.renderMediaItem(item, cellW, `${id}-gc-${ri}-${ci}-${mi}`, gh, cx, b.headers?.[ci] ?? ""))
+                  .filter(Boolean);
+                return v_flex().id(`${id}-gc-${ri}-${ci}`).flex_1().min_w(0).gap(6)
+                  .children(mediaEls)
                   .when(Boolean(cell.text), (el) => el.child(
                     renderInlineText(cell.text, { gh, mono, fontSize: 12.5, lineH: 1.45, baseColor: gh.fgMuted, ctx, openUrl, idBase: `${id}-gt-${ri}-${ci}` })
-                  ))
-              ))
+                  ));
+              }))
           ));
       },
     });
   }
 
-  renderCommentCard({ id, author, avatarUrl, badge, isAuthor, actionText = "commented", at, rawBody, parsed, reactions, url, headerExtra }, maxWidth, gh, cx, showAvatar = true) {
+  renderCommentCard({ id, author, avatarUrl, badge, isAuthor, actionText = "commented", at, rawBody, parsed, reactions, url, headerExtra, taskTarget = null, collapsible = false }, maxWidth, gh, cx, showAvatar = true) {
     const cardW = showAvatar ? Math.max(300, maxWidth - 48) : maxWidth;
     const copyId = `${id}-cpmd`;
     const isCopied = this.copiedKey === copyId;
+    const expandKey = `${this.p?.repoName || ""}#${this.p?.number || ""}:${id}`;
+    const estH = collapsible ? estimateBlocksHeight(parsed?.blocks) : 0;
+    const isTall = collapsible && estH > 680;
+    const isExpanded = !isTall || Boolean(ghExpandedComments.get(expandKey));
+    const blockLimit = isTall && !isExpanded ? 8 : null;
 
     const card = v_flex().id(id).flex_1().min_w(0).rounded(6).border_1()
       .border_color(isAuthor ? gh.authorBorder : gh.border).bg(gh.canvas).overflow_hidden()
@@ -1099,9 +1224,25 @@ export default class GhView extends View {
             .on_click((_e, cx2) => this.copyWithFeedback(copyId, rawBody, cx2))
             .child(svg(isCopied ? ICON.check : ICON.copy).size(13).text_color(isCopied ? gh.openIcon : gh.fgMuted))
         )))
-      // Card body + reactions footer
+      // Card body + optional collapse toggle + reactions footer
       .child(v_flex().flex_none().px(16).py(16).gap(12)
-        .children(this.renderBlocks(parsed, cardW - 32, id, gh, cx))
+        .child(
+          v_flex().w_full().gap(12)
+            .when(isTall && !isExpanded, (el) => el.max_h(340).overflow_hidden())
+            .children(this.renderBlocks(parsed, cardW - 32, id, gh, cx, taskTarget, blockLimit))
+        )
+        .when(isTall, (el) => el.child(
+          h_flex().w_full().pt(4).border_t(1).border_color(gh.borderSubtle).items_center().justify_center()
+            .child(
+              div().id(`${id}-exp`).px(12).py(4).rounded(6).bg(gh.surface).border_1().border_color(gh.border)
+                .text_size(12).font_medium().text_color(gh.link).cursor_pointer().hover((s) => s.bg(gh.hover))
+                .on_click((_e, cx2) => {
+                  ghExpandedComments.set(expandKey, !isExpanded);
+                  cx2.notify();
+                })
+                .child(isExpanded ? "Show less" : "Show full comment")
+            )
+        ))
         .child(this.renderReactions(reactions, url, id, gh)));
 
     if (!showAvatar) return card;
@@ -1193,7 +1334,16 @@ export default class GhView extends View {
                     .text_size(11).font_medium().text_color(gh.fgMuted).child(c.badge)
                 )))
               .when(c.parsed.blocks.length > 0, (b) => b.child(
-                v_flex().flex_none().gap(10).children(this.renderBlocks(c.parsed, maxWidth - 72, c.id, gh, cx))
+                v_flex().flex_none().gap(10).children(
+                  this.renderBlocks(c.parsed, maxWidth - 72, c.id, gh, cx, c.dbId && this.p?.repoName ? {
+                    endpoint: `repos/${this.p.repoName}/pulls/comments/${c.dbId}`,
+                    method: "PATCH",
+                    bodyHtml: c.bodyHtml,
+                    getBody: () => c.rawBody,
+                    getParsed: () => c.parsed,
+                    setBody: (nextBody, nextParsed) => { c.rawBody = nextBody; c.parsed = nextParsed; },
+                  } : null)
+                )
               ))
               .child(this.renderReactions(c.reactions, c.url, c.id, gh)));
         }))
@@ -1433,6 +1583,17 @@ export default class GhView extends View {
                 parsed: this.bodyParsed,
                 reactions: this.issue.reactions || null,
                 url: this.issue.html_url || p.url,
+                taskTarget: p.repoName && p.number ? {
+                  endpoint: `repos/${p.repoName}/issues/${p.number}`,
+                  method: "PATCH",
+                  bodyHtml: this.issue.body_html || "",
+                  getBody: () => this.issue?.body || "",
+                  getParsed: () => this.bodyParsed,
+                  setBody: (nextBody, nextParsed) => {
+                    if (this.issue) this.issue.body = nextBody;
+                    this.bodyParsed = nextParsed;
+                  },
+                } : null,
               }, contentW, gh, cx, showAvatars)
             ))
             // PR CI checks summary card
@@ -1499,6 +1660,15 @@ export default class GhView extends View {
                         parsed: item.parsed,
                         reactions: null,
                         url: item.url,
+                        collapsible: true,
+                        taskTarget: item.dbId && p.repoName && p.number ? {
+                          endpoint: `repos/${p.repoName}/pulls/${p.number}/reviews/${item.dbId}`,
+                          method: "PUT",
+                          bodyHtml: item.bodyHtml,
+                          getBody: () => item.rawBody,
+                          getParsed: () => item.parsed,
+                          setBody: (nextBody, nextParsed) => { item.rawBody = nextBody; item.parsed = nextParsed; },
+                        } : null,
                         headerExtra: h_flex().gap(8).items_center()
                           .when(item.state !== "COMMENTED", (r) => r.child(
                             div().px(7).py(1).rounded(12).bg(revBg).border_1().border_color(`${revColor}66`)
@@ -1533,10 +1703,29 @@ export default class GhView extends View {
               }
               return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
                 .child(connector)
-                .child(this.renderCommentCard(item, contentW, gh, cx, showAvatars));
+                .child(this.renderCommentCard({
+                  ...item,
+                  collapsible: true,
+                  taskTarget: item.dbId && p.repoName ? {
+                    endpoint: `repos/${p.repoName}/issues/comments/${item.dbId}`,
+                    method: "PATCH",
+                    bodyHtml: item.bodyHtml,
+                    getBody: () => item.rawBody,
+                    getParsed: () => item.parsed,
+                    setBody: (nextBody, nextParsed) => { item.rawBody = nextBody; item.parsed = nextParsed; },
+                  } : null,
+                }, contentW, gh, cx, showAvatars));
             }))))
           // Files Changed tab
           .when(this.tab === "files", (f) => f.child(this.renderFilesTab(gh, cx))))))
+      // Subtle transient error banner if a task checkbox API mutation fails
+      .when(Boolean(this.taskError), (el) => el.child(
+        h_flex().id("ghv-task-err").flex_none().w_full().px(16).py(8).gap(10).items_center()
+          .bg(gh.delBg).border_t(1).border_color(gh.delFg)
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(gh.delFg).child(this.taskError))
+          .child(div().id("ghv-task-err-x").px(6).py(2).rounded(4).text_size(11.5).text_color(gh.delFg).cursor_pointer()
+            .on_click((_e, cx2) => { this.taskError = null; cx2.notify(); }).child("✕"))
+      ))
       // Bottom compare status bar when 1st image has been Alt+Clicked
       .when(Boolean(picked), (el) => el.child(
         h_flex().id("ghv-compare-bar").h(44).flex_none().w_full().px(16).gap(10).items_center()

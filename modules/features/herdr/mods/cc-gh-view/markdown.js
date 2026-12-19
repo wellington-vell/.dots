@@ -1,11 +1,17 @@
 // GitHub Flavored Markdown (GFM) block + inline parser and GPUI Primer renderer.
-// Optimized for QuickJS render budgets: caches inline parses, merges plain text runs
-// into compact wrap phrases, inherits typography on row containers, and paginates huge
-// code blocks while keeping Copy 100% full-content.
+// Supports: headings (ATX & Setext), paragraphs, hard breaks (spaces / \ / <br>),
+// inline & reference links/images, GitHub reference autolinks (#123, GH-123, owner/repo#123,
+// commit SHAs, @user & @org/team), :emoji: shortcodes, single/double-tilde strike, <sup>/<sub>,
+// <kbd>, bordered GFM tables with Copy, collapsible <details>, nested lists + interactive task
+// checkboxes with source offsets, blockquotes + GitHub Alerts with Primer Octicons, footnotes,
+// fenced & indented code blocks with bat 24-bit highlighting + language header + Wrap + Copy,
+// Mermaid diagrams, and LaTeX math ($...$, $$...$$, ```math).
 
-import { div, svg } from "gpui-kit";
+import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { getCachedHighlight } from "./highlight.js";
+import { expandGithubEmojiAliases } from "./emoji.js";
+import { formatLatexMath, getCachedMermaid } from "./diagrams.js";
 
 const ICON = {
   prOpen: "mods/cc-gh-view/icons/git-pull-request.svg",
@@ -16,9 +22,14 @@ const ICON = {
   issueClosed: "mods/cc-gh-view/icons/issue-closed.svg",
   copy: "mods/cc-gh-view/icons/copy.svg",
   check: "mods/cc-gh-view/icons/check.svg",
+  alertNote: "mods/cc-gh-view/icons/info.svg",
+  alertTip: "mods/cc-gh-view/icons/light-bulb.svg",
+  alertImportant: "mods/cc-gh-view/icons/report.svg",
+  alertWarning: "mods/cc-gh-view/icons/alert.svg",
+  alertCaution: "mods/cc-gh-view/icons/stop.svg",
 };
 
-const inlineClusterCache = globalThis[Symbol.for("herdr.ghInlineCache.v2")] ??= new Map();
+const inlineClusterCache = globalThis[Symbol.for("herdr.ghInlineCache.v3")] ??= new Map();
 
 export function unescapeHtml(s) {
   return String(s || "")
@@ -59,6 +70,48 @@ export function extractHtmlLinkMap(bodyHtml) {
 }
 
 // ---------------------------------------------------------------------------
+// Reference definitions & footnote pre-pass
+// ---------------------------------------------------------------------------
+
+function matchFence(line) {
+  const m = line.match(/^\s*(`{3,}|~{3,})\s*(.*)$/);
+  if (!m) return null;
+  // Backtick fence info string cannot contain backticks (CommonMark) -> inline code, not fence.
+  if (m[1][0] === "`" && m[2].includes("`")) return null;
+  return { char: m[1][0], len: m[1].length, info: (m[2] || "").trim() };
+}
+
+function isClosingFence(line, fence) {
+  const m = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+  return Boolean(m && m[1][0] === fence.char && m[1].length >= fence.len);
+}
+
+const REF_DEF_RE = /^[ ]{0,3}\[(?!\^)([^\]]{1,500})\]:[ \t]*<?([^\s>]+)>?(?:[ \t]+(?:"([^"]*)"|'([^']*)'|\(([^)]*)\)))?[ \t]*$/;
+const FN_DEF_RE = /^[ ]{0,3}\[\^([^\s\]]+)\]:[ \t]*(.*)$/;
+
+export function extractReferenceDefinitions(markdown) {
+  const defs = new Map();
+  const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
+  let inF = null;
+  for (const line of lines) {
+    if (inF) {
+      if (isClosingFence(line, inF)) inF = null;
+      continue;
+    }
+    const fm = matchFence(line);
+    if (fm) { inF = fm; continue; }
+    const m = line.match(REF_DEF_RE);
+    if (m) {
+      const key = m[1].trim().replace(/\s+/g, " ").toLowerCase();
+      if (key && !defs.has(key)) {
+        defs.set(key, { url: unescapeHtml(m[2]), title: m[3] ?? m[4] ?? m[5] ?? "" });
+      }
+    }
+  }
+  return defs;
+}
+
+// ---------------------------------------------------------------------------
 // Block-level GFM parser
 // ---------------------------------------------------------------------------
 
@@ -92,12 +145,38 @@ function parseTableAligns(sepLine) {
   });
 }
 
+export function serializeTableMarkdown(headers, aligns, rows) {
+  const esc = (s) => String(s || "").replace(/\|/g, "\\|").replace(/\n/g, " ");
+  const hdr = `| ${headers.map(esc).join(" | ")} |`;
+  const sep = `| ${headers.map((_, i) => {
+    const a = aligns?.[i] || "left";
+    return a === "center" ? ":---:" : a === "right" ? "---:" : "---";
+  }).join(" | ")} |`;
+  const body = rows.map((r) => `| ${r.map(esc).join(" | ")} |`);
+  return [hdr, sep, ...body].join("\n");
+}
+
 function isHrLine(line) {
   const s = line.trim();
   return /^(-{3,}|\*{3,}|_{3,})$/.test(s) || /^([*-_])(\s+\1){2,}$/.test(s);
 }
 
-function matchListItem(line) {
+function isSetextUnderline(line) {
+  const m = line.match(/^[ ]{0,3}(=+|-+)[ \t]*$/);
+  return m ? (m[1][0] === "=" ? 1 : 2) : 0;
+}
+
+function isIndentedCodeLine(line) {
+  return /^(?: {4}|\t)/.test(line) && line.trim().length > 0;
+}
+
+function stripIndent4(line) {
+  if (line.startsWith("\t")) return line.slice(1);
+  if (line.startsWith("    ")) return line.slice(4);
+  return line.replace(/^[ \t]{1,4}/, "");
+}
+
+function matchListItem(line, lineOffset = null) {
   const m = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
   if (!m) return null;
   const indent = m[1].replace(/\t/g, "  ").length;
@@ -105,27 +184,159 @@ function matchListItem(line) {
   const ordered = /^\d/.test(rawMarker);
   let rest = m[3];
   let checked = null;
-  const taskM = rest.match(/^\[([ xX])\]\s+(.*)$/);
+  let markerOffset = null;
+  const taskM = rest.match(/^\[([ xX])\](?:\s+(.*)|$)/);
   if (taskM) {
     checked = taskM[1].toLowerCase() === "x";
-    rest = taskM[2];
+    if (lineOffset !== null && lineOffset !== undefined) {
+      const restStart = line.length - rest.length;
+      markerOffset = lineOffset + restStart + 1; // points directly at ' ', 'x', or 'X'
+    }
+    rest = taskM[2] ?? "";
   }
-  return { indent, ordered, marker: ordered ? rawMarker : "•", checked, text: rest };
+  return { indent, ordered, marker: ordered ? rawMarker : "•", checked, markerOffset, text: rest };
 }
 
-function matchFence(line) {
-  const m = line.match(/^\s*(`{3,}|~{3,})\s*(.*)$/);
-  if (!m) return null;
-  return { char: m[1][0], len: m[1].length, info: (m[2] || "").trim() };
+function splitLinesWithOffsets(markdown) {
+  const src = String(markdown || "");
+  const out = [];
+  let pos = 0;
+  while (pos <= src.length) {
+    const nl = src.indexOf("\n", pos);
+    if (nl === -1) {
+      const raw = src.slice(pos);
+      out.push({ text: raw.endsWith("\r") ? raw.slice(0, -1) : raw, offset: pos });
+      break;
+    }
+    const raw = src.slice(pos, nl);
+    out.push({ text: raw.endsWith("\r") ? raw.slice(0, -1) : raw, offset: pos });
+    pos = nl + 1;
+  }
+  return out;
 }
 
-function isClosingFence(line, fence) {
-  const m = line.match(/^\s*(`{3,}|~{3,})\s*$/);
-  return Boolean(m && m[1][0] === fence.char && m[1].length >= fence.len);
+function parseSimpleHtmlBlock(lines, startIdx, hooks) {
+  const first = (lines[startIdx] || "").trim();
+
+  // <hr> / <hr/>
+  if (/^<hr\b[^>]*\/?>$/i.test(first)) {
+    return { nextIdx: startIdx + 1, blocks: [{ type: "hr" }] };
+  }
+
+  // <h1..6>...</h1..6> (single or up to 4 lines)
+  const hOpen = first.match(/^<h([1-6])\b[^>]*>([\s\S]*)$/i);
+  if (hOpen) {
+    const level = Number(hOpen[1]);
+    const closeRe = new RegExp(`<\\/h${level}\\s*>`, "i");
+    let j = startIdx;
+    const parts = [hOpen[2]];
+    while (j < Math.min(lines.length, startIdx + 5) && !closeRe.test(parts[parts.length - 1])) {
+      j++;
+      if (j < lines.length) parts.push(lines[j]);
+    }
+    const joined = parts.join(" ");
+    if (closeRe.test(joined)) {
+      const inner = joined.replace(closeRe, "").trim();
+      return { nextIdx: j + 1, blocks: [{ type: "heading", level, text: inner }] };
+    }
+  }
+
+  // <pre>...</pre>
+  if (/^<pre\b/i.test(first)) {
+    let j = startIdx;
+    const maxEnd = Math.min(lines.length, startIdx + 200);
+    while (j < maxEnd && !/<\/pre\s*>/i.test(lines[j])) j++;
+    if (j < maxEnd && /<\/pre\s*>/i.test(lines[j])) {
+      const raw = lines.slice(startIdx, j + 1).join("\n");
+      const codeM = raw.match(/<pre\b[^>]*>\s*(?:<code\b([^>]*)>)?([\s\S]*?)(?:<\/code>\s*)?<\/pre\s*>/i);
+      if (codeM) {
+        const clsM = (codeM[1] || "").match(/language-([a-z0-9_+-]+)/i);
+        const code = unescapeHtml(codeM[2]).replace(/^\n/, "").replace(/\n$/, "");
+        return { nextIdx: j + 1, blocks: [{ type: "code", lang: clsM?.[1] || "", code }] };
+      }
+    }
+  }
+
+  // <blockquote>...</blockquote>
+  if (/^<blockquote\b/i.test(first)) {
+    let j = startIdx;
+    const maxEnd = Math.min(lines.length, startIdx + 100);
+    while (j < maxEnd && !/<\/blockquote\s*>/i.test(lines[j])) j++;
+    if (j < maxEnd && /<\/blockquote\s*>/i.test(lines[j])) {
+      const raw = lines.slice(startIdx, j + 1).join("\n");
+      const inner = raw.replace(/^[\s\S]*?<blockquote\b[^>]*>/i, "").replace(/<\/blockquote\s*>[\s\S]*$/i, "").trim();
+      return {
+        nextIdx: j + 1,
+        blocks: [{ type: "blockquote", alert: null, blocks: parseMarkdownBlocks(inner, hooks, { trackOffsets: false }) }],
+      };
+    }
+  }
+
+  // <ul>...</ul> or <ol>...</ol>
+  const listOpen = first.match(/^<(ul|ol)\b/i);
+  if (listOpen) {
+    const tag = listOpen[1].toLowerCase();
+    const closeRe = new RegExp(`<\\/${tag}\\s*>`, "i");
+    let j = startIdx;
+    const maxEnd = Math.min(lines.length, startIdx + 120);
+    while (j < maxEnd && !closeRe.test(lines[j])) j++;
+    if (j < maxEnd && closeRe.test(lines[j])) {
+      const raw = lines.slice(startIdx, j + 1).join("\n");
+      const items = [];
+      let num = 1;
+      for (const liM of raw.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li\s*>/gi)) {
+        const inner = liM[1].replace(/<\/?p\b[^>]*>/gi, " ").replace(/\s+/g, " ").trim();
+        items.push({
+          marker: tag === "ol" ? `${num++}.` : "•",
+          checked: null,
+          markerOffset: null,
+          text: inner,
+          children: [],
+        });
+      }
+      if (items.length) {
+        return { nextIdx: j + 1, blocks: [{ type: "list", ordered: tag === "ol", items }] };
+      }
+    }
+  }
+
+  // Simple <div align="...">...</div> or <p align="...">...</p> or <center>...</center>
+  const wrapOpen = first.match(/^<(div|p|center)\b([^>]*)>([\s\S]*)$/i);
+  if (wrapOpen) {
+    const tag = wrapOpen[1].toLowerCase();
+    const closeRe = new RegExp(`<\\/${tag}\\s*>`, "i");
+    const openRe = new RegExp(`<${tag}\\b`, "gi");
+    const closeAllRe = new RegExp(`<\\/${tag}\\s*>`, "gi");
+    let depth = 0;
+    let j = startIdx;
+    const maxEnd = Math.min(lines.length, startIdx + 60);
+    for (; j < maxEnd; j++) {
+      depth += (lines[j].match(openRe) || []).length - (lines[j].match(closeAllRe) || []).length;
+      if (depth <= 0) break;
+    }
+    if (depth === 0 && j < maxEnd && closeRe.test(lines[j])) {
+      const raw = lines.slice(startIdx, j + 1).join("\n");
+      const inner = raw.replace(new RegExp(`^\\s*<${tag}\\b[^>]*>`, "i"), "")
+        .replace(new RegExp(`<\\/${tag}\\s*>\\s*$`, "i"), "").trim();
+      if (inner) {
+        return { nextIdx: j + 1, blocks: parseMarkdownBlocks(inner, hooks, { trackOffsets: false }) };
+      }
+      return { nextIdx: j + 1, blocks: [] };
+    }
+  }
+
+  return null;
 }
 
-export function parseMarkdownBlocks(markdown, hooks = null) {
-  const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
+export function parseMarkdownBlocks(markdown, hooks = null, opts = {}) {
+  const trackOffsets = opts.trackOffsets !== false;
+  const lineEntries = splitLinesWithOffsets(markdown);
+  const lines = lineEntries.map((e) => e.text);
+  const lineOffset = (idx) => (trackOffsets ? lineEntries[idx]?.offset ?? null : null);
+
+  // Collect footnote definitions only at top level.
+  const collectFootnotes = !opts._nested;
+  const footnoteDefs = new Map();
   const blocks = [];
   let i = 0;
 
@@ -134,12 +345,17 @@ export function parseMarkdownBlocks(markdown, hooks = null) {
     const l = lines[idx];
     if (!l.trim()) return true;
     if (matchFence(l)) return true;
+    if (/^\s*\$\$/.test(l)) return true;
     if (/^\s*#{1,6}\s+/.test(l)) return true;
     if (isHrLine(l)) return true;
     if (/^\s*>\s?/.test(l)) return true;
     if (matchListItem(l)) return true;
     if (/^\s*<details\b/i.test(l)) return true;
     if (/^\s*<\/details>/i.test(l)) return true;
+    if (REF_DEF_RE.test(l)) return true;
+    if (collectFootnotes && FN_DEF_RE.test(l)) return true;
+    if (/^\s*<(?:h[1-6]|pre|blockquote|ul|ol|hr|div|center)\b/i.test(l)) return true;
+    if (hooks?.isMultiLineMediaStart?.(l)) return true;
     if (idx + 1 < lines.length && isTableLine(l) && isTableSep(lines[idx + 1])) return true;
     if (hooks?.isMediaLine?.(l)) return true;
     return false;
@@ -151,6 +367,7 @@ export function parseMarkdownBlocks(markdown, hooks = null) {
 
     if (!trimmed) { i++; continue; }
 
+    // HTML comments
     if (trimmed.startsWith("<!--")) {
       let end = i;
       while (end < lines.length && !lines[end].includes("-->")) end++;
@@ -158,7 +375,56 @@ export function parseMarkdownBlocks(markdown, hooks = null) {
       continue;
     }
 
-    // 1. Collapsible <details> ... <summary>...</summary> ... </details>
+    // Reference link/image definitions (already extracted into refDefs)
+    if (REF_DEF_RE.test(line)) {
+      i++;
+      continue;
+    }
+
+    // Footnote definitions: [^label]: content (with indented continuation lines)
+    if (collectFootnotes) {
+      const fnM = line.match(FN_DEF_RE);
+      if (fnM) {
+        const key = fnM[1].toLowerCase();
+        const bodyLines = [fnM[2]];
+        let j = i + 1;
+        while (j < lines.length) {
+          if (!lines[j].trim()) {
+            let peek = j + 1;
+            while (peek < lines.length && !lines[peek].trim()) peek++;
+            if (peek < lines.length && /^(?: {2,}|\t)/.test(lines[peek])) {
+              bodyLines.push("");
+              j++;
+              continue;
+            }
+            break;
+          }
+          if (/^(?: {2,}|\t)/.test(lines[j])) {
+            bodyLines.push(lines[j].replace(/^(?: {2,4}|\t)/, ""));
+            j++;
+          } else {
+            break;
+          }
+        }
+        if (!footnoteDefs.has(key)) {
+          footnoteDefs.set(key, { label: fnM[1], raw: bodyLines.join("\n").trim() });
+        }
+        i = j;
+        continue;
+      }
+    }
+
+    // 1. Multi-line media / HTML table hook (<picture>, <video>, <table>)
+    if (hooks?.tryMultiLineBlock && hooks?.isMultiLineMediaStart?.(line)) {
+      const res = hooks.tryMultiLineBlock(lines, i);
+      if (res) {
+        if (res.block) blocks.push(res.block);
+        i = res.nextIdx;
+        continue;
+      }
+    }
+
+    // 2. Collapsible <details> ... <summary>...</summary> ... </details>
     const detOpenM = trimmed.match(/^<details\b([^>]*)>([\s\S]*)$/i);
     if (detOpenM) {
       const openAttr = /\bopen\b/i.test(detOpenM[1] || "");
@@ -197,13 +463,39 @@ export function parseMarkdownBlocks(markdown, hooks = null) {
         summary = sumM[1].replace(/\s+/g, " ").trim() || "Details";
         inner = inner.slice(0, sumM.index) + inner.slice(sumM.index + sumM[0].length);
       }
-      const childBlocks = parseMarkdownBlocks(inner.trim(), hooks);
+      const childBlocks = parseMarkdownBlocks(inner.trim(), hooks, { trackOffsets: false, _nested: true });
       blocks.push({ type: "details", open: openAttr, summary, blocks: childBlocks });
       i = j;
       continue;
     }
 
-    // 2. Fenced code block
+    // 3. Display math block: $$ ... $$
+    if (/^\s*\$\$/.test(line)) {
+      const singleM = trimmed.match(/^\$\$(.+?)\$\$$/);
+      if (singleM) {
+        blocks.push({ type: "math", tex: singleM[1].trim() });
+        i++;
+        continue;
+      }
+      const mathLines = [];
+      const afterOpen = trimmed.slice(2).trim();
+      if (afterOpen) mathLines.push(afterOpen);
+      let j = i + 1;
+      while (j < lines.length && !/^\s*\$\$\s*$/.test(lines[j])) {
+        if (lines[j].trim().endsWith("$$")) {
+          const before = lines[j].trim().slice(0, -2).trim();
+          if (before) mathLines.push(before);
+          break;
+        }
+        mathLines.push(lines[j]);
+        j++;
+      }
+      blocks.push({ type: "math", tex: mathLines.join("\n").trim() });
+      i = j < lines.length ? j + 1 : j;
+      continue;
+    }
+
+    // 4. Fenced code block (including ```mermaid and ```math)
     const fence = matchFence(line);
     if (fence) {
       const codeLines = [];
@@ -212,12 +504,39 @@ export function parseMarkdownBlocks(markdown, hooks = null) {
         codeLines.push(lines[j]);
         j++;
       }
-      blocks.push({ type: "code", lang: fence.info.split(/\s+/)[0] || "", code: codeLines.join("\n") });
+      const infoParts = fence.info.split(/\s+/);
+      const lang = (infoParts[0] || "").toLowerCase();
+      const meta = infoParts.slice(1).join(" ").trim();
+      const titleM = meta.match(/\btitle=["']?([^"'\s]+)["']?/i);
+      const codeStr = codeLines.join("\n");
+      if (lang === "mermaid") {
+        blocks.push({ type: "mermaid", code: codeStr });
+      } else if (lang === "math" || lang === "latex" || lang === "tex") {
+        blocks.push({ type: "math", tex: codeStr.trim() });
+      } else {
+        blocks.push({ type: "code", lang: infoParts[0] || "", title: titleM?.[1] || "", code: codeStr });
+      }
       i = j < lines.length ? j + 1 : j;
       continue;
     }
 
-    // 3. Heading
+    // 5. Indented code block (4 spaces or tab at block level)
+    if (isIndentedCodeLine(line)) {
+      const codeLines = [];
+      let j = i;
+      while (j < lines.length && (isIndentedCodeLine(lines[j]) || !lines[j].trim())) {
+        codeLines.push(lines[j].trim() ? stripIndent4(lines[j]) : "");
+        j++;
+      }
+      while (codeLines.length && !codeLines[codeLines.length - 1]) codeLines.pop();
+      if (codeLines.length) {
+        blocks.push({ type: "code", lang: "", title: "", code: codeLines.join("\n") });
+        i = j;
+        continue;
+      }
+    }
+
+    // 6. ATX Heading
     const headM = line.match(/^\s*(#{1,6})\s+(.+?)\s*#*\s*$/);
     if (headM) {
       blocks.push({ type: "heading", level: headM[1].length, text: headM[2].trim() });
@@ -225,14 +544,14 @@ export function parseMarkdownBlocks(markdown, hooks = null) {
       continue;
     }
 
-    // 4. Horizontal rule
+    // 7. Horizontal rule
     if (isHrLine(line)) {
       blocks.push({ type: "hr" });
       i++;
       continue;
     }
 
-    // 5. GFM Table (or media comparison grid)
+    // 8. GFM Table (or media comparison grid)
     if (i + 1 < lines.length && isTableLine(line) && isTableSep(lines[i + 1])) {
       let end = i + 2;
       while (end < lines.length && lines[end].trim() && isTableLine(lines[end]) && !matchFence(lines[end])) {
@@ -256,7 +575,17 @@ export function parseMarkdownBlocks(markdown, hooks = null) {
       continue;
     }
 
-    // 6. Media hook
+    // 9. Simple raw HTML blocks (<h1..6>, <pre>, <blockquote>, <ul>/<ol>, <hr>, <div>/<center>/<p>)
+    if (/^\s*<(?:h[1-6]|pre|blockquote|ul|ol|hr|div|center|p)\b/i.test(line)) {
+      const htmlRes = parseSimpleHtmlBlock(lines, i, hooks);
+      if (htmlRes) {
+        blocks.push(...htmlRes.blocks);
+        i = htmlRes.nextIdx;
+        continue;
+      }
+    }
+
+    // 10. Media hook (single-line)
     if (hooks?.tryMediaLine) {
       const res = hooks.tryMediaLine(line);
       if (res) {
@@ -267,7 +596,7 @@ export function parseMarkdownBlocks(markdown, hooks = null) {
       }
     }
 
-    // 7. Blockquote / GitHub Alert
+    // 11. Blockquote / GitHub Alert
     if (/^\s*>\s?/.test(line)) {
       const qLines = [];
       let j = i;
@@ -281,20 +610,24 @@ export function parseMarkdownBlocks(markdown, hooks = null) {
         alert = alertM[1].toUpperCase();
         qLines.shift();
       }
-      blocks.push({ type: "blockquote", alert, blocks: parseMarkdownBlocks(qLines.join("\n"), hooks) });
+      blocks.push({
+        type: "blockquote",
+        alert,
+        blocks: parseMarkdownBlocks(qLines.join("\n"), hooks, { trackOffsets: false, _nested: true }),
+      });
       i = j;
       continue;
     }
 
-    // 8. Lists
-    const firstLi = matchListItem(line);
+    // 12. Lists (with exact task markerOffset when top-level!)
+    const firstLi = matchListItem(line, lineOffset(i));
     if (firstLi) {
       const baseIndent = firstLi.indent;
       const ordered = firstLi.ordered;
       const items = [];
       let j = i;
       while (j < lines.length) {
-        const li = matchListItem(lines[j]);
+        const li = matchListItem(lines[j], lineOffset(j));
         if (!li || li.indent !== baseIndent || li.ordered !== ordered) break;
         const itemTextLines = [li.text];
         const nestedLines = [];
@@ -343,8 +676,11 @@ export function parseMarkdownBlocks(markdown, hooks = null) {
         items.push({
           marker: li.marker,
           checked: li.checked,
+          markerOffset: li.markerOffset,
           text: itemTextLines.join(" "),
-          children: nestedLines.length ? parseMarkdownBlocks(nestedLines.join("\n"), hooks) : [],
+          children: nestedLines.length
+            ? parseMarkdownBlocks(nestedLines.join("\n"), hooks, { trackOffsets: false, _nested: true })
+            : [],
         });
       }
       blocks.push({ type: "list", ordered, items });
@@ -352,20 +688,80 @@ export function parseMarkdownBlocks(markdown, hooks = null) {
       continue;
     }
 
-    // 9. Paragraph
+    // 13. Paragraph (with Setext heading detection: line(s) followed by === or ---)
     const pLines = [];
-    while (i < lines.length && !isBlockBoundary(i)) {
+    let setextLevel = 0;
+    while (i < lines.length) {
+      if (pLines.length > 0) {
+        const sl = isSetextUnderline(lines[i]);
+        if (sl > 0) {
+          setextLevel = sl;
+          i++;
+          break;
+        }
+      }
+      if (isBlockBoundary(i)) break;
       pLines.push(lines[i]);
       i++;
     }
     if (pLines.length) {
-      blocks.push({ type: "paragraph", text: pLines.join("\n").trim() });
+      if (setextLevel > 0) {
+        blocks.push({ type: "heading", level: setextLevel, text: pLines.join(" ").trim() });
+      } else {
+        blocks.push({ type: "paragraph", text: pLines.join("\n").trim() });
+      }
     } else {
       const fallback = lines[i]?.trim();
       if (fallback && !/^<\/details>$/i.test(fallback)) {
         blocks.push({ type: "paragraph", text: fallback });
       }
       i++;
+    }
+  }
+
+  // Append GFM Footnotes section at bottom if any defined footnotes were cited in text.
+  if (collectFootnotes && footnoteDefs.size > 0) {
+    const fnIndex = new Map();
+    const citedOrder = [];
+    const scanText = (txt) => {
+      if (!txt || !txt.includes("[^")) return;
+      for (const m of String(txt).matchAll(/\[\^([^\s\]]+)\](?!:)/g)) {
+        const key = m[1].toLowerCase();
+        if (footnoteDefs.has(key) && !fnIndex.has(key)) {
+          fnIndex.set(key, citedOrder.length + 1);
+          citedOrder.push(key);
+        }
+      }
+    };
+    const walkBlocks = (bs) => {
+      for (const b of bs) {
+        if (b.type === "paragraph" || b.type === "heading") scanText(b.text);
+        else if (b.type === "list") {
+          for (const it of b.items) { scanText(it.text); walkBlocks(it.children || []); }
+        } else if (b.type === "table") {
+          b.headers.forEach(scanText);
+          b.rows.forEach((r) => r.forEach(scanText));
+        } else if (b.type === "blockquote" || b.type === "details") {
+          if (b.summary) scanText(b.summary);
+          walkBlocks(b.blocks || []);
+        }
+      }
+    };
+    walkBlocks(blocks);
+
+    if (citedOrder.length > 0) {
+      blocks.footnoteIndex = fnIndex;
+      blocks.push({
+        type: "footnotes",
+        items: citedOrder.map((key, idx) => {
+          const def = footnoteDefs.get(key);
+          return {
+            num: idx + 1,
+            label: def.label,
+            blocks: parseMarkdownBlocks(def.raw, hooks, { trackOffsets: false, _nested: true }),
+          };
+        }),
+      });
     }
   }
 
@@ -482,14 +878,81 @@ function resolveSmartLink(url, explicitLabel, ctx) {
   return { label: explicitLabel || url, url, iconKind: null, isCommit: false };
 }
 
-export function parseInline(text, ctx = {}, style = { bold: false, italic: false, strike: false }) {
+// GitHub plain-text reference autolinks:
+// #123, GH-123, repo#123, owner/repo#123, commit SHAs (7-40 hex with >=1 a-f, optional repo@),
+// and @user / @org/team.
+const GH_REF_CANDIDATE = /#\d|@|GH-\d|[a-f\d]{7}/i;
+const GH_REF_RE =
+  /(?<![\w./\\-])(?:([\w.-]+\/[\w.-]+|[\w-]+)?#([1-9]\d*)|(?:([\w.-]+\/[\w.-]+|[\w-]+)@)?([a-f\d]{7,40})(?![\w/\\@-]|\.{1,3}\w)|@([a-z\d](?:[a-z\d-]*[a-z\d])?(?:\/[a-z\d][a-z\d-]*)?)|GH-([1-9]\d*))(?![\w])/gi;
+
+function emitTextWithGitHubRefs(rawText, ctx, style, outTokens) {
+  const expanded = expandGithubEmojiAliases(unescapeHtml(rawText));
+  if (!ctx?.repoName || !GH_REF_CANDIDATE.test(expanded)) {
+    if (expanded) outTokens.push({ kind: "text", text: expanded, ...style });
+    return;
+  }
+  const [owner, repo] = String(ctx.repoName).split("/");
+  if (!owner || !repo) {
+    if (expanded) outTokens.push({ kind: "text", text: expanded, ...style });
+    return;
+  }
+  const resolveRepo = (qual) =>
+    qual?.includes("/") ? qual : qual ? `${owner}/${qual}` : `${owner}/${repo}`;
+
+  let last = 0;
+  for (const m of expanded.matchAll(GH_REF_RE)) {
+    const [matched, issueRepo, num, commitRepo, sha, mention, ghNum] = m;
+    if (sha && !/[a-f]/i.test(sha)) continue; // skip pure-digit numbers
+
+    if (m.index > last) {
+      outTokens.push({ kind: "text", text: expanded.slice(last, m.index), ...style });
+    }
+    if (num || ghNum) {
+      const targetRepo = resolveRepo(issueRepo);
+      const n = num ?? ghNum;
+      const url = `https://github.com/${targetRepo}/issues/${n}`;
+      const isSelf = targetRepo.toLowerCase() === ctx.repoName.toLowerCase() && Number(n) === Number(ctx.number);
+      const iconKind = isSelf
+        ? (ctx.isDraft ? "prDraft" : ctx.state === "MERGED" ? "prMerged" : ctx.state === "CLOSED" ? "prClosed" : "prOpen")
+        : null;
+      outTokens.push({ kind: "link", label: matched, url, iconKind, isCommit: false, ...style });
+    } else if (sha) {
+      const targetRepo = resolveRepo(commitRepo);
+      const shortLabel = `${commitRepo ? `${commitRepo}@` : ""}${sha.slice(0, 7)}`;
+      outTokens.push({
+        kind: "link",
+        label: shortLabel,
+        url: `https://github.com/${targetRepo}/commit/${sha}`,
+        iconKind: null,
+        isCommit: true,
+        ...style,
+      });
+    } else if (mention) {
+      const [org, team] = mention.split("/");
+      outTokens.push({
+        kind: "mention",
+        text: matched,
+        url: team ? `https://github.com/orgs/${org}/teams/${team}` : `https://github.com/${mention}`,
+        ...style,
+      });
+    }
+    last = m.index + matched.length;
+  }
+  if (last < expanded.length) {
+    outTokens.push({ kind: "text", text: expanded.slice(last), ...style });
+  }
+}
+
+const DEFAULT_STYLE = { bold: false, italic: false, strike: false, sup: false, sub: false };
+
+export function parseInline(text, ctx = {}, style = DEFAULT_STYLE) {
   const s = String(text || "");
   const tokens = [];
   let buf = "";
 
   const flushText = () => {
     if (!buf) return;
-    tokens.push({ kind: "text", text: unescapeHtml(buf), ...style });
+    emitTextWithGitHubRefs(buf, ctx, style, tokens);
     buf = "";
   };
 
@@ -497,9 +960,14 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
   while (i < s.length) {
     const ch = s[i];
 
+    // Newline (hard break via 2 trailing spaces OR trailing backslash)
     if (ch === "\n") {
       if (buf.endsWith("  ")) {
         buf = buf.slice(0, -2);
+        flushText();
+        tokens.push({ kind: "br" });
+      } else if (buf.endsWith("\\")) {
+        buf = buf.slice(0, -1);
         flushText();
         tokens.push({ kind: "br" });
       } else {
@@ -509,12 +977,28 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
       continue;
     }
 
-    if (ch === "\\" && i + 1 < s.length && /[\\`*_{}[\]()#+\-.!~|<>]/.test(s[i + 1])) {
+    // Inline LaTeX math: \( ... \)
+    if (ch === "\\" && s[i + 1] === "(") {
+      const end = s.indexOf("\\)", i + 2);
+      if (end !== -1 && end > i + 2) {
+        const expr = s.slice(i + 2, end).trim();
+        if (expr) {
+          flushText();
+          tokens.push({ kind: "math", text: formatLatexMath(expr), raw: expr, ...style });
+          i = end + 2;
+          continue;
+        }
+      }
+    }
+
+    // Backslash escape
+    if (ch === "\\" && i + 1 < s.length && /[\\`*_{}[\]()#+\-.!~|<>$]/.test(s[i + 1])) {
       buf += s[i + 1];
       i += 2;
       continue;
     }
 
+    // Inline code span
     if (ch === "`") {
       let ticks = 1;
       while (s[i + ticks] === "`") ticks++;
@@ -532,6 +1016,31 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
       }
     }
 
+    // Inline LaTeX math: $expr$ (not $$ and not currency like "$5 and $10")
+    if (ch === "$" && s[i + 1] && s[i + 1] !== "$" && !/\s/.test(s[i + 1])) {
+      let end = -1;
+      for (let k = i + 1; k < s.length; k++) {
+        if (s[k] === "\\" && k + 1 < s.length) { k++; continue; }
+        if (s[k] === "\n") break;
+        if (s[k] === "$" && s[k + 1] !== "$" && !/\s/.test(s[k - 1])) {
+          // Reject "$5 ... $10" where closing $ is immediately followed by a digit.
+          if (!/\d/.test(s[k + 1] || "")) end = k;
+          break;
+        }
+      }
+      if (end !== -1) {
+        const expr = s.slice(i + 1, end);
+        // Heuristic: must contain a math-ish symbol or single identifier, not plain prose with spaces only.
+        if (/[\\^_{}=+\-*/<>()]|^[a-zA-Z0-9]+$/.test(expr)) {
+          flushText();
+          tokens.push({ kind: "math", text: formatLatexMath(expr), raw: expr, ...style });
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+
+    // Inline HTML tags
     if (ch === "<") {
       const rest = s.slice(i);
       const brM = rest.match(/^<br\s*\/?>/i);
@@ -546,6 +1055,10 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
       if (emM) { flushText(); tokens.push(...parseInline(emM[2], ctx, { ...style, italic: true })); i += emM[0].length; continue; }
       const delM = rest.match(/^<(del|s)\b[^>]*>([\s\S]*?)<\/\1>/i);
       if (delM) { flushText(); tokens.push(...parseInline(delM[2], ctx, { ...style, strike: true })); i += delM[0].length; continue; }
+      const supM = rest.match(/^<sup\b[^>]*>([\s\S]*?)<\/sup>/i);
+      if (supM) { flushText(); tokens.push(...parseInline(supM[1], ctx, { ...style, sup: true })); i += supM[0].length; continue; }
+      const subM = rest.match(/^<sub\b[^>]*>([\s\S]*?)<\/sub>/i);
+      if (subM) { flushText(); tokens.push(...parseInline(subM[1], ctx, { ...style, sub: true })); i += subM[0].length; continue; }
       const aM = rest.match(/^<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i);
       if (aM) {
         flushText();
@@ -557,28 +1070,77 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
       }
       const autoM = rest.match(/^<(https?:\/\/[^>\s]+)>/i);
       if (autoM) { flushText(); tokens.push({ kind: "link", ...resolveSmartLink(autoM[1], null, ctx), ...style }); i += autoM[0].length; continue; }
-      const spanM = rest.match(/^<(sub|sup|span|ins)\b[^>]*>([\s\S]*?)<\/\1>/i);
+      const spanM = rest.match(/^<(span|ins|mark)\b[^>]*>([\s\S]*?)<\/\1>/i);
       if (spanM) { flushText(); tokens.push(...parseInline(spanM[2], ctx, style)); i += spanM[0].length; continue; }
     }
 
-    if (ch === "[") {
-      const closeB = findMatchingBracket(s, i);
-      if (closeB !== -1 && s[closeB + 1] === "(") {
-        const closeP = findMatchingParen(s, closeB + 1);
-        if (closeP !== -1) {
-          const rawLabel = s.slice(i + 1, closeB);
-          const rawUrl = s.slice(closeB + 2, closeP).trim().replace(/^<|>$/g, "");
-          if (/^(https?:|mailto:|#)/i.test(rawUrl)) {
+    // Footnote reference: [^label]
+    if (ch === "[" && s[i + 1] === "^") {
+      const closeB = s.indexOf("]", i + 2);
+      if (closeB !== -1 && s[closeB + 1] !== ":") {
+        const label = s.slice(i + 2, closeB);
+        if (label && !/\s/.test(label)) {
+          const num = ctx?.footnoteIndex?.get(label.toLowerCase());
+          if (num != null) {
             flushText();
-            const cleanLabel = rawLabel.replace(/`/g, "").replace(/\*\*([^*]+)\*\*/g, "$1").trim() || rawUrl;
-            tokens.push({ kind: "link", ...resolveSmartLink(rawUrl, cleanLabel, ctx), ...style });
-            i = closeP + 1;
+            tokens.push({ kind: "footnote", num, label, ...style });
+            i = closeB + 1;
             continue;
           }
         }
       }
     }
 
+    // Markdown inline link [label](url) OR reference link [label][ref] / [label][] / [ref]
+    if (ch === "[") {
+      const closeB = findMatchingBracket(s, i);
+      if (closeB !== -1) {
+        const rawLabel = s.slice(i + 1, closeB);
+        const cleanLabel = expandGithubEmojiAliases(
+          rawLabel.replace(/`/g, "").replace(/\*\*([^*]+)\*\*/g, "$1").trim()
+        );
+        // Inline [label](url)
+        if (s[closeB + 1] === "(") {
+          const closeP = findMatchingParen(s, closeB + 1);
+          if (closeP !== -1) {
+            const rawUrl = s.slice(closeB + 2, closeP).trim().replace(/^<|>$/g, "");
+            if (/^(https?:|mailto:|#)/i.test(rawUrl)) {
+              flushText();
+              tokens.push({ kind: "link", ...resolveSmartLink(rawUrl, cleanLabel || rawUrl, ctx), ...style });
+              i = closeP + 1;
+              continue;
+            }
+          }
+        }
+        // Reference [label][ref] or [label][]
+        if (ctx?.refDefs?.size > 0 && s[closeB + 1] === "[") {
+          const closeR = findMatchingBracket(s, closeB + 1);
+          if (closeR !== -1) {
+            const refKey = (s.slice(closeB + 2, closeR) || rawLabel).trim().replace(/\s+/g, " ").toLowerCase();
+            const def = ctx.refDefs.get(refKey);
+            if (def?.url) {
+              flushText();
+              tokens.push({ kind: "link", ...resolveSmartLink(def.url, cleanLabel || def.url, ctx), ...style });
+              i = closeR + 1;
+              continue;
+            }
+          }
+        }
+        // Shortcut reference [ref]
+        if (ctx?.refDefs?.size > 0 && s[closeB + 1] !== "(" && s[closeB + 1] !== "[") {
+          const refKey = rawLabel.trim().replace(/\s+/g, " ").toLowerCase();
+          const def = ctx.refDefs.get(refKey);
+          if (def?.url) {
+            flushText();
+            tokens.push({ kind: "link", ...resolveSmartLink(def.url, cleanLabel || def.url, ctx), ...style });
+            i = closeB + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    // Bold + Italic ***...***
     if (s.startsWith("***", i)) {
       const end = s.indexOf("***", i + 3);
       if (end !== -1 && end > i + 3) {
@@ -589,6 +1151,7 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
       }
     }
 
+    // Bold **...**
     if (s.startsWith("**", i)) {
       const end = s.indexOf("**", i + 2);
       if (end !== -1 && end > i + 2) {
@@ -599,6 +1162,7 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
       }
     }
 
+    // Bold __...__
     if (s.startsWith("__", i) && (i === 0 || !/[a-zA-Z0-9]/.test(s[i - 1]))) {
       const end = s.indexOf("__", i + 2);
       if (end !== -1 && end > i + 2 && (end + 2 >= s.length || !/[a-zA-Z0-9]/.test(s[end + 2]))) {
@@ -609,6 +1173,7 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
       }
     }
 
+    // Double-tilde strikethrough ~~...~~
     if (s.startsWith("~~", i)) {
       const end = s.indexOf("~~", i + 2);
       if (end !== -1 && end > i + 2) {
@@ -619,6 +1184,28 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
       }
     }
 
+    // Single-tilde strikethrough ~...~ (GFM)
+    if (ch === "~" && s[i + 1] && s[i + 1] !== "~" && !/\s/.test(s[i + 1]) && (i === 0 || s[i - 1] !== "~")) {
+      let end = -1;
+      for (let k = i + 1; k < s.length; k++) {
+        if (s[k] === "`") {
+          const ce = s.indexOf("`", k + 1);
+          if (ce !== -1) { k = ce; continue; }
+        }
+        if (s[k] === "~" && s[k - 1] !== "~" && s[k + 1] !== "~" && !/\s/.test(s[k - 1])) {
+          end = k;
+          break;
+        }
+      }
+      if (end !== -1) {
+        flushText();
+        tokens.push(...parseInline(s.slice(i + 1, end), ctx, { ...style, strike: true }));
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // Italic *...*
     if (ch === "*" && s[i + 1] && s[i + 1] !== "*" && !/\s/.test(s[i + 1])) {
       let end = -1;
       for (let k = i + 1; k < s.length; k++) {
@@ -639,6 +1226,7 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
       }
     }
 
+    // Italic _..._
     if (ch === "_" && s[i + 1] && s[i + 1] !== "_" && !/\s/.test(s[i + 1]) && (i === 0 || !/[a-zA-Z0-9]/.test(s[i - 1]))) {
       let end = -1;
       for (let k = i + 1; k < s.length; k++) {
@@ -655,6 +1243,7 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
       }
     }
 
+    // Bare HTTP(S) URL
     if ((s.startsWith("https://", i) || s.startsWith("http://", i)) && (i === 0 || /[\s([{"']/.test(s[i - 1]))) {
       const urlM = s.slice(i).match(/^https?:\/\/[^\s<>]+/i);
       if (urlM) {
@@ -663,16 +1252,6 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
         tokens.push({ kind: "link", ...resolveSmartLink(url, null, ctx), ...style });
         if (trailing) buf += trailing;
         i += urlM[0].length;
-        continue;
-      }
-    }
-
-    if (ch === "@" && (i === 0 || !/[a-zA-Z0-9_./-]/.test(s[i - 1]))) {
-      const mM = s.slice(i).match(/^@([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?)/);
-      if (mM) {
-        flushText();
-        tokens.push({ kind: "mention", text: mM[0], url: `https://github.com/${mM[1]}`, ...style });
-        i += mM[0].length;
         continue;
       }
     }
@@ -686,30 +1265,23 @@ export function parseInline(text, ctx = {}, style = { bold: false, italic: false
 }
 
 // ---------------------------------------------------------------------------
-// Pre-grouped phrase clustering (keeps GPUI element count 5x-10x lower while
-// preserving natural word wrapping and gluing punctuation to inline code pills!)
+// Pre-grouped phrase clustering
 // ---------------------------------------------------------------------------
 
 function chunkWords(words, maxChars) {
   const out = [];
   let cur = "";
   for (const w of words) {
-    if (!cur) {
-      cur = w;
-    } else if (cur.length + 1 + w.length <= maxChars) {
-      cur += " " + w;
-    } else {
-      out.push(cur);
-      cur = w;
-    }
+    if (!cur) cur = w;
+    else if (cur.length + 1 + w.length <= maxChars) cur += " " + w;
+    else { out.push(cur); cur = w; }
   }
   if (cur) out.push(cur);
   return out;
 }
 
 function buildLineClusters(lineTokens, phraseMax = 22) {
-  // Fast path: single plain text token -> 1 single native-wrapping div!
-  if (lineTokens.length === 1 && lineTokens[0].kind === "text") {
+  if (lineTokens.length === 1 && lineTokens[0].kind === "text" && !lineTokens[0].sup && !lineTokens[0].sub) {
     return { singlePlain: lineTokens[0], clusters: null };
   }
 
@@ -725,13 +1297,12 @@ function buildLineClusters(lineTokens, phraseMax = 22) {
       }
       if (leadingSpace && parts.length > 0) parts[parts.length - 1].spaceAfter = true;
 
-      // Keep the first word separate if glued to a previous non-text token,
-      // and the last word separate if glued to a following non-text token.
       let startIdx = 0;
       let endIdx = words.length;
+      const st = { bold: tok.bold, italic: tok.italic, strike: tok.strike, sup: tok.sup, sub: tok.sub };
       if (!leadingSpace && parts.length > 0 && !parts[parts.length - 1].spaceAfter) {
         parts.push({
-          atom: { kind: "text", text: words[0], bold: tok.bold, italic: tok.italic, strike: tok.strike },
+          atom: { kind: "text", text: words[0], ...st },
           spaceBefore: false,
           spaceAfter: words.length > 1 || trailingSpace,
         });
@@ -746,7 +1317,7 @@ function buildLineClusters(lineTokens, phraseMax = 22) {
         const chunks = chunkWords(words.slice(startIdx, endIdx), phraseMax);
         chunks.forEach((ch, ci) => {
           parts.push({
-            atom: { kind: "text", text: ch, bold: tok.bold, italic: tok.italic, strike: tok.strike },
+            atom: { kind: "text", text: ch, ...st },
             spaceBefore: ci === 0 ? leadingSpace : true,
             spaceAfter: ci < chunks.length - 1 || Boolean(tailWord) || trailingSpace,
           });
@@ -754,7 +1325,7 @@ function buildLineClusters(lineTokens, phraseMax = 22) {
       }
       if (tailWord !== null) {
         parts.push({
-          atom: { kind: "text", text: tailWord, bold: tok.bold, italic: tok.italic, strike: tok.strike },
+          atom: { kind: "text", text: tailWord, ...st },
           spaceBefore: endIdx > startIdx || startIdx > 0 || leadingSpace,
           spaceAfter: false,
         });
@@ -797,7 +1368,9 @@ function buildLineClusters(lineTokens, phraseMax = 22) {
 }
 
 function getCachedInlineLines(rawText, ctx, phraseMax) {
-  const key = `${ctx?.repoName || ""}:${ctx?.number || ""}:${ctx?.state || ""}:${phraseMax}:${rawText}`;
+  const fnCount = ctx?.footnoteIndex?.size || 0;
+  const refCount = ctx?.refDefs?.size || 0;
+  const key = `${ctx?.repoName || ""}:${ctx?.number || ""}:${ctx?.state || ""}:${fnCount}:${refCount}:${phraseMax}:${rawText}`;
   let cached = inlineClusterCache.get(key);
   if (cached) return cached;
 
@@ -835,6 +1408,19 @@ function renderInlineAtom(atom, opts) {
     return el.child(atom.text);
   }
 
+  if (atom.kind === "math") {
+    return div().px(5).py(1).rounded(4).bg(`${gh.branchBg}`)
+      .text_size(Math.max(12, fontSize - 0.5)).italic().text_color(gh.fgStrong)
+      .when(atom.text.length <= 36, (el) => el.whitespace_nowrap())
+      .child(atom.text);
+  }
+
+  if (atom.kind === "footnote") {
+    return div().px(4).py(0.5).mb(5).rounded(4).bg(gh.branchBg)
+      .text_size(Math.max(9.5, Math.round(fontSize * 0.72))).font_semibold().text_color(gh.link)
+      .whitespace_nowrap().child(`[${atom.num}]`);
+  }
+
   if (atom.kind === "kbd") {
     return div().px(5).py(1).rounded(5).bg(gh.surface).border_1().border_color(gh.border)
       .font_family(mono).text_size(Math.max(10.5, fontSize - 2)).line_height(1.2)
@@ -865,11 +1451,13 @@ function renderInlineAtom(atom, opts) {
     return div().id(`${idBase}-l${idx}`).cursor_pointer().on_click(() => openUrl?.(atom.url)).child(textEl);
   }
 
-  // Plain or styled text chunk (inherits fontSize, lineH, baseColor from row container!)
+  // Plain or styled text chunk
   let el = div();
   if (atom.bold && !forceBold) el = el.font_bold().text_color(gh.fgStrong);
   if (atom.italic) el = el.italic();
   if (atom.strike) el = el.line_through();
+  if (atom.sup) el = el.text_size(Math.max(10, Math.round(fontSize * 0.78))).mb(5);
+  else if (atom.sub) el = el.text_size(Math.max(10, Math.round(fontSize * 0.78))).mt(5);
   if (atom.text.length <= 34) el = el.whitespace_nowrap();
   return el.child(atom.text);
 }
@@ -892,8 +1480,35 @@ export function prewarmBlocks(blocks, ctx, phraseMax = 24) {
     } else if (b.type === "details") {
       getCachedInlineLines(b.summary, ctx, phraseMax);
       if (b.open) prewarmBlocks(b.blocks, ctx, phraseMax);
+    } else if (b.type === "footnotes") {
+      for (const fn of b.items) prewarmBlocks(fn.blocks, ctx, phraseMax);
     }
   }
+}
+
+// Estimates vertical pixel height of parsed blocks (used for collapsing very tall comments).
+export function estimateBlocksHeight(blocks) {
+  let h = 0;
+  for (const b of blocks ?? []) {
+    if (b.type === "heading") h += b.level <= 2 ? 44 : 32;
+    else if (b.type === "paragraph") h += Math.max(24, Math.ceil((b.text?.length || 1) / 88) * 22);
+    else if (b.type === "hr") h += 16;
+    else if (b.type === "code") h += Math.min(40, (b.code?.split("\n").length || 1)) * 19 + 46;
+    else if (b.type === "mermaid") h += 280;
+    else if (b.type === "math") h += 64;
+    else if (b.type === "table") h += (b.rows.length + 1) * 44;
+    else if (b.type === "details") h += b.open ? 32 + estimateBlocksHeight(b.blocks) : 32;
+    else if (b.type === "list") {
+      for (const it of b.items ?? []) {
+        h += Math.max(24, Math.ceil((it.text?.length || 1) / 82) * 22);
+        if (it.children?.length) h += estimateBlocksHeight(it.children);
+      }
+    } else if (b.type === "blockquote") h += 24 + estimateBlocksHeight(b.blocks);
+    else if (b.type === "media" || b.type === "media_grid") h += 260;
+    else if (b.type === "footnotes") h += 28 + b.items.length * 26;
+    h += 10;
+  }
+  return h;
 }
 
 export function renderInlineText(rawText, opts) {
@@ -916,8 +1531,7 @@ export function renderInlineText(rawText, opts) {
   const wordGap = Math.max(3, Math.round(fontSize * 0.28));
   let atomSeq = 0;
 
-  const renderLine = (ln, li) => {
-    // Fast path: 1 single GPUI element with native Rust text wrapping!
+  const renderLine = (ln) => {
     if (ln.singlePlain) {
       const p = ln.singlePlain;
       let el = div().w_full().text_size(fontSize).line_height(lineH)
@@ -958,8 +1572,8 @@ export function renderInlineText(rawText, opts) {
     return row;
   };
 
-  if (lines.length === 1) return renderLine(lines[0], 0);
-  return v_flex().w_full().gap(4).children(lines.map((ln, li) => renderLine(ln, li)));
+  if (lines.length === 1) return renderLine(lines[0]);
+  return v_flex().w_full().gap(4).children(lines.map((ln) => renderLine(ln)));
 }
 
 // ---------------------------------------------------------------------------
@@ -981,11 +1595,11 @@ function estimateColumnWeights(headers, rows) {
 }
 
 const ALERT_META = {
-  NOTE: { label: "Note", colorKey: "alertNote" },
-  TIP: { label: "Tip", colorKey: "alertTip" },
-  IMPORTANT: { label: "Important", colorKey: "alertImportant" },
-  WARNING: { label: "Warning", colorKey: "alertWarning" },
-  CAUTION: { label: "Caution", colorKey: "alertCaution" },
+  NOTE: { label: "Note", colorKey: "alertNote", icon: ICON.alertNote },
+  TIP: { label: "Tip", colorKey: "alertTip", icon: ICON.alertTip },
+  IMPORTANT: { label: "Important", colorKey: "alertImportant", icon: ICON.alertImportant },
+  WARNING: { label: "Warning", colorKey: "alertWarning", icon: ICON.alertWarning },
+  CAUTION: { label: "Caution", colorKey: "alertCaution", icon: ICON.alertCaution },
 };
 
 const CODE_LINE_CAP = 120;
@@ -1004,8 +1618,14 @@ export function renderMarkdownBlocks(blocks, opts) {
     toggleDetails,
     expandedCode,
     toggleExpandCode,
+    wrappedCode,
+    toggleWrapCode,
+    mermaidSourceMode,
+    toggleMermaidMode,
+    onOpenMermaidLightbox,
     copiedKey,
     onCopyCode,
+    onToggleTask,
     requestHighlight,
   } = opts;
 
@@ -1041,18 +1661,100 @@ export function renderMarkdownBlocks(blocks, opts) {
         .child(div().w_full().h(2).rounded(1).bg(gh.borderMuted));
     }
 
-    // 4. Fenced Code Block (GitHub surface + bat 24-bit highlighting + Copy button)
+    // 4. Display LaTeX Math Block
+    if (b.type === "math") {
+      const isCopied = copiedKey === id;
+      const formatted = formatLatexMath(b.tex);
+      return div().id(id).flex_none().w_full().relative().rounded(6)
+        .bg(gh.codeBlockBg).border_1().border_color(gh.borderSubtle).px(20).py(14).pr(48)
+        .child(
+          v_flex().w_full().items_center().gap(4).children(
+            formatted.split("\n").map((ln, li) =>
+              div().id(`${id}-ml-${li}`).text_size(16).italic().line_height(1.5).text_color(gh.fgStrong).text_center().child(ln || " ")
+            )
+          )
+        )
+        .child(
+          div().id(`${id}-copy`).absolute().top(8).right(8)
+            .size(26).flex().items_center().justify_center().rounded(5)
+            .bg(gh.raised).border_1().border_color(isCopied ? gh.openIcon : gh.border)
+            .cursor_pointer().hover((s) => s.bg(gh.hover))
+            .tooltip(isCopied ? "LaTeX copied!" : "Copy LaTeX")
+            .on_click((_e, cx) => onCopyCode?.(id, b.tex, cx))
+            .child(svg(isCopied ? ICON.check : ICON.copy).size(13).text_color(isCopied ? gh.openIcon : gh.fgMuted))
+        );
+    }
+
+    // 5. Mermaid Diagram Block
+    if (b.type === "mermaid") {
+      const mmd = getCachedMermaid(b.code, gh.isLight);
+      const showSource = Boolean(mermaidSourceMode?.has(id)) || mmd?.status === "error";
+      const isCopied = copiedKey === id;
+      const wCap = Math.max(220, contentW - 28);
+
+      let bodyEl;
+      if (!showSource && mmd?.status === "ready") {
+        let drawW = Math.min(wCap, mmd.width || 720);
+        let drawH = Math.max(80, Math.round(drawW * ((mmd.height || 360) / (mmd.width || 720))));
+        if (drawH > 520) {
+          drawH = 520;
+          drawW = Math.max(120, Math.round(drawH * ((mmd.width || 720) / (mmd.height || 360))));
+        }
+        bodyEl = div().id(`${id}-svg`).w_full().p(14).flex().justify_center().cursor_pointer()
+          .tooltip("Click to open diagram in lightbox")
+          .on_click(() => onOpenMermaidLightbox?.(mmd))
+          .child(image(mmd.relPath).w(drawW).h(drawH).flex_none());
+      } else if (!showSource && !mmd) {
+        bodyEl = div().px(16).py(18).text_size(12.5).text_color(gh.fgMuted).child("Rendering Mermaid diagram…");
+      } else {
+        bodyEl = div().id(`${id}-src`).w_full().overflow_x_scroll().px(16).py(12)
+          .font_family(mono).text_size(12.5).line_height(1.45).text_color(gh.fg)
+          .child(v_flex().min_w_full().children(
+            b.code.split("\n").map((ln) => div().min_h(19).whitespace_nowrap().child(ln || " "))
+          ));
+      }
+
+      return v_flex().id(id).flex_none().w_full().rounded(6)
+        .bg(gh.codeBlockBg).border_1().border_color(gh.borderSubtle).overflow_hidden()
+        .child(
+          h_flex().w_full().px(12).py(6).gap(8).items_center().bg(gh.surface).border_b(1).border_color(gh.borderSubtle)
+            .child(div().font_family(mono).text_size(11.5).font_medium().text_color(gh.fgMuted).child("mermaid"))
+            .when(mmd?.status === "error", (el) => el.child(
+              div().text_size(11).text_color(gh.fgSubtle).child("(source fallback)")
+            ))
+            .child(div().flex_1())
+            .when(mmd?.status !== "error", (el) => el.child(
+              div().id(`${id}-toggle`).px(8).py(2).rounded(5).bg(gh.raised).border_1().border_color(gh.border)
+                .text_size(11).font_medium().text_color(gh.fg).cursor_pointer().hover((s) => s.bg(gh.hover))
+                .on_click((_e, cx) => toggleMermaidMode?.(id, cx))
+                .child(showSource ? "Diagram" : "Source")
+            ))
+            .child(
+              div().id(`${id}-copy`).size(24).flex().items_center().justify_center().rounded(5)
+                .bg(gh.raised).border_1().border_color(isCopied ? gh.openIcon : gh.border)
+                .cursor_pointer().hover((s) => s.bg(gh.hover))
+                .tooltip(isCopied ? "Copied!" : "Copy Mermaid source")
+                .on_click((_e, cx) => onCopyCode?.(id, b.code, cx))
+                .child(svg(isCopied ? ICON.check : ICON.copy).size(13).text_color(isCopied ? gh.openIcon : gh.fgMuted))
+            )
+        )
+        .child(bodyEl);
+    }
+
+    // 6. Fenced / Indented Code Block (header with language/title, Wrap toggle, Copy, bat 24-bit highlighting)
     if (b.type === "code") {
       const hi = getCachedHighlight(b.code, b.lang, gh.batTheme);
       if (!hi && b.lang && requestHighlight) {
         requestHighlight(b.code, b.lang, gh.batTheme);
       }
       const isCopied = copiedKey === id;
+      const isWrapped = Boolean(wrappedCode?.has(id));
       const showAll = Boolean(expandedCode?.has(id));
       const limit = showAll ? 400 : CODE_LINE_CAP;
       const plainLines = b.code.split("\n");
       const totalLines = hi ? hi.totalLines : plainLines.length;
       const visibleCount = Math.min(hi ? hi.lines.length : plainLines.length, limit);
+      const headerLabel = b.title || b.lang || "";
 
       const renderedLines = [];
       if (hi) {
@@ -1061,54 +1763,101 @@ export function renderMarkdownBlocks(blocks, opts) {
           if (!spans.length) {
             renderedLines.push(div().min_h(19).child(" "));
           } else if (spans.length === 1 && !spans[0].bold && !spans[0].italic) {
-            renderedLines.push(div().min_h(19).whitespace_nowrap().text_color(spans[0].color || gh.fg).child(spans[0].text));
+            renderedLines.push(
+              div().min_h(19).when(!isWrapped, (x) => x.whitespace_nowrap()).text_color(spans[0].color || gh.fg).child(spans[0].text)
+            );
           } else {
-            renderedLines.push(h_flex().min_h(19).items_center().children(
-              spans.map((sp) => {
-                let sEl = div().whitespace_nowrap().text_color(sp.color || gh.fg);
-                if (sp.bold) sEl = sEl.font_bold();
-                if (sp.italic) sEl = sEl.italic();
-                return sEl.child(sp.text);
-              })
-            ));
+            renderedLines.push(
+              h_flex().min_h(19).items_center().when(isWrapped, (x) => x.flex_wrap()).children(
+                spans.map((sp) => {
+                  let sEl = div().when(!isWrapped, (x) => x.whitespace_nowrap()).text_color(sp.color || gh.fg);
+                  if (sp.bold) sEl = sEl.font_bold();
+                  if (sp.italic) sEl = sEl.italic();
+                  return sEl.child(sp.text);
+                })
+              )
+            );
           }
         }
       } else {
         for (let li = 0; li < visibleCount; li++) {
-          renderedLines.push(div().min_h(19).whitespace_nowrap().child(plainLines[li] || " "));
+          renderedLines.push(
+            div().min_h(19).when(!isWrapped, (x) => x.whitespace_nowrap()).child(plainLines[li] || " ")
+          );
         }
+      }
+
+      const codeBody = div().id(`${id}-scroll`).w_full()
+        .when(!isWrapped, (x) => x.overflow_x_scroll())
+        .px(16).py(12).when(!headerLabel, (x) => x.pr(48))
+        .font_family(mono).text_size(12.5).line_height(1.45).text_color(gh.fg)
+        .child(v_flex().w_full().children(renderedLines)
+          .when(totalLines > visibleCount, (el) => el.child(
+            h_flex().pt(8).gap(8).items_center()
+              .child(div().text_size(11.5).text_color(gh.fgMuted).child(`Showing ${visibleCount} of ${totalLines} lines`))
+              .when(!showAll && totalLines <= 400, (btn) => btn.child(
+                div().id(`${id}-more`).px(8).py(2).rounded(5).bg(gh.raised).border_1().border_color(gh.border)
+                  .text_size(11.5).text_color(gh.link).cursor_pointer().hover((s) => s.bg(gh.hover))
+                  .on_click((_e, cx) => toggleExpandCode?.(id, cx))
+                  .child("Show more")
+              ))
+              .child(div().text_size(11.5).text_color(gh.fgSubtle).child("(Copy button copies full snippet)"))
+          )));
+
+      if (headerLabel) {
+        return v_flex().id(id).flex_none().w_full().rounded(6)
+          .bg(gh.codeBlockBg).border_1().border_color(gh.borderSubtle).overflow_hidden()
+          .child(
+            h_flex().w_full().px(12).py(5).gap(6).items_center().bg(gh.surface).border_b(1).border_color(gh.borderSubtle)
+              .child(div().font_family(mono).text_size(11).font_medium().text_color(gh.fgMuted).child(headerLabel))
+              .child(div().flex_1())
+              .child(
+                div().id(`${id}-wrap`).px(7).py(1.5).rounded(4)
+                  .bg(isWrapped ? gh.branchBg : gh.raised).border_1().border_color(isWrapped ? gh.link : gh.border)
+                  .text_size(10.5).font_medium().text_color(isWrapped ? gh.link : gh.fgMuted)
+                  .cursor_pointer().hover((s) => s.bg(gh.hover))
+                  .tooltip(isWrapped ? "Disable line wrap" : "Wrap long lines")
+                  .on_click((_e, cx) => toggleWrapCode?.(id, cx))
+                  .child("Wrap")
+              )
+              .child(
+                div().id(`${id}-copy`).size(24).flex().items_center().justify_center().rounded(5)
+                  .bg(gh.raised).border_1().border_color(isCopied ? gh.openIcon : gh.border)
+                  .cursor_pointer().hover((s) => s.bg(gh.hover))
+                  .tooltip(isCopied ? "Copied!" : "Copy")
+                  .on_click((_e, cx) => onCopyCode?.(id, b.code, cx))
+                  .child(svg(isCopied ? ICON.check : ICON.copy).size(13).text_color(isCopied ? gh.openIcon : gh.fgMuted))
+              )
+          )
+          .child(codeBody);
       }
 
       return div().id(id).flex_none().w_full().relative().rounded(6)
         .bg(gh.codeBlockBg).border_1().border_color(gh.borderSubtle).overflow_hidden()
+        .child(codeBody)
         .child(
-          div().id(`${id}-scroll`).w_full().overflow_x_scroll().px(16).py(14).pr(48)
-            .font_family(mono).text_size(12.5).line_height(1.45).text_color(gh.fg)
-            .child(v_flex().min_w_full().children(renderedLines)
-              .when(totalLines > visibleCount, (el) => el.child(
-                h_flex().pt(8).gap(8).items_center()
-                  .child(div().text_size(11.5).text_color(gh.fgMuted).child(`Showing ${visibleCount} of ${totalLines} lines`))
-                  .when(!showAll && totalLines <= 400, (btn) => btn.child(
-                    div().id(`${id}-more`).px(8).py(2).rounded(5).bg(gh.raised).border_1().border_color(gh.border)
-                      .text_size(11.5).text_color(gh.link).cursor_pointer().hover((s) => s.bg(gh.hover))
-                      .on_click((_e, cx) => toggleExpandCode?.(id, cx))
-                      .child("Show more")
-                  ))
-                  .child(div().text_size(11.5).text_color(gh.fgSubtle).child("(Copy button copies full snippet)"))
-              )))
-        )
-        .child(
-          div().id(`${id}-copy`).absolute().top(8).right(8)
-            .size(30).flex().items_center().justify_center().rounded(6)
-            .bg(gh.raised).border_1().border_color(isCopied ? gh.openIcon : gh.border)
-            .cursor_pointer().hover((s) => s.bg(gh.hover))
-            .tooltip(isCopied ? "Copied!" : "Copy")
-            .on_click((_e, cx) => onCopyCode?.(id, b.code, cx))
-            .child(svg(isCopied ? ICON.check : ICON.copy).size(15).text_color(isCopied ? gh.openIcon : gh.fgMuted))
+          h_flex().absolute().top(8).right(8).gap(4).items_center()
+            .child(
+              div().id(`${id}-wrap`).px(6).h(26).flex().items_center().justify_center().rounded(5)
+                .bg(isWrapped ? gh.branchBg : gh.raised).border_1().border_color(isWrapped ? gh.link : gh.border)
+                .text_size(10.5).font_medium().text_color(isWrapped ? gh.link : gh.fgMuted)
+                .cursor_pointer().hover((s) => s.bg(gh.hover))
+                .tooltip(isWrapped ? "Disable line wrap" : "Wrap long lines")
+                .on_click((_e, cx) => toggleWrapCode?.(id, cx))
+                .child("Wrap")
+            )
+            .child(
+              div().id(`${id}-copy`).size(26).flex().items_center().justify_center().rounded(5)
+                .bg(gh.raised).border_1().border_color(isCopied ? gh.openIcon : gh.border)
+                .cursor_pointer().hover((s) => s.bg(gh.hover))
+                .tooltip(isCopied ? "Copied!" : "Copy")
+                .on_click((_e, cx) => onCopyCode?.(id, b.code, cx))
+                .child(svg(isCopied ? ICON.check : ICON.copy).size(13.5).text_color(isCopied ? gh.openIcon : gh.fgMuted))
+            )
         );
     }
 
-    // 5. Collapsible <details><summary>
+    // 7. Collapsible <details><summary>
     if (b.type === "details") {
       const detKey = `${scopeId}-det-${idx}`;
       const isOpen = openDetails?.has(detKey) ? openDetails.get(detKey) : Boolean(b.open);
@@ -1129,7 +1878,7 @@ export function renderMarkdownBlocks(blocks, opts) {
         ));
     }
 
-    // 6. GFM Table (bordered grid, zebra rows, proportional columns)
+    // 8. GFM Table (bordered grid, zebra rows, proportional columns, Copy as Markdown)
     if (b.type === "table") {
       const colWeights = estimateColumnWeights(b.headers, b.rows);
       const innerW = Math.max(320, contentW - 2);
@@ -1139,6 +1888,8 @@ export function renderMarkdownBlocks(blocks, opts) {
         const scale = innerW / sumW;
         for (let c = 0; c < colWidths.length; c++) colWidths[c] = Math.max(54, Math.floor(colWidths[c] * scale));
       }
+      const tblCopyId = `${id}-tblcp`;
+      const isCopied = copiedKey === tblCopyId;
 
       const renderRow = (cells, rowIdx, isHeader) =>
         h_flex().w_full().items_stretch()
@@ -1162,22 +1913,40 @@ export function renderMarkdownBlocks(blocks, opts) {
               }))
           ));
 
-      return v_flex().id(id).flex_none().w_full().rounded(6).border_1().border_color(gh.border).overflow_hidden().bg(gh.canvas)
-        .child(renderRow(b.headers, 0, true))
-        .children(b.rows.map((row, ri) => renderRow(row, ri, false)));
+      return v_flex().id(id).flex_none().w_full().gap(4)
+        .child(
+          v_flex().w_full().rounded(6).border_1().border_color(gh.border).overflow_hidden().bg(gh.canvas)
+            .child(renderRow(b.headers, 0, true))
+            .children(b.rows.map((row, ri) => renderRow(row, ri, false)))
+        )
+        .child(
+          h_flex().w_full().justify_end().child(
+            h_flex().id(tblCopyId).px(7).py(2).gap(4).items_center().rounded(4)
+              .cursor_pointer().hover((s) => s.bg(gh.hover))
+              .text_size(11).text_color(isCopied ? gh.openIcon : gh.fgSubtle)
+              .tooltip("Copy table as Markdown")
+              .on_click((_e, cx) => onCopyCode?.(tblCopyId, serializeTableMarkdown(b.headers, b.aligns, b.rows), cx))
+              .child(svg(isCopied ? ICON.check : ICON.copy).size(11.5).text_color(isCopied ? gh.openIcon : gh.fgSubtle))
+              .child(isCopied ? "Copied" : "Copy table")
+          )
+        );
     }
 
-    // 7. Lists
+    // 9. Lists (including interactive task checkboxes)
     if (b.type === "list") {
       return v_flex().id(id).flex_none().w_full().pl(6).gap(6)
         .children(b.items.map((item, li) => {
           const itemId = `${id}-li-${li}`;
           const isTask = item.checked !== null && item.checked !== undefined;
+          const canToggle = isTask && typeof onToggleTask === "function" && item.markerOffset != null;
           let markerEl;
           if (isTask) {
-            markerEl = div().flex_none().mt(3).size(15).rounded(3).flex().items_center().justify_center()
+            markerEl = div().id(`${itemId}-chk`).flex_none().mt(3).size(15).rounded(3).flex().items_center().justify_center()
               .border_1().border_color(item.checked ? gh.link : gh.border)
               .bg(item.checked ? gh.link : gh.canvas)
+              .when(canToggle, (el) => el.cursor_pointer().hover((s) => s.border_color(gh.link))
+                .tooltip(item.checked ? "Uncheck task on GitHub" : "Check task on GitHub")
+                .on_click((_e, cx) => onToggleTask(item.markerOffset, !item.checked, cx)))
               .when(item.checked, (el) => el.child(svg(ICON.check).size(11).text_color("#ffffff")));
           } else if (b.ordered) {
             markerEl = div().flex_none().min_w(20).text_size(14).line_height(1.55).text_color(gh.fgMuted).child(item.marker);
@@ -1202,13 +1971,15 @@ export function renderMarkdownBlocks(blocks, opts) {
         }));
     }
 
-    // 8. Blockquote / GitHub Alert
+    // 10. Blockquote / GitHub Alert (with Primer Octicon!)
     if (b.type === "blockquote") {
       const alertInfo = b.alert ? ALERT_META[b.alert] : null;
       const barColor = alertInfo ? gh[alertInfo.colorKey] : gh.border;
       return v_flex().id(id).flex_none().w_full().pl(14).py(2).gap(6).border_l(3).border_color(barColor)
         .when(Boolean(alertInfo), (el) => el.child(
-          div().text_size(13.5).font_semibold().text_color(barColor).child(alertInfo.label)
+          h_flex().gap(7).items_center()
+            .child(svg(alertInfo.icon).size(15).flex_none().text_color(barColor))
+            .child(div().text_size(13.5).font_semibold().text_color(barColor).child(alertInfo.label))
         ))
         .children(renderMarkdownBlocks(b.blocks, {
           ...opts,
@@ -1217,7 +1988,21 @@ export function renderMarkdownBlocks(blocks, opts) {
         }));
     }
 
-    // 9. Standalone Media / Media Comparison Grid
+    // 11. GFM Footnotes section
+    if (b.type === "footnotes") {
+      return v_flex().id(id).flex_none().w_full().pt(10).mt(4).gap(6)
+        .border_t(1).border_color(gh.borderMuted)
+        .child(div().text_size(11.5).font_semibold().text_color(gh.fgMuted).child("Footnotes"))
+        .children(b.items.map((fn, fi) =>
+          h_flex().id(`${id}-fn-${fi}`).w_full().gap(8).items_start()
+            .child(div().flex_none().min_w(20).text_size(12).font_semibold().text_color(gh.link).child(`${fn.num}.`))
+            .child(v_flex().flex_1().min_w(0).gap(4).children(
+              renderMarkdownBlocks(fn.blocks, { ...opts, contentW: Math.max(200, contentW - 32), scopeId: `${id}-fn${fi}` })
+            ))
+        ));
+    }
+
+    // 12. Standalone Media / Media Comparison Grid
     if (b.type === "media" && renderMediaBlock) return renderMediaBlock(b, idx, id);
     if (b.type === "media_grid" && renderMediaGridBlock) return renderMediaGridBlock(b, idx, id);
 
