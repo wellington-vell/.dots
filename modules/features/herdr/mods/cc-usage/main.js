@@ -1,0 +1,227 @@
+// Claude Code and Antigravity plan usage at the foot of the sidebar: collapsible overall
+// and per-provider, with one bar per limit window. Reads shared "cc.usage" (cc-status fetches it).
+
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import { shared, setShared, theme, run } from "herdr";
+
+const AGENTS = [
+  { key: "claude", name: "Claude", short: "Claude" },
+  { key: "antigravity", name: "Antigravity", short: "Agy" },
+];
+const HEADER = 32, PROV_HEAD = 22, ROW = 46, ROW_SHORT = 28, GAP = 8, BAR_GAP = 6, PAD_B = 10;
+
+// "resets in 25m", "resets at 14:20" (today), "resets on Mon 02:29" (another day).
+function resets(at) {
+  if (!at) return "";
+  const m = Math.round((at - Date.now()) / 60_000);
+  if (m <= 0) return "resetting now";
+  if (m < 60) return `resets in ${m}m`;
+  const d = new Date(at), time = d.toTimeString().slice(0, 5);
+  if (d.toDateString() === new Date().toDateString()) return `resets at ${time}`;
+  return `resets on ${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()]} ${time}`;
+}
+
+const DAY_MS = 24 * 60 * 60_000;
+const WEEK_MS = 7 * DAY_MS;
+
+const isRemaining = (agentKey, w) => w?.mode === "remaining" || agentKey === "antigravity";
+const isWeekly = (w) => w?.window === "weekly" || /\bweekly\b/i.test(w?.label ?? "");
+
+function windowPct(agentKey, w) {
+  if (isRemaining(agentKey, w)) {
+    return Number.isFinite(Number(w?.remaining)) ? Number(w.remaining) : Math.max(0, Math.min(100, 100 - (Number(w?.used) || 0)));
+  }
+  return Number(w?.used) || 0;
+}
+
+function windowUsed(agentKey, w) {
+  if (Number.isFinite(Number(w?.used))) return Number(w.used);
+  if (isRemaining(agentKey, w) && Number.isFinite(Number(w?.remaining))) return Math.max(0, Math.min(100, 100 - Number(w.remaining)));
+  return 0;
+}
+
+// For weekly windows with resetsAt, divide 100% across the 7 days of the quota cycle:
+// Day 1 => 14.3% budget, Day 2 => 28.6%, ..., Day 7 => 100%.
+function weeklyPace(agentKey, w) {
+  if (!isWeekly(w) || !w?.resetsAt) return null;
+  const remainingMs = Math.max(0, w.resetsAt - Date.now());
+  const elapsedMs = Math.max(0, WEEK_MS - remainingMs);
+  const day = Math.max(1, Math.min(7, Math.floor(elapsedMs / DAY_MS) + 1));
+  const budgetUsed = (day / 7) * 100;
+  const used = windowUsed(agentKey, w);
+  const mode = isRemaining(agentKey, w) ? "remaining" : "used";
+  const over = used > budgetUsed || used >= 95;
+  const warn = !over && used >= budgetUsed * 0.85;
+  const markerPct = mode === "remaining" ? 100 - budgetUsed : budgetUsed;
+  return { day, budgetUsed, used, mode, over, warn, markerPct };
+}
+
+const isHiddenWindow = (agentKey, w) =>
+  agentKey === "antigravity" && (w?.group === "gemini" || /^gemini\b/i.test(w?.label ?? "")) && (w?.window === "5h" || /5-hour/i.test(w?.label ?? ""));
+
+const visibleWindows = (agentKey, entry) => (entry?.windows ?? []).filter((w) => !isHiddenWindow(agentKey, w));
+
+function summaryInfo(agentKey, entry) {
+  const ws = visibleWindows(agentKey, entry);
+  if (!ws.length) return null;
+  if (agentKey === "antigravity" || ws.some((w) => w.mode === "remaining")) {
+    const gemini = ws.filter((w) => w.group === "gemini" || /^gemini\b/i.test(w.label ?? ""));
+    const pool = gemini.length ? gemini : ws;
+    const chosen = pool.reduce((best, cur) => (windowPct(agentKey, cur) < windowPct(agentKey, best) ? cur : best), pool[0]);
+    return { pct: Math.round(windowPct(agentKey, chosen)), mode: "remaining", win: chosen };
+  }
+  const weekly = ws.find((w) => /^weekly$/i.test((w.label ?? "").trim()));
+  const chosen = weekly ?? ws.reduce((best, cur) => ((Number(cur.used) || 0) > (Number(best.used) || 0) ? cur : best), ws[0]);
+  return { pct: Math.round(Number(chosen.used) || 0), mode: "used", win: chosen };
+}
+
+export default class Usage extends View {
+  init(_props, cx) {
+    this.height = 0;
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem("cc-usage.ui") || "{}"); } catch {}
+    this.open = saved.open !== false;
+    this.collapsed = saved.collapsed && typeof saved.collapsed === "object" ? saved.collapsed : {};
+    cx.timer.every(60_000, (cx) => cx.notify());
+  }
+
+  saveUi() {
+    try {
+      localStorage.setItem("cc-usage.ui", JSON.stringify({ open: this.open, collapsed: this.collapsed }));
+    } catch {}
+  }
+
+  toggleAll(cx) {
+    this.open = !this.open;
+    this.saveUi();
+    cx.notify();
+  }
+
+  toggleProvider(key, cx) {
+    this.collapsed[key] = !this.collapsed[key];
+    this.saveUi();
+    cx.notify();
+  }
+
+  render(cx) {
+    const t = theme();
+    const data = shared("cc.usage") ?? {};
+    const shown = AGENTS.filter((a) => visibleWindows(a.key, data[a.key]).length || data[a.key]?.error);
+    const stop = (_e, cx) => cx.stop_propagation();
+    const statusFor = (agentKey, w) => {
+      const mode = isRemaining(agentKey, w) ? "remaining" : "used";
+      const pct = windowPct(agentKey, w);
+      const pace = weeklyPace(agentKey, w);
+      if (pace) {
+        const color = pace.over ? t.blocked : pace.warn ? t.working : t.done;
+        const alert = pace.over || pace.warn;
+        const tip = mode === "remaining"
+          ? `Day ${pace.day}/7 · daily target: ≥${Math.round(100 - pace.budgetUsed)}% remaining (${Math.round(pct)}% remaining)`
+          : `Day ${pace.day}/7 · daily target: ≤${Math.round(pace.budgetUsed)}% used (${Math.round(pct)}% used)`;
+        return { pct, mode, color, alert, pace, tip };
+      }
+      const color = mode === "remaining"
+        ? (pct <= 10 ? t.blocked : pct <= 30 ? t.working : t.muted)
+        : (pct >= 90 ? t.blocked : pct >= 70 ? t.working : t.muted);
+      const alert = mode === "remaining" ? pct <= 30 : pct >= 70;
+      return { pct, mode, color, alert, pace: null, tip: null };
+    };
+
+    // Resize the layout slot to fit either the collapsed 1-line header or the expanded bars.
+    let height = 0;
+    if (shown.length) {
+      if (!this.open) {
+        height = HEADER + 2;
+      } else {
+        const bodyH = shown.reduce((h, a) => {
+          const folded = Boolean(this.collapsed[a.key]);
+          const ws = folded ? [] : visibleWindows(a.key, data[a.key]);
+          const rowsH = ws.length
+            ? 4 + ws.reduce((sum, w) => sum + (w.resetsAt ? ROW : ROW_SHORT), 0) + (ws.length - 1) * BAR_GAP
+            : 0;
+          return h + PROV_HEAD + rowsH;
+        }, 0) + GAP * (shown.length - 1);
+        height = HEADER + bodyH + PAD_B + 4;
+      }
+    }
+    if (height !== this.height) {
+      this.height = height;
+      cx.spawn(async () => { run("layout.resize", { id: "usage", px: Math.max(height, 1) }); });
+    }
+
+    if (!shown.length) return div().id("cc-usage").size_full().bg(t.chrome);
+
+    const summary = shown
+      .map((a) => ({ a, info: summaryInfo(a.key, data[a.key]), err: Boolean(data[a.key]?.error) }))
+      .filter((x) => x.info !== null || x.err);
+
+    const bar = (agentKey, w, key) => {
+      const st = statusFor(agentKey, w);
+      const showMarker = Boolean(st.pace && st.pace.day < 7);
+      const resetLine = w.resetsAt
+        ? (st.pace ? `${resets(w.resetsAt)} · d${st.pace.day}/7 (${st.mode === "remaining" ? `≥${Math.round(100 - st.pace.budgetUsed)}%` : `≤${Math.round(st.pace.budgetUsed)}%`})` : resets(w.resetsAt))
+        : "";
+      return v_flex().id(key).h(w.resetsAt ? ROW : ROW_SHORT).flex_none().justify_center().gap(4)
+        .when(Boolean(st.tip), (el) => el.tooltip(st.tip))
+        .child(h_flex().justify_between().text_size(11.5)
+          .child(div().text_color(t.muted).child(w.label))
+          .child(div().font_medium().text_color(st.alert ? st.color : t.foreground).child(`${Math.round(st.pct)}%`)))
+        .child(div().relative().h(5).w_full().rounded(3).bg(t.raised)
+          .child(div().h(5).rounded(3).bg(st.color).w(`${Math.max(2, st.pct)}%`))
+          .when(showMarker, (el) => el.child(
+            div().absolute().left(`${st.pace.markerPct.toFixed(1)}%`).top(-1).w(2).h(7).rounded(1).bg(t.foreground)
+          )))
+        .when(Boolean(resetLine), (el) => el.child(div().text_size(10.5).text_color(t.dim).truncate().child(resetLine)));
+    };
+
+    return v_flex().id("cc-usage").size_full().overflow_hidden().bg(t.chrome).border_t(1).border_color(t.border)
+      // Expandable section header
+      .child(h_flex().id("usage-toggle").h(HEADER).flex_none().px(12).gap(6).items_center().cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(this.open ? "Collapse usage limits" : "Expand usage limits")
+        .on_click((_e, cx) => this.toggleAll(cx))
+        .child(svg(`mods/workspace-chrome/chevron-${this.open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
+        .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Usage"))
+        .child(div().flex_1())
+        .when(!this.open && summary.length > 0, (el) => el.child(
+          h_flex().flex_none().gap(8).items_center().text_size(11).children(summary.map(({ a, info, err }) => {
+            const st = info ? statusFor(a.key, info.win) : null;
+            return h_flex().id(`usum-${a.key}`).gap(3).items_center()
+              .child(div().text_color(t.dim).child(a.short))
+              .child(div().font_medium().text_color(err ? t.blocked : st?.alert ? st.color : t.muted).child(err ? "!" : `${info.pct}%`));
+          }))
+        ))
+        .when(this.open, (el) => el.child(
+          div().id("usage-refresh").size(20).flex().items_center().justify_center().rounded(4)
+            .text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .tooltip("Refresh usage limits")
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => { cx.stop_propagation(); setShared("cc.usage.request", Date.now()); })
+            .child("↻")
+        )))
+      // Provider sections (each individually collapsible too)
+      .when(this.open, (el) => el.child(
+        v_flex().px(14).pb(PAD_B).gap(GAP).children(shown.map((a) => {
+          const folded = Boolean(this.collapsed[a.key]);
+          const info = summaryInfo(a.key, data[a.key]);
+          const err = data[a.key].error;
+          const ws = visibleWindows(a.key, data[a.key]);
+          return v_flex()
+            .child(h_flex().id(`uprov-${a.key}`).h(PROV_HEAD).gap(5).items_center().rounded(4).cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.toggleProvider(a.key, cx))
+              .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
+              .child(div().text_size(11.5).font_medium().text_color(t.foreground).child(a.name))
+              .when(Boolean(err), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.blocked).child(err)))
+              .when(!err && folded && info !== null, (e) => {
+                const st = statusFor(a.key, info.win);
+                return e.child(div().flex_1()).child(div().text_size(11).font_medium().text_color(st.alert ? st.color : t.dim).child(`${info.pct}%`));
+              }))
+            .when(!folded && ws.length > 0, (e) => e.child(
+              v_flex().pt(4).gap(BAR_GAP).children(ws.map((w, n) => bar(a.key, w, `${a.key}-${n}`)))
+            ));
+        }))
+      ));
+  }
+}

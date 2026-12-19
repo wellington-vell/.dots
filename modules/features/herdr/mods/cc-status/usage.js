@@ -1,0 +1,87 @@
+// Plan usage for Claude Code and Antigravity.
+// Claude: the usage endpoint /usage uses, with Claude Code's login from ~/.claude/.credentials.json (% used).
+// Antigravity: official `agy usage --json` CLI output, displayed as % remaining (matching `agy usage`).
+
+import * as fs from "fs/promises";
+import { exec, home } from "herdr";
+
+export const USAGE_EVERY = 3 * 60_000;
+const MAX_WAIT = 15 * 60_000;
+
+const clamp = (n) => Math.max(0, Math.min(100, Number(n)));
+const ms = (v) => (typeof v === "number" ? (v < 1e12 ? v * 1000 : v) : v ? Date.parse(v) : null);
+
+async function claudeToken() {
+  let raw;
+  try { raw = await fs.readFile(`${home()}/.claude/.credentials.json`, "utf8"); }
+  catch { throw new Error("Claude Code login not found in ~/.claude/.credentials.json"); }
+  const oauth = JSON.parse(raw).claudeAiOauth ?? {};
+  if (!oauth.accessToken || (oauth.expiresAt ?? 0) <= Date.now()) throw new Error("Claude Code login has expired; open Claude Code to renew it");
+  return oauth.accessToken;
+}
+
+export async function claudeUsage() {
+  const token = await claudeToken();
+  const res = await fetch("https://api.anthropic.com/api/oauth/usage", {
+    headers: { Authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20", "User-Agent": "herdr-command-center" },
+  });
+  if (!res.ok) {
+    const e = new Error(`usage endpoint answered ${res.status}`);
+    e.retryAfter = Number(res.headers?.get?.("retry-after")) || 0;
+    throw e;
+  }
+  const u = await res.json();
+  const plan = [["5-hour", u.five_hour], ["Weekly", u.seven_day]]
+    .filter(([, w]) => w && Number.isFinite(Number(w.utilization)))
+    .map(([name, w]) => ({ label: name, used: clamp(w.utilization), resetsAt: ms(w.resets_at) }));
+  const models = (u.limits ?? [])
+    .filter((l) => l.kind === "weekly_scoped" && l.scope?.model?.display_name && Number.isFinite(Number(l.percent)))
+    .map((l) => ({ label: `${l.scope.model.display_name} weekly`, used: clamp(l.percent), resetsAt: ms(l.resets_at) }));
+  return [...plan, ...models];
+}
+
+function shortGroup(name) {
+  if (/gemini/i.test(name)) return "Gemini";
+  if (/claude.*gpt|gpt.*claude/i.test(name)) return "Claude/GPT";
+  return String(name || "").replace(/\s*models$/i, "").trim() || "Quota";
+}
+
+function windowLabel(w, fallback) {
+  if (w === "5h") return "5-hour";
+  if (w === "weekly") return "weekly";
+  return w || fallback || "limit";
+}
+
+export async function antigravityUsage() {
+  const r = await exec("agy", ["usage", "--json"], { timeout: 25_000 });
+  if (r.code !== 0) throw new Error((r.stderr || r.stdout || `agy exited ${r.code}`).trim().split("\n")[0].slice(0, 100));
+  const raw = (r.stdout || "").trim();
+  const start = raw.indexOf("{");
+  if (start < 0) throw new Error("agy usage returned no JSON");
+  const data = JSON.parse(raw.slice(start));
+  const groups = data?.command?.data?.groups ?? [];
+  const rank = { "5h": 0, weekly: 1 };
+  const windows = [];
+  for (const g of groups) {
+    const prefix = shortGroup(g.name);
+    const buckets = [...(g.buckets ?? [])].sort((a, b) => (rank[a.window] ?? 9) - (rank[b.window] ?? 9));
+    for (const b of buckets) {
+      if (prefix === "Gemini" && b.window === "5h") continue;
+      const rem = Number(b.remaining_fraction);
+      if (!Number.isFinite(rem)) continue;
+      windows.push({
+        label: `${prefix} ${windowLabel(b.window, b.name)}`,
+        used: clamp((1 - rem) * 100),
+        remaining: clamp(rem * 100),
+        mode: "remaining",
+        group: prefix.toLowerCase(),
+        window: b.window || "",
+        resetsAt: ms(b.reset_time),
+      });
+    }
+  }
+  return windows;
+}
+
+// Next request after a failure: 3, 6, 12, then 15 minutes, or longer if the server asks.
+export const backoff = (failures, retryAfter = 0) => Math.max(Math.min(USAGE_EVERY * 2 ** Math.max(failures - 1, 0), MAX_WAIT), Math.min(retryAfter, 3600) * 1000);

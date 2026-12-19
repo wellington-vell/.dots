@@ -1,0 +1,467 @@
+// Tab viewer mod for Herdr: renders syntax-highlighted files, diffs, and commits in full tabs.
+// Uses `bat` for rich 24-bit syntax highlighting across 200+ languages (including Nix, TS, Rust, Go),
+// with automatic fallback to GPUI's built-in Editor when `bat` is unavailable.
+import { View, div, image } from "gpui-kit";
+import { v_flex, h_flex, Editor, EditorState, Scrollbar, v_virtual_list } from "gpui-base";
+import { panes, exec, readTextFile, watchFolder, theme, settings, props, run, spaces } from "herdr";
+import { isLightTheme, fileIcon } from "./icons.js";
+
+const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
+const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
+const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
+const wideGlyph = /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
+
+function displayColumns(text) {
+  let columns = text.length;
+  for (const glyph of text.match(wideGlyph) ?? []) {
+    if (glyph.length === 1) columns++;
+  }
+  return columns;
+}
+
+const rowHeight = (size) => Math.ceil(size * 1.65), charWidth = (size) => size * 0.63;
+const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
+const hex2 = (n) => Math.max(0, Math.min(255, Number(n) || 0)).toString(16).padStart(2, "0");
+
+function ansi256(n) {
+  if (n < 16) {
+    const base = ["#1e1e2e","#f38ba8","#a6e3a1","#f9e2af","#89b4fa","#cba6f7","#94e2d5","#bac2de","#585b70","#f38ba8","#a6e3a1","#f9e2af","#89b4fa","#cba6f7","#94e2d5","#cdd6f4"];
+    return base[n] ?? "#cdd6f4";
+  }
+  if (n < 232) {
+    const i = n - 16, r = Math.floor(i / 36), g = Math.floor((i % 36) / 6), b = i % 6;
+    const ch = (v) => (v === 0 ? 0 : 55 + v * 40);
+    return `#${hex2(ch(r))}${hex2(ch(g))}${hex2(ch(b))}`;
+  }
+  const v = 8 + (n - 232) * 10;
+  return `#${hex2(v)}${hex2(v)}${hex2(v)}`;
+}
+
+// Parses bat's 24-bit and 256-color ANSI output into merged per-line spans.
+function parseAnsiLines(raw, maxLines = 5000) {
+  const cleaned = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
+  const rawLines = cleaned.split("\n");
+  const truncated = rawLines.length > maxLines;
+  const slice = truncated ? rawLines.slice(0, maxLines) : rawLines;
+  const sgr = /\x1b\[([0-9;]*)m/g;
+  let color = null, bold = false, italic = false;
+
+  const out = slice.map((line) => {
+    const spans = [];
+    let plain = "", last = 0, m;
+    sgr.lastIndex = 0;
+    const push = (seg) => {
+      if (!seg) return;
+      plain += seg;
+      const prev = spans[spans.length - 1];
+      if (prev && prev.color === color && prev.bold === bold && prev.italic === italic) {
+        prev.text += seg;
+      } else {
+        spans.push({ text: seg, color, bold, italic });
+      }
+    };
+    while ((m = sgr.exec(line)) !== null) {
+      if (m.index > last) push(line.slice(last, m.index));
+      const codes = m[1] ? m[1].split(";").map(Number) : [0];
+      for (let i = 0; i < codes.length; i++) {
+        const c = codes[i];
+        if (c === 0) { color = null; bold = false; italic = false; }
+        else if (c === 1) bold = true;
+        else if (c === 3) italic = true;
+        else if (c === 22) bold = false;
+        else if (c === 23) italic = false;
+        else if (c === 39) color = null;
+        else if (c === 38 && codes[i + 1] === 2 && i + 4 < codes.length) {
+          color = `#${hex2(codes[i + 2])}${hex2(codes[i + 3])}${hex2(codes[i + 4])}`;
+          i += 4;
+        } else if (c === 38 && codes[i + 1] === 5 && i + 2 < codes.length) {
+          color = ansi256(codes[i + 2]);
+          i += 2;
+        }
+      }
+      last = sgr.lastIndex;
+    }
+    if (last < line.length) push(line.slice(last));
+    return { spans, plain };
+  });
+
+  if (truncated) {
+    out.push({ spans: [{ text: `… (${rawLines.length - maxLines} more lines truncated)`, color: null, bold: false, italic: true }], plain: "… (truncated)" });
+  }
+  return { lines: out, totalLines: rawLines.length };
+}
+
+function diffRows(lines, newHi, oldHi) {
+  let old = 0, next = 0;
+  return lines.map((line) => {
+    const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
+    if (match) { old = +match[1]; next = +match[2]; return { kind: "@", text: line }; }
+    const kind = line[0];
+    if (kind === "-") {
+      const n = old++;
+      const hi = oldHi?.[n - 1];
+      return { kind, number: n, text: hi ? hi.plain : (untab(line.slice(1)) || " "), spans: hi?.spans ?? null };
+    }
+    if (kind === "+") {
+      const n = next++;
+      const hi = newHi?.[n - 1];
+      return { kind, number: n, text: hi ? hi.plain : (untab(line.slice(1)) || " "), spans: hi?.spans ?? null };
+    }
+    if (kind === " ") {
+      old++;
+      const n = next++;
+      const hi = newHi?.[n - 1];
+      return { kind, number: n, text: hi ? hi.plain : (untab(line.slice(1)) || " "), spans: hi?.spans ?? null };
+    }
+    return { kind: "", text: line };
+  });
+}
+
+function viewerKey(spaceId, p) {
+  if (!p) return null;
+  if (p.kind === "commit") return `${spaceId}:commit:${p.root}:${p.fullHash}`;
+  if (p.kind === "diff") return `${spaceId}:diff:${p.root}:${p.path}:${p.staged ? 1 : 0}`;
+  return `${spaceId}:file:${p.root}:${p.path}`;
+}
+
+const viewerTabs = globalThis[Symbol.for("herdr.viewerTabs.v1")] ??= new Map();
+
+export default class Viewer extends View {
+  init(initialProps, cx) {
+    this.p = initialProps ?? props() ?? {};
+    this.code = null;
+    this.rows = [];
+    this.longest = 0;
+    this.gutterChars = 4;
+    this.add = 0;
+    this.del = 0;
+    this.lineCount = 0;
+    this.loading = false;
+    this.busy = false;
+    this.error = null;
+    this.staged = Boolean(this.p.staged);
+    this.handle = cx.focus_handle();
+    this.registerTab();
+    this.load(cx);
+    this.startWatch(cx);
+  }
+
+  registerTab() {
+    const space = spaces().find((s) => s.active);
+    const activeTab = space?.tabs?.find((t) => t.active);
+    const k = viewerKey(space?.id ?? "", this.p);
+    if (k && activeTab) {
+      const hasMod = panes().some((pn) => pn.tab === activeTab.id && pn.mod === "viewer-material");
+      if (hasMod) viewerTabs.set(k, activeTab.id);
+    }
+  }
+
+  startWatch(cx) {
+    if (!this.p?.root || this.p?.on || this.p?.kind === "commit") return;
+    const root = this.p.root;
+    this.watching = true;
+    cx.spawn(async (cx) => {
+      try {
+        while (this.watching) {
+          this.watchPending = watchFolder(root);
+          const changed = await this.watchPending;
+          if (!this.watching) return;
+          if (changed?.length) this.load(cx);
+        }
+      } catch {}
+    });
+  }
+
+  setRows(rows) {
+    this.rows = rows;
+    let longest = 0, maxNum = 0;
+    for (const r of rows) {
+      const cols = displayColumns(r.text || "");
+      if (cols > longest) longest = cols;
+      if ((r.number ?? 0) > maxNum) maxNum = r.number;
+    }
+    this.longest = longest;
+    this.gutterChars = Math.max(4, String(maxNum).length);
+  }
+
+  async highlightFile(fullPath, batTheme, cwd, on) {
+    const r = await exec("env", ["COLORTERM=truecolor", "bat", "--color=always", "--style=plain", "--paging=never", "--tabs=4", "--theme", batTheme, "--", fullPath], { cwd, on }).catch(() => null);
+    if (!r || r.code !== 0 || r.stdout.includes("\0")) return null;
+    return parseAnsiLines(r.stdout);
+  }
+
+  async highlightGitRef(refSpec, fileName, batTheme, cwd, on) {
+    const r = await exec("sh", ["-c", 'git --no-optional-locks -c core.fsmonitor=false show "$1" 2>/dev/null | COLORTERM=truecolor bat --color=always --style=plain --paging=never --tabs=4 --theme "$2" --file-name "$3" -', "hi", refSpec, batTheme, fileName], { cwd, on }).catch(() => null);
+    if (!r || r.code !== 0 || !r.stdout || r.stdout.includes("\0")) return null;
+    return parseAnsiLines(r.stdout).lines;
+  }
+
+  load(cx) {
+    const p = this.p;
+    if (!p?.root) return;
+    this.loading = true;
+    this.error = null;
+    const seq = (this.seq = (this.seq ?? 0) + 1);
+    const batTheme = isLightTheme(theme()) ? "Catppuccin Latte" : "Catppuccin Mocha";
+
+    cx.spawn(async (cx) => {
+      try {
+        if (p.kind === "file") {
+          const fullPath = under(p.root, p.path);
+          const hi = await this.highlightFile(fullPath, batTheme, p.root, p.on);
+          if (this.seq !== seq) return;
+          if (hi) {
+            this.code?.release();
+            this.code = null;
+            this.lineCount = hi.totalLines;
+            this.setRows(hi.lines.map((l, i) => ({ kind: "code", number: i + 1, text: l.plain || " ", spans: l.spans })));
+          } else {
+            // Fallback to GPUI built-in Editor when bat is unavailable or file is binary.
+            const text = await readTextFile(fullPath, { on: p.on });
+            if (this.seq !== seq) return;
+            this.code?.release();
+            this.code = null;
+            this.setRows([]);
+            if (text === null) { this.error = "This file is no longer available"; return; }
+            if (text.includes("\0")) { this.error = "Binary file · no text preview"; return; }
+            this.lineCount = countLines(text);
+            const t = theme(), ext = p.path.includes(".") ? p.path.split(".").pop().toLowerCase() : "txt";
+            this.code = EditorState.new({
+              language: LANG[ext] ?? ext,
+              readonly: true,
+              value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
+              syntax: {
+                keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4,
+                type: t.ansi3, number: t.ansi1, constant: t.ansi6, variable: t.foreground,
+                operator: t.ansi6, punctuation: t.muted, boolean: t.ansi1,
+              },
+            });
+          }
+        } else if (p.kind === "diff") {
+          const git = (args) => exec("git", [...READ, ...args], { cwd: p.root, on: p.on });
+          const fullPath = under(p.root, p.path);
+          const headRes = await git(["rev-parse", "--verify", "HEAD"]).catch(() => null);
+          const hasHead = headRes?.code === 0;
+          let lines, add = 0, del = 0, newHi = null, oldHi = null;
+
+          if (!this.staged && (p.fresh || (!hasHead && p.status === "A"))) {
+            const [text, hi] = await Promise.all([
+              readTextFile(fullPath, { on: p.on }).catch(() => null),
+              this.highlightFile(fullPath, batTheme, p.root, p.on),
+            ]);
+            if (this.seq !== seq) return;
+            if (text === null) lines = ["Cannot preview this file (binary, too large, or unreadable)"];
+            else if (text.includes("\0")) lines = ["Binary file · no text diff"];
+            else {
+              add = countLines(text);
+              newHi = hi?.lines ?? null;
+              lines = [`@@ -0,0 +1,${add} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 2000).map((l) => `+${l}`)];
+            }
+          } else {
+            const paths = p.from ? [p.from, p.path] : [p.path];
+            const oldSpec = `${this.staged ? "HEAD" : ""}:${p.from || p.path}`;
+            const [r, newRes, oldRes] = await Promise.all([
+              git(["diff", ...(this.staged ? ["--cached"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", ...paths]),
+              this.staged
+                ? this.highlightGitRef(`:${p.path}`, p.path, batTheme, p.root, p.on)
+                : this.highlightFile(fullPath, batTheme, p.root, p.on).then((res) => res?.lines ?? null),
+              hasHead ? this.highlightGitRef(oldSpec, p.from || p.path, batTheme, p.root, p.on) : Promise.resolve(null),
+            ]);
+            if (this.seq !== seq) return;
+            if (r.code !== 0) throw new Error(r.stderr);
+            newHi = newRes;
+            oldHi = oldRes;
+            const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
+            lines = first < 0 ? ["No text diff available"] : all.slice(first);
+            for (const l of lines) {
+              if (l.startsWith("+") && !l.startsWith("+++")) add++;
+              else if (l.startsWith("-") && !l.startsWith("---")) del++;
+            }
+          }
+          this.add = add;
+          this.del = del;
+          this.setRows(diffRows(lines.slice(0, 2000).map((line) => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), newHi, oldHi));
+        } else if (p.kind === "commit") {
+          const [rawRes, hiRes] = await Promise.all([
+            exec("git", [...READ, "show", "--no-color", "--stat", "-p", "--first-parent", p.fullHash], { cwd: p.root, on: p.on }),
+            exec("sh", ["-c", 'git --no-optional-locks -c core.fsmonitor=false show --no-color --stat -p --first-parent "$1" | COLORTERM=truecolor bat --color=always --style=plain --paging=never --tabs=4 --theme "$2" --language diff -', "hi-commit", p.fullHash, batTheme], { cwd: p.root, on: p.on }).catch(() => null),
+          ]);
+          if (this.seq !== seq) return;
+          if (rawRes.code !== 0) throw new Error(rawRes.stderr || "Cannot load commit");
+          const rawLines = rawRes.stdout.replace(/\n$/, "").split("\n");
+          let add = 0, del = 0;
+          for (const l of rawLines) {
+            if (l.startsWith("+") && !l.startsWith("+++")) add++;
+            else if (l.startsWith("-") && !l.startsWith("---")) del++;
+          }
+          this.add = add;
+          this.del = del;
+          const hiLines = hiRes?.code === 0 ? parseAnsiLines(hiRes.stdout, 2000).lines : null;
+          const rows = diffRows(rawLines.slice(0, 2000).map((line) => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), null, null);
+          if (hiLines) {
+            for (let i = 0; i < rows.length && i < hiLines.length; i++) {
+              if (rows[i].kind !== "@") rows[i].spans = hiLines[i].spans;
+            }
+          }
+          this.setRows(rows);
+        }
+      } catch (e) {
+        if (this.seq === seq) this.error = String(e);
+      } finally {
+        if (this.seq === seq) this.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  toggleStage(cx) {
+    if (this.busy || !this.p?.root || !this.p?.path) return;
+    const p = this.p;
+    this.busy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const headRes = await exec("git", [...READ, "rev-parse", "--verify", "HEAD"], { cwd: p.root, on: p.on }).catch(() => null);
+        const hasHead = headRes?.code === 0;
+        const args = this.staged
+          ? (hasHead ? ["restore", "--staged", "--", p.path] : ["rm", "--cached", "--", p.path])
+          : ["add", "--", p.path];
+        const r = await exec("git", args, { cwd: p.root, on: p.on });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        this.staged = !this.staged;
+        this.load(cx);
+      } catch (e) {
+        this.error = String(e);
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  openSourceFile() {
+    const p = this.p;
+    if (!p?.root || !p?.path) return;
+    const space = spaces().find((s) => s.active);
+    const name = p.path.split("/").pop();
+    const k = `${space?.id ?? ""}:file:${p.root}:${p.path}`;
+    const existing = viewerTabs.get(k);
+    if (existing && space?.tabs?.some((t) => t.id === existing)) {
+      run("tab.select", { id: existing });
+      return;
+    }
+    run("tab.new", {
+      name,
+      space: space?.id,
+      mod: "viewer-material",
+      props: { kind: "file", root: p.root, path: p.path, on: p.on },
+    });
+  }
+
+  gutter(size) { return Math.ceil(this.gutterChars * charWidth(size)) + 14; }
+
+  renderSpans(spans, fallbackText, t) {
+    if (!spans || spans.length === 0) return div().flex_1().min_w(0).child(fallbackText || " ");
+    return h_flex().flex_1().min_w(0).items_center().children(
+      spans.map((s) => {
+        let el = div().flex_none().text_color(s.color ?? t.foreground).child(s.text);
+        if (s.bold) el = el.font_semibold();
+        return el;
+      })
+    );
+  }
+
+  renderRow(row, t, size, isDiff) {
+    const height = rowHeight(size);
+    if (row.kind === "@") {
+      return div().w_full().px(14).h(height).flex_none().flex().items_center().truncate().bg(t.raised).text_color(t.dim).child(row.text);
+    }
+    const sign = row.kind === "+" ? "+" : row.kind === "-" ? "−" : " ";
+    const signColor = row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim;
+    return h_flex()
+      .w_full()
+      .h(height)
+      .flex_none()
+      .items_center()
+      .when(row.kind === "+", (e) => e.bg(t.ansi2 + "1a"))
+      .when(row.kind === "-", (e) => e.bg(t.ansi1 + "1a"))
+      .child(div().w(this.gutter(size)).pr(12).flex_none().text_right().text_color(t.dim).child(row.number === undefined ? "" : String(row.number)))
+      .when(isDiff, (e) => e.child(div().w(14).flex_none().text_color(signColor).child(sign)))
+      .child(this.renderSpans(row.spans, row.text, t));
+  }
+
+  render(cx) {
+    const p = this.p;
+    const t = theme(), light = isLightTheme(t), font = settings(), size = font.font_size ?? 14;
+    const name = p.path ? p.path.split("/").pop() : (p.hash ?? "");
+    const isDiff = p.kind !== "file";
+    const useVirtual = p.kind !== "file" || this.rows.length > 0;
+
+    const headerBtn = (id, label, tip, onClick) => div()
+      .id(id)
+      .px(8)
+      .h(22)
+      .flex()
+      .items_center()
+      .rounded(5)
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.border)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .text_size(11)
+      .text_color(t.foreground)
+      .tooltip(tip)
+      .on_click((_e, cx) => onClick(cx))
+      .child(label);
+
+    return v_flex().id("viewer").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+      .track_focus(this.handle)
+      // Header bar
+      .child(h_flex().h(36).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
+        .when(p.kind !== "commit", (el) => el.child(image(fileIcon(name, light, p.path ?? "")).size(16).flex_none()))
+        .when(p.kind === "commit", (el) => el.child(div().size(9).rounded(5).flex_none().bg(p.color ?? t.accent)))
+        .when(p.kind === "commit", (el) => el.child(div().flex_none().font_semibold().text_size(12.5).child(String(p.hash ?? ""))))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().text_color(p.kind === "commit" ? t.dim : t.foreground)
+          .child(p.kind === "commit" ? `${p.author ?? ""} · ${p.when ?? ""}` : String(p.path ?? "")))
+        .when(p.kind === "file" && this.lineCount > 0, (el) => el.child(div().text_size(11).text_color(t.dim).child(`${this.lineCount} lines`)))
+        .when(p.kind === "diff", (el) => el.child(
+          div().px(6).h(19).flex().items_center().rounded(4).bg(t.raised).text_size(10.5).text_color(this.staged ? t.ansi2 : t.muted)
+            .child(this.staged ? "Staged" : "Working Tree")
+        ))
+        .when(p.kind !== "file" && this.add > 0, (el) => el.child(div().text_size(11.5).text_color(t.ansi2).child(`+${this.add}`)))
+        .when(p.kind !== "file" && this.del > 0, (el) => el.child(div().text_size(11.5).text_color(t.ansi1).child(`−${this.del}`)))
+        .when(p.kind === "diff", (el) => el
+          .child(headerBtn("v-open-file", "Open File", "Open file in a tab", () => this.openSourceFile()))
+          .child(headerBtn("v-stage", this.staged ? "Unstage" : "Stage", this.staged ? "Unstage file" : "Stage file", (cx) => this.toggleStage(cx))))
+        .child(headerBtn("v-reload", "↻", "Reload", (cx) => this.load(cx))))
+      // Commit subject banner
+      .when(p.kind === "commit", (el) => el.child(
+        h_flex().flex_none().px(14).py(8).gap(8).items_center().border_b(1).border_color(t.border)
+          .child(div().flex_1().min_w(0).text_size(13).font_medium().text_color(t.foreground).child(String(p.subject ?? "")))
+          .when(Array.isArray(p.refs) && p.refs.length > 0, (rEl) => rEl.child(
+            h_flex().flex_none().gap(4).children(p.refs.map((r, i) =>
+              div().id(`vref-${i}`).h(18).px(7).flex().items_center().rounded(9).bg(r.kind === "tag" ? t.raised : (p.color ?? t.accent))
+                .text_size(11).font_semibold().text_color(r.kind === "tag" ? t.foreground : "#0d1117").child(String(r.label ?? ""))
+            ))
+          ))
+      ))
+      // Body: bat-highlighted virtualized code/diff view, or fallback Editor
+      .when(!useVirtual, (el) => el.child(
+        this.code
+          ? Editor.new(this.code).font_family(font.font_family ?? "JetBrains Mono").text_size(size).flex_1().min_h(0)
+          : div().p(16).text_color(t.dim).child(this.error || (this.loading ? "Loading…" : "Empty file"))
+      ))
+      .when(useVirtual, (el) => el.child(
+        this.error
+          ? div().p(16).text_color(t.ansi1).child(String(this.error))
+          : div().flex_1().min_h(0).relative().py(6).font_family(font.font_family ?? "JetBrains Mono").text_size(size)
+              .child(div().id("viewer-x").size_full().overflow_x_scrollbar()
+                .child(div().w_full().min_w(Math.max(400, this.longest * charWidth(size) + this.gutter(size) + 48)).h_full()
+                  .child(v_virtual_list("viewer-lines", this.rows.length, rowHeight(size), (i) => String(i),
+                    (range) => this.rows.slice(range.start, range.end).map((row) => this.renderRow(row, t, size, isDiff))).size_full())))
+              .child(Scrollbar.vertical("viewer-lines").viewport_from_layout().absolute().inset_0())
+      ));
+  }
+}
