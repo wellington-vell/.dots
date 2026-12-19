@@ -41,14 +41,17 @@
     "identity": {
       "flake": false,
       "locked": {
-        "lastModified": 1788927604,
-        "narHash": "sha256-dsC3t+6Fqixd5ItLqY4cay5TinChXb0JAAqcc9507QI=",
-        "path": "/home/well/.secrets",
-        "type": "path"
+        "lastModified": 1797648967,
+        "narHash": "sha256-HE36ZmzfkkWHmfUt58+/HW52wNpKPoFNCnRK/xKSJXQ=",
+        "ref": "refs/heads/main",
+        "rev": "73ee18009dcb758b5ed0f9be18cbb40dea6d2f11",
+        "revCount": 1,
+        "type": "git",
+        "url": "file:///home/well/.secrets"
       },
       "original": {
-        "path": "/home/well/.secrets",
-        "type": "path"
+        "type": "git",
+        "url": "file:///home/well/.secrets"
       }
     },
     "import-tree": {

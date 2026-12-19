@@ -24,7 +24,6 @@
       qbittorrent
       neovim
       vscode
-      discord
       herdr
       lazydocker
       sbx
