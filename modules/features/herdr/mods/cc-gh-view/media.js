@@ -5,8 +5,9 @@
 import * as fs from "fs/promises";
 import { exec, appHome } from "herdr";
 
-const MEDIA_EXT_RE = /\.(png|jpe?g|gif|webp|svg|mp4|mov|webm|m4v)(?:[?#].*)?$/i;
-const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v)(?:[?#].*)?$/i;
+const MEDIA_EXT_RE = /\.(png|jpe?g|gif|webp|svg|mp4|mov|webm|m4v|mkv)(?:[?#].*)?$/i;
+const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|mkv)(?:[?#].*)?$/i;
+const MD_VIDEO_LINK_RE = /(?<!!)\[[^\]]*\]\(https?:\/\/[^\s)]+\.(?:mp4|mov|webm|m4v|mkv)(?:[?#][^\s)]*)?\)/i;
 const ATTACHMENT_RE = /https?:\/\/github\.com\/user-attachments\/assets\/([0-9a-f-]+)/i;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
@@ -115,6 +116,30 @@ function extractInlineMedia(text, htmlMap) {
     return "";
   });
 
+  // Markdown video links: [▶ antes.webm](https://...webm?raw=true)
+  const videoLinkLabels = [];
+  cleaned = cleaned.replace(/(?<!!)\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (full, label, linkUrl) => {
+    const res = lookupResolved(linkUrl, htmlMap);
+    if (!VIDEO_EXT_RE.test(linkUrl) && res.hint !== "video") return full;
+    const cleanLabel = label.replace(/^[▶▸►\s]+/, "").trim();
+    items.push({ url: linkUrl, resolvedUrl: res.resolvedUrl, alt: cleanLabel, hint: "video" });
+    const marker = `__VIDLINK_${videoLinkLabels.length}__`;
+    videoLinkLabels.push(cleanLabel);
+    return marker;
+  });
+
+  if (videoLinkLabels.length) {
+    const withoutMarkers = cleaned.replace(/__VIDLINK_\d+__/g, "").trim();
+    if (!withoutMarkers) {
+      cleaned = "";
+    } else {
+      cleaned = cleaned.replace(/__VIDLINK_(\d+)__/g, (_m, idx) => {
+        const lbl = videoLinkLabels[Number(idx)];
+        return lbl ? `**${lbl}**` : "";
+      });
+    }
+  }
+
   return { cleaned: cleaned.trim(), items };
 }
 
@@ -168,7 +193,7 @@ export function parseRichBody(markdown, bodyHtml) {
       let end = i + 2;
       while (end < lines.length && isTableLine(lines[end])) end++;
       const tableLines = lines.slice(i, end);
-      const hasMedia = tableLines.slice(2).some((l) => /!\[[^\]]*\]\(https?:\/\/|<img\b|<video\b|user-attachments\/assets\//i.test(l));
+      const hasMedia = tableLines.slice(2).some((l) => /!\[[^\]]*\]\(https?:\/\/|<img\b|<video\b|user-attachments\/assets\//i.test(l) || MD_VIDEO_LINK_RE.test(l));
       if (hasMedia) {
         flushMd();
         const headers = splitTableRow(tableLines[0]);
@@ -198,8 +223,8 @@ export function parseRichBody(markdown, bodyHtml) {
       }
     }
 
-    // Line containing markdown images or HTML <img>/<video>
-    if (/!\[[^\]]*\]\(https?:\/\/|<img\b|<video\b/i.test(line)) {
+    // Line containing markdown images, markdown video links, or HTML <img>/<video>
+    if (/!\[[^\]]*\]\(https?:\/\/|<img\b|<video\b/i.test(line) || MD_VIDEO_LINK_RE.test(line)) {
       const { cleaned, items } = extractInlineMedia(line, htmlMap);
       if (items.length) {
         items.forEach(registerMedia);
@@ -273,6 +298,7 @@ function extFromContentType(ct, url) {
   if (c === "image/svg+xml") return { kind: "image", ext: "svg" };
   if (c === "video/mp4") return { kind: "video", ext: "mp4" };
   if (c === "video/webm") return { kind: "video", ext: "webm" };
+  if (c === "audio/webm" && VIDEO_EXT_RE.test(String(url || ""))) return { kind: "video", ext: "webm" };
   if (c === "video/quicktime") return { kind: "video", ext: "mov" };
   if (c === "video/x-matroska") return { kind: "video", ext: "mkv" };
   if (c.startsWith("video/")) return { kind: "video", ext: "mp4" };
@@ -306,6 +332,21 @@ async function probeFile(path) {
   }
 }
 
+async function extractEndFrame(finalPath, dir, relDir, key) {
+  const endTmp = `${dir}/${key}.end.tmp.jpg`;
+  const endPath = `${dir}/${key}.end.jpg`;
+  const endRel = `${relDir}/${key}.end.jpg`;
+  if (await exists(endPath)) return endRel;
+  const res = await exec("ffmpeg", [
+    "-y", "-v", "error", "-sseof", "-0.15", "-i", finalPath,
+    "-frames:v", "1", "-vf", "scale='min(960,iw)':-2", "-q:v", "3", endTmp,
+  ], { timeout: 20_000 }).catch(() => null);
+  if (res?.code === 0 && await exists(endTmp)) {
+    await exec("mv", ["-f", endTmp, endPath]).catch(() => {});
+  }
+  return (await exists(endPath)) ? endRel : null;
+}
+
 export async function fetchMedia(item, token) {
   const key = mediaKey(item.url);
   const dir = `${appHome()}/data/cc-gh-media`;
@@ -318,7 +359,17 @@ export async function fetchMedia(item, token) {
       const cached = JSON.parse(await fs.readFile(metaPath, "utf8"));
       if (cached.kind === "image" && cached.absPath && await exists(cached.absPath)) return cached;
       if (cached.kind === "video" && cached.absPath && await exists(cached.absPath) && await exists(`${appHome()}/${cached.posterRel}`)) {
-        if (cached.clipRel && !(await exists(`${appHome()}/${cached.clipRel}`))) cached.clipRel = null;
+        let dirty = false;
+        // Invalidate older looping clip filenames so play-once clips are generated cleanly.
+        if (cached.clipRel && (!cached.clipRel.endsWith(".clip1.webp") || !(await exists(`${appHome()}/${cached.clipRel}`)))) {
+          cached.clipRel = null;
+          dirty = true;
+        }
+        if (!cached.endRel || !(await exists(`${appHome()}/${cached.endRel}`))) {
+          cached.endRel = await extractEndFrame(cached.absPath, dir, relDir, key);
+          dirty = true;
+        }
+        if (dirty) await fs.writeFile(metaPath, JSON.stringify(cached)).catch(() => {});
         return cached;
       }
     } catch {}
@@ -384,7 +435,7 @@ export async function fetchMedia(item, token) {
     return meta;
   }
 
-  // Video: extract a poster JPEG immediately so it displays right away.
+  // Video: extract poster (first frame) and end frame immediately.
   const posterTmp = `${dir}/${key}.poster.tmp.jpg`;
   const posterPath = `${dir}/${key}.poster.jpg`;
   const posterRel = `${relDir}/${key}.poster.jpg`;
@@ -393,6 +444,7 @@ export async function fetchMedia(item, token) {
     "-frames:v", "1", "-vf", "scale='min(960,iw)':-2", "-q:v", "3", posterTmp,
   ], { timeout: 20_000 }).catch(() => null);
   if (posterRes?.code === 0) await exec("mv", ["-f", posterTmp, posterPath]);
+  const endRel = await extractEndFrame(finalPath, dir, relDir, key);
 
   const meta = {
     kind: "video",
@@ -400,6 +452,7 @@ export async function fetchMedia(item, token) {
     url: item.url,
     absPath: finalPath,
     posterRel: (await exists(posterPath)) ? posterRel : null,
+    endRel,
     clipRel: null,
     width: probe?.width || 1280,
     height: probe?.height || 720,
@@ -410,13 +463,13 @@ export async function fetchMedia(item, token) {
   return meta;
 }
 
-// Transcodes a cached video into a smooth GPU-playable animated WebP clip (capped at 45s for speed/RAM).
+// Transcodes a cached video into a smooth GPU-playable animated WebP clip (plays once, capped at 60s).
 export async function prepareVideoClip(meta) {
   const dir = `${appHome()}/data/cc-gh-media`;
   const relDir = "data/cc-gh-media";
-  const clipRel = `${relDir}/${meta.key}.clip.webp`;
-  const clipPath = `${dir}/${meta.key}.clip.webp`;
-  const clipTmp = `${dir}/${meta.key}.clip.tmp.webp`;
+  const clipRel = `${relDir}/${meta.key}.clip1.webp`;
+  const clipPath = `${dir}/${meta.key}.clip1.webp`;
+  const clipTmp = `${dir}/${meta.key}.clip1.tmp.webp`;
   const metaPath = `${dir}/${meta.key}.json`;
 
   if (await exists(clipPath)) {
@@ -428,13 +481,13 @@ export async function prepareVideoClip(meta) {
   const r = await exec("ffmpeg", [
     "-y", "-v", "error",
     "-i", meta.absPath,
-    "-t", "45",
-    "-vf", "fps=15,scale='min(720,iw)':-2:flags=lanczos",
+    "-t", "60",
+    "-vf", "fps=15,scale='min(960,iw)':-2:flags=lanczos",
     "-c:v", "libwebp_anim",
     "-lossless", "0",
     "-compression_level", "3",
-    "-q:v", "72",
-    "-loop", "0",
+    "-q:v", "74",
+    "-loop", "1",
     "-an",
     clipTmp,
   ], { timeout: 120_000 });

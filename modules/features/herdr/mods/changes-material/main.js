@@ -293,6 +293,7 @@ export default class Changes extends View {
     this.upstream = null;
     this.headHash = null;
     this.hovered = null;
+    this.pendingDiscard = null; // { kind: "file", file } | { kind: "all" }
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem("changes-material.ui") || "{}"); } catch {}
     this.graphMode = saved.graphMode === "all" ? "all" : "auto";
@@ -381,6 +382,7 @@ export default class Changes extends View {
       this.input.set_value("");
       this.error = null;
       this.note = null;
+      this.pendingDiscard = null;
       this.limited = false;
       this.extra = { graph: [], branches: [], remotes: [], stashes: [] };
       this.loading = false;
@@ -619,6 +621,44 @@ export default class Changes extends View {
     const cmd = this.hasHead ? ["reset", "HEAD", "--"] : ["rm", "-r", "--cached", "."];
     this.runGitAction([cmd], cx);
   }
+  askDiscardFile(f, cx) {
+    if (!f || f.staged || this.busy) return;
+    this.pendingDiscard = { kind: "file", file: f };
+    cx.notify();
+  }
+  askDiscardAll(cx) {
+    if (!this.unstaged.length || this.busy) return;
+    this.pendingDiscard = { kind: "all" };
+    cx.notify();
+  }
+  cancelDiscard(cx) {
+    if (!this.pendingDiscard) return;
+    this.pendingDiscard = null;
+    cx.notify();
+  }
+  confirmDiscard(cx) {
+    const req = this.pendingDiscard;
+    this.pendingDiscard = null;
+    if (!req || !this.root || this.busy) { cx.notify(); return; }
+    if (req.kind === "file") {
+      const f = req.file;
+      if (!f || f.staged) { cx.notify(); return; }
+      const cmds = f.fresh
+        ? [["clean", "-fd", "--", f.path]]
+        : f.status === "A"
+          ? [["rm", "-f", "--", f.path]]
+          : [["restore", "--worktree", "--", f.path]];
+      this.runGitAction(cmds, cx);
+      return;
+    }
+    if (req.kind === "all") {
+      const cmds = [];
+      if (this.unstaged.some((f) => !f.fresh)) cmds.push(["restore", "--worktree", "--", "."]);
+      if (this.unstaged.some((f) => f.fresh)) cmds.push(["clean", "-fd"]);
+      if (cmds.length) this.runGitAction(cmds, cx);
+      else cx.notify();
+    }
+  }
   checkoutBranch(name, cx) { this.runGitAction([["checkout", name]], cx); }
 
   commit(cx) {
@@ -701,6 +741,23 @@ export default class Changes extends View {
               })
               .child(svg("mods/workspace-chrome/file-text.svg").size(12).text_color(t.muted))
           ))
+          .when(!f.staged, (g) => g.child(
+            div()
+              .id(`discard-${rowKey}`)
+              .size(18)
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(4)
+              .hover((s) => s.bg(t.raised))
+              .tooltip(f.fresh ? "Delete untracked file" : "Discard changes")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.askDiscardFile(f, cx);
+              })
+              .child(svg("mods/changes-material/discard.svg").size(12).text_color(t.muted))
+          ))
           .child(
             div()
               .id(`act-${rowKey}`)
@@ -723,7 +780,7 @@ export default class Changes extends View {
       .child(div().w(14).flex_none().text_right().text_size(11).font_semibold().text_color(statusColor(f.status, t)).child(String(f.status ?? "")));
   }
 
-  renderGroupHeader(id, label, count, actionIcon, actionTip, onAction, t) {
+  renderGroupHeader(id, label, count, actions, t) {
     const collapsed = this.collapsed[id];
     const headerKey = `hdr:${id}`;
     const isHovered = this.hovered === headerKey;
@@ -744,19 +801,21 @@ export default class Changes extends View {
       .on_click((_e, cx) => this.toggleSection(id, cx))
       .child(svg(`mods/workspace-chrome/chevron-${collapsed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).font_medium().child(label))
-      .when(isHovered && Boolean(onAction), (el) => el.child(
-        div()
-          .id(`hdr-act-${id}`)
-          .size(18)
-          .flex()
-          .items_center()
-          .justify_center()
-          .rounded(4)
-          .hover((s) => s.bg(t.raised))
-          .tooltip(actionTip)
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => { cx.stop_propagation(); onAction(cx); })
-          .child(svg(`mods/workspace-chrome/${actionIcon}.svg`).size(11).text_color(t.foreground))
+      .when(isHovered && actions.length > 0, (el) => el.child(
+        h_flex().flex_none().gap(2).items_center().children(actions.map((a) =>
+          div()
+            .id(`hdr-act-${id}-${a.id}`)
+            .size(18)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(4)
+            .hover((s) => s.bg(t.raised))
+            .tooltip(a.tip)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => { cx.stop_propagation(); a.onClick(cx); })
+            .child(svg(a.icon).size(a.size ?? 11).text_color(t.foreground))
+        ))
       ))
       .child(div().px(6).h(17).flex().items_center().justify_center().rounded(9).bg(t.raised).text_size(10.5).font_semibold().text_color(t.foreground).child(String(count)));
   }
@@ -936,7 +995,8 @@ export default class Changes extends View {
       .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
+        if (e.key === "escape" && this.pendingDiscard) { this.cancelDiscard(cx); cx.stop_propagation(); }
+        else if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
         else if (e.key === "enter" && this.typing && (e.modifiers?.control || e.modifiers?.platform)) { this.commit(cx); cx.stop_propagation(); }
       })
       // Panel header
@@ -960,7 +1020,32 @@ export default class Changes extends View {
           .on_click((_e, cx) => this.commit(cx))
           .child(svg("mods/workspace-chrome/check.svg").size(13).flex_none().text_color(enabled ? (t.accent_foreground ?? t.solid_foreground) : t.muted))
           .child(this.busy ? "Committing…" : "Commit"))
-        .when(Boolean(this.note), (el) => el.child(div().text_size(11).text_color(t.ansi1).child(String(this.note ?? "")))))
+        .when(Boolean(this.note), (el) => el.child(div().text_size(11).text_color(t.ansi1).child(String(this.note ?? ""))))
+        .when(Boolean(this.pendingDiscard), (el) => {
+          const req = this.pendingDiscard;
+          const untrackedCount = this.unstaged.filter((f) => f.fresh).length;
+          const title = req.kind === "file"
+            ? (req.file.fresh
+                ? `Delete untracked "${req.file.path.split("/").pop()}"?`
+                : `Discard changes in "${req.file.path.split("/").pop()}"?`)
+            : `Discard all ${this.unstaged.length} unstaged change${this.unstaged.length === 1 ? "" : "s"}?`;
+          const detail = req.kind === "file"
+            ? req.file.path
+            : untrackedCount > 0
+              ? `Reverts tracked files and deletes ${untrackedCount} untracked file${untrackedCount === 1 ? "" : "s"}. Staged changes are kept.`
+              : "Reverts all unstaged changes. Staged changes are kept.";
+          return v_flex().id("discard-confirm").w_full().p(8).gap(6).rounded(6).bg(t.raised).border_1().border_color(t.ansi1)
+            .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(title))
+            .child(div().text_size(10.5).text_color(t.muted).truncate().child(detail))
+            .child(h_flex().gap(6).justify_end()
+              .child(div().id("discard-cancel").px(8).py(3).rounded(5).bg(t.background).border_1().border_color(t.border)
+                .text_size(11).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => this.cancelDiscard(cx)).child("Cancel"))
+              .child(div().id("discard-ok").px(8).py(3).rounded(5).bg(t.ansi1).border_1().border_color(t.ansi1)
+                .text_size(11).font_semibold().text_color("#ffffff").cursor_pointer().hover((s) => s.opacity(0.88))
+                .on_click((_e, cx) => this.confirmDiscard(cx))
+                .child(req.kind === "all" ? "Discard All" : req.file.fresh ? "Delete" : "Discard")));
+        }))
       // Scrollable Staged Changes & Changes sections (yields height to Graph when empty)
       .when(graphOpen && total === 0, (el) => el.child(
         div().flex_none().px(14).pb(8).text_size(12).text_color(t.dim)
@@ -970,10 +1055,15 @@ export default class Changes extends View {
         div().flex_1().min_h(0).overflow_hidden().child(
           v_flex().id("changes-list").size_full().overflow_y_scrollbar().px(4).pb(8).gap(2)
             .when(this.staged.length > 0, (g) => g
-              .child(this.renderGroupHeader("staged", "Staged Changes", this.staged.length, "minus", "Unstage all changes", (cx) => this.unstageAll(cx), t))
+              .child(this.renderGroupHeader("staged", "Staged Changes", this.staged.length, [
+                { id: "unstage-all", icon: "mods/workspace-chrome/minus.svg", tip: "Unstage all changes", onClick: (cx) => this.unstageAll(cx) },
+              ], t))
               .when(!this.collapsed.staged, (list) => list.children(this.staged.map((f) => this.renderFileRow(f, t, light)))))
             .when(this.unstaged.length > 0, (g) => g
-              .child(this.renderGroupHeader("changes", "Changes", this.unstaged.length, "plus", "Stage all changes", (cx) => this.stageAll(cx), t))
+              .child(this.renderGroupHeader("changes", "Changes", this.unstaged.length, [
+                { id: "discard-all", icon: "mods/changes-material/discard.svg", size: 12, tip: "Discard all changes", onClick: (cx) => this.askDiscardAll(cx) },
+                { id: "stage-all", icon: "mods/workspace-chrome/plus.svg", tip: "Stage all changes", onClick: (cx) => this.stageAll(cx) },
+              ], t))
               .when(!this.collapsed.changes, (list) => list.children(this.unstaged.map((f) => this.renderFileRow(f, t, light)))))
             .when(total === 0, (g) => g.child(div().px(10).py(8).text_size(12).text_color(t.dim)
               .child(this.error || (this.loading ? "Loading changes…" : this.root ? "No uncommitted changes" : "No folder"))))

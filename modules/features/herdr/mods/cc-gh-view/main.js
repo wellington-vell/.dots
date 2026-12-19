@@ -130,6 +130,9 @@ export default class GhView extends View {
     this.timeline = [];
     this.media = new Map();       // url -> { status: "loading"|"ready"|"error", data?, error? }
     this.playing = new Set();     // url -> currently playing inline animated WebP
+    this.ended = new Set();       // url -> finished playing once (frozen on final frame)
+    this.looping = new Set();     // url -> user explicitly opted into looping
+    this.playStarted = new Map(); // url -> ms timestamp when current inline playback started
     this.converting = new Set();  // url -> currently running ffmpeg clip conversion
     this._imgDownAlt = false;
     this.showChecks = false;
@@ -139,6 +142,25 @@ export default class GhView extends View {
     this.collapsedThreads = new Set();
     this.registerTab();
     if (checking()) return;
+    cx.timer.every(120, (cx) => {
+      if (this.playing.size === 0) return;
+      const now = Date.now();
+      for (const url of [...this.playing]) {
+        const m = this.media.get(url)?.data;
+        const clipDur = Math.min(m?.duration || 0, 60);
+        const started = this.playStarted.get(url) ?? 0;
+        if (clipDur > 0 && started > 0 && (now - started) / 1000 >= clipDur) {
+          if (this.looping.has(url)) {
+            this.restartVideo(url, m, cx);
+          } else {
+            this.playing.delete(url);
+            this.playStarted.delete(url);
+            this.ended.add(url);
+          }
+        }
+      }
+      cx.notify();
+    });
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -348,9 +370,9 @@ export default class GhView extends View {
               if (this.seq !== seq) return;
               this.media.set(item.url, { status: "ready", data });
               cx.notify();
-              // Auto-prepare & play short clips (<= 20s) right inline!
-              if (data.kind === "video" && data.duration > 0 && data.duration <= 20) {
-                this.startVideoClip(item.url, data, seq, cx);
+              // Silently pre-encode clips (<= 60s) in the background so Play starts immediately without auto-looping.
+              if (data.kind === "video" && data.duration > 0 && data.duration <= 60 && !data.clipRel) {
+                this.startVideoClip(item.url, data, seq, cx, false);
               }
             } catch (e) {
               if (this.seq !== seq) return;
@@ -370,13 +392,21 @@ export default class GhView extends View {
     });
   }
 
-  startVideoClip(url, data, seq, cx) {
+  startVideoClip(url, data, seq, cx, autoPlay = true) {
     if (data.clipRel) {
-      this.playing.add(url);
+      if (autoPlay) {
+        this.ended.delete(url);
+        this.playing.add(url);
+        this.playStarted.set(url, Date.now());
+      }
       cx.notify();
       return;
     }
-    if (this.converting.has(url)) return;
+    if (this.converting.has(url)) {
+      if (autoPlay) this._playAfterConvert = (this._playAfterConvert ?? new Set()).add(url);
+      return;
+    }
+    if (autoPlay) (this._playAfterConvert ??= new Set()).add(url);
     this.converting.add(url);
     cx.notify();
     cx.spawn(async (cx) => {
@@ -384,9 +414,15 @@ export default class GhView extends View {
         const updated = await prepareVideoClip(data);
         if (this.seq !== seq) return;
         this.media.set(url, { status: "ready", data: updated });
-        this.playing.add(url);
+        if (this._playAfterConvert?.has(url)) {
+          this._playAfterConvert.delete(url);
+          this.ended.delete(url);
+          this.playing.add(url);
+          this.playStarted.set(url, Date.now());
+        }
       } catch (e) {
         if (this.seq !== seq) return;
+        this._playAfterConvert?.delete(url);
         const cur = this.media.get(url);
         if (cur?.data) this.media.set(url, { status: "ready", data: { ...cur.data, clipError: String(e?.message ?? e).slice(0, 120) } });
       } finally {
@@ -399,10 +435,29 @@ export default class GhView extends View {
   toggleVideo(url, data, cx) {
     if (this.playing.has(url)) {
       this.playing.delete(url);
+      this.playStarted.delete(url);
       cx.notify();
       return;
     }
-    this.startVideoClip(url, data, this.seq, cx);
+    this.ended.delete(url);
+    this.startVideoClip(url, data, this.seq, cx, true);
+  }
+
+  restartVideo(url, data, cx) {
+    this.ended.delete(url);
+    if (!data?.clipRel) {
+      this.startVideoClip(url, data, this.seq, cx, true);
+      return;
+    }
+    this.playing.delete(url);
+    this.playStarted.delete(url);
+    cx.notify();
+    cx.timer.after(40, (cx) => {
+      this.ended.delete(url);
+      this.playing.add(url);
+      this.playStarted.set(url, Date.now());
+      cx.notify();
+    });
   }
 
   loadDiff(cx) {
@@ -425,7 +480,25 @@ export default class GhView extends View {
   }
 
   makeImageEntry(item, m, headerLabel = "") {
+    if (m.kind === "video") {
+      return {
+        kind: "video",
+        url: item.url,
+        relPath: m.posterRel || m.clipRel,
+        posterRel: m.posterRel || null,
+        endRel: m.endRel || m.posterRel || null,
+        clipRel: m.clipRel || null,
+        absPath: m.absPath,
+        width: m.width,
+        height: m.height,
+        duration: m.duration || 0,
+        hasAudio: Boolean(m.hasAudio),
+        alt: item.alt || "",
+        label: cleanImageLabel(item.alt, headerLabel, item.url),
+      };
+    }
     return {
+      kind: "image",
       url: item.url,
       relPath: m.relPath,
       absPath: m.absPath,
@@ -445,7 +518,7 @@ export default class GhView extends View {
           for (const item of b.items ?? []) {
             if (seen.has(item.url)) continue;
             const e = this.media.get(item.url);
-            if (e?.status === "ready" && e.data?.kind === "image") {
+            if (e?.status === "ready" && (e.data?.kind === "image" || (e.data?.kind === "video" && (e.data.clipRel || e.data.posterRel)))) {
               seen.add(item.url);
               out.push(this.makeImageEntry(item, e.data, ""));
             }
@@ -457,7 +530,7 @@ export default class GhView extends View {
               for (const item of cell.media ?? []) {
                 if (seen.has(item.url)) continue;
                 const e = this.media.get(item.url);
-                if (e?.status === "ready" && e.data?.kind === "image") {
+                if (e?.status === "ready" && (e.data?.kind === "image" || (e.data?.kind === "video" && (e.data.clipRel || e.data.posterRel)))) {
                   seen.add(item.url);
                   out.push(this.makeImageEntry(item, e.data, hdr));
                 }
@@ -606,24 +679,53 @@ export default class GhView extends View {
             .on_click(() => exec("xdg-open", [m.absPath])).child("External")));
     }
 
-    // Video card with inline GPU animated-WebP playback + Play/Pause + VLC
+    // Video player card with play-once inline GPU animated-WebP playback, progress bar, Play/Pause/Replay, Loop toggle, Fullscreen/Compare + VLC
     const playing = this.playing.has(item.url) && Boolean(m.clipRel);
+    const ended = !playing && this.ended.has(item.url);
+    const isLoop = this.looping.has(item.url);
     const converting = this.converting.has(item.url);
-    let drawW = Math.min(wCap, Math.min(760, m.width));
+    const wantPlay = Boolean(this._playAfterConvert?.has(item.url));
+    let drawW = Math.min(wCap, Math.min(820, m.width));
     let drawH = Math.max(80, Math.round(drawW * (m.height / m.width)));
-    if (drawH > 480) {
-      drawH = 480;
+    if (drawH > 500) {
+      drawH = 500;
       drawW = Math.max(120, Math.round(drawH * (m.width / m.height)));
     }
-    const visualRel = playing ? m.clipRel : m.posterRel;
+    const visualRel = playing ? m.clipRel : ended ? (m.endRel || m.posterRel) : m.posterRel;
+    const vidLabel = cleanImageLabel(item.alt, headerLabel, item.url) || "Video";
+    const clipDur = Math.min(m.duration || 0, 60);
+    const startedAt = this.playStarted.get(item.url) ?? 0;
+    const elapsedSec = playing && clipDur > 0 && startedAt > 0
+      ? Math.min(clipDur, (Date.now() - startedAt) / 1000)
+      : ended ? clipDur : 0;
+    const progressW = clipDur > 0
+      ? Math.max(0, Math.min(drawW, Math.round((elapsedSec / clipDur) * drawW)))
+      : 0;
 
-    const btn = (id, label, primary, onClick) => div().id(id).px(9).py(3).rounded(5).text_size(11).font_medium().border_1().cursor_pointer()
+    const vidLightboxEntry = (m.clipRel || m.posterRel)
+      ? this.makeImageEntry(item, m, headerLabel)
+      : null;
+    const picked = ghCompare.pick;
+    const isPicked = Boolean(picked && picked.url === item.url);
+    const hasOtherPick = Boolean(picked && picked.url !== item.url);
+
+    const btn = (id, label, primary, onClick) => div().id(id).flex_none().px(8).py(3).rounded(5).text_size(11).font_medium().border_1().cursor_pointer()
       .border_color(primary ? t.solid : t.border).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)
       .hover((s) => s.opacity(0.85)).on_click((_e, cx) => onClick(cx)).child(label);
 
-    return v_flex().id(`${idPrefix}-vidbox`).flex_none().w(drawW + 2).rounded(8).overflow_hidden().border_1().border_color(t.border).bg(t.chrome)
+    return v_flex().id(`${idPrefix}-vidbox`).flex_none().w(drawW + 2).rounded(8).overflow_hidden()
+      .when(isPicked, (el) => el.border_2().border_color(t.accent))
+      .when(!isPicked, (el) => el.border_1().border_color(t.border))
+      .bg(t.chrome)
+      // Player header bar
+      .child(h_flex().px(10).py(6).gap(8).items_center().border_b(1).border_color(t.border).bg(t.raised)
+        .child(div().flex_none().px(5).py(1).rounded(4).bg(`${t.accent}26`).text_size(9.5).font_semibold().text_color(t.accent).child("VIDEO"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(vidLabel))
+        .when(m.width > 0 && m.height > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${m.width}×${m.height}`)))
+        .when(converting && !wantPlay, (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child("buffering…"))))
+      // Video stage
       .child(div().id(`${idPrefix}-stage`).flex_none().relative().w(drawW).h(drawH).bg(t.background).cursor_pointer()
-        .tooltip(playing ? "Click to pause" : "Click to play inline")
+        .tooltip(playing ? "Click to stop" : ended ? "Click to replay" : "Click to play inline")
         .on_click((_e, cx) => this.toggleVideo(item.url, m, cx))
         .when(Boolean(visualRel), (el) => el.child(image(visualRel).w(drawW).h(drawH).flex_none()))
         .when(!visualRel, (el) => el.flex().items_center().justify_center().text_size(12).text_color(t.dim).child("Video ready — click Play or Open in VLC"))
@@ -631,15 +733,35 @@ export default class GhView extends View {
           div().absolute().inset_0().flex().items_center().justify_center().bg("#00000044")
             .child(div().px(14).py(7).rounded(20).bg("#000000cc").border_1().border_color("#ffffff33")
               .text_size(12.5).font_semibold().text_color("#ffffff")
-              .child(converting ? "Preparing playback…" : "▶  Play"))
+              .child(converting && wantPlay ? "Preparing playback…" : ended ? "↺  Replay" : "▶  Play"))
+        ))
+        .when(isPicked, (el) => el.child(
+          div().absolute().top(8).left(8).px(8).py(3).rounded(6).bg(t.accent)
+            .text_size(11).font_semibold().text_color(t.accent_foreground ?? "#ffffff")
+            .child("1 · Compare")
         )))
-      .child(h_flex().px(10).py(7).gap(8).items_center().border_t(1).border_color(t.border).bg(t.chrome)
-        .child(btn(`${idPrefix}-play`, converting ? "Preparing…" : playing ? "⏸ Pause" : "▶ Play", !playing, (cx) => this.toggleVideo(item.url, m, cx)))
-        .when(m.duration > 0, (el) => el.child(div().text_size(11).text_color(t.muted).child(
-          m.duration > 45 ? `${fmtDur(m.duration)} (preview loops first 45s)` : fmtDur(m.duration)
+      // Playback progress track
+      .child(div().flex_none().w(drawW).h(4).bg(t.background)
+        .when(progressW > 0, (el) => el.child(div().w(progressW).h(4).bg(t.accent))))
+      // Player controls bar
+      .child(h_flex().px(10).py(7).gap(6).items_center().border_t(1).border_color(t.border).bg(t.chrome)
+        .child(btn(`${idPrefix}-play`, converting && wantPlay ? "Preparing…" : playing ? "⏹ Stop" : ended ? "↺ Replay" : "▶ Play", !playing, (cx) => this.toggleVideo(item.url, m, cx)))
+        .when(playing, (el) => el.child(btn(`${idPrefix}-rst`, "↺", false, (cx) => this.restartVideo(item.url, m, cx))))
+        .child(btn(`${idPrefix}-loop`, isLoop ? "Loop: ON" : "Loop", isLoop, (cx) => {
+          if (this.looping.has(item.url)) this.looping.delete(item.url);
+          else this.looping.add(item.url);
+          cx.notify();
+        }))
+        .when(m.duration > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.muted).child(
+          playing || ended
+            ? `${fmtDur(elapsedSec)} / ${fmtDur(clipDur)}${m.duration > 60 ? ` (${fmtDur(m.duration)} total)` : ""}`
+            : `0:00 / ${fmtDur(clipDur)}${m.duration > 60 ? ` (${fmtDur(m.duration)} total)` : ""}`
         )))
-        .when(m.hasAudio, (el) => el.child(div().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("audio in VLC")))
+        .when(m.hasAudio, (el) => el.child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("audio in VLC")))
         .child(div().flex_1())
+        .when(Boolean(vidLightboxEntry), (el) => el
+          .child(btn(`${idPrefix}-cmp`, isPicked ? "Cancel" : hasOtherPick ? "Compare #1" : "Compare", false, (cx) => this.handleImageClick(vidLightboxEntry, true, cx)))
+          .child(btn(`${idPrefix}-fs`, "⤢", false, () => this.openLightbox([vidLightboxEntry]))))
         .child(btn(`${idPrefix}-vlc`, "VLC", false, () => exec("vlc", [m.absPath])))
         .child(btn(`${idPrefix}-web`, "Browser", false, () => openUrl(item.url))))
       .when(Boolean(m.clipError), (el) => el.child(div().px(10).pb(6).text_size(11).text_color(t.blocked).child(m.clipError)));

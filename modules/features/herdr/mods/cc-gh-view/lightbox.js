@@ -4,7 +4,7 @@
 
 import { div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, theme, settings, props, closeOverlay } from "herdr";
+import { exec, theme, settings, props, closeOverlay, checking } from "herdr";
 
 const MIN_SCALE = 0.25;
 const MAX_SCALE = 12;
@@ -32,6 +32,20 @@ function freshView() {
   return { scale: 1, panX: 0, panY: 0 };
 }
 
+function freshVid(autoPlay = false) {
+  return { playing: autoPlay, ended: false, loop: false, startedAt: autoPlay ? Date.now() : 0 };
+}
+
+function isVideoItem(item) {
+  return Boolean(item && item.kind === "video" && item.clipRel);
+}
+
+function fmtDur(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const m = Math.floor(s / 60), r = s % 60;
+  return `${m}:${String(r).padStart(2, "0")}`;
+}
+
 export default class Lightbox {
   init(p, cx) {
     this.p = p ?? {};
@@ -52,12 +66,38 @@ export default class Lightbox {
     this.activeSlot = 1;
     // Per-slot zoom (relative to fitted box) and pan (logical px from center).
     this.views = [freshView(), freshView()];
+    // Per-slot video playback state (plays once by default, no infinite loop).
+    this.vid = [freshVid(isVideoItem(this.items[0])), freshVid(isVideoItem(this.items[1]))];
     // When true in split view, zoom & pan affect both panes together.
     this.syncZoom = false;
     // Active mouse drag state for panning zoomed images.
     this.drag = null;
     this._justDragged = false;
     this._downAlt = false;
+
+    if (!checking()) {
+      cx.timer.every(120, (cx) => {
+        let anyPlaying = false;
+        const now = Date.now();
+        for (let i = 0; i < this.items.length; i++) {
+          const item = this.items[i];
+          const v = this.vid[i];
+          if (!isVideoItem(item) || !v?.playing) continue;
+          anyPlaying = true;
+          const clipDur = Math.min(Number(item.duration) || 0, 60);
+          if (clipDur > 0 && v.startedAt > 0 && (now - v.startedAt) / 1000 >= clipDur) {
+            if (v.loop) {
+              this.restartVideo(i, cx);
+            } else {
+              v.playing = false;
+              v.ended = true;
+              v.startedAt = 0;
+            }
+          }
+        }
+        if (anyPlaying) cx.notify();
+      });
+    }
   }
 
   close() {
@@ -65,26 +105,102 @@ export default class Lightbox {
     if (id) closeOverlay(id);
   }
 
+  videoProgress(slotIdx) {
+    const item = this.items[slotIdx];
+    const v = this.vid[slotIdx] ?? freshVid(false);
+    const clipDur = Math.min(Number(item?.duration) || 0, 60);
+    const elapsed = v.playing && clipDur > 0 && v.startedAt > 0
+      ? Math.min(clipDur, (Date.now() - v.startedAt) / 1000)
+      : v.ended ? clipDur : 0;
+    const pct = clipDur > 0 ? clamp(elapsed / clipDur, 0, 1) : 0;
+    return { v, clipDur, elapsed, pct };
+  }
+
+  toggleVideo(slotIdx, cx) {
+    const item = this.items[slotIdx];
+    if (!isVideoItem(item)) return;
+    const v = this.vid[slotIdx];
+    if (v.playing) {
+      v.playing = false;
+      v.startedAt = 0;
+    } else {
+      v.ended = false;
+      v.playing = true;
+      v.startedAt = Date.now();
+    }
+    cx.notify();
+  }
+
+  restartVideo(slotIdx, cx) {
+    const item = this.items[slotIdx];
+    if (!isVideoItem(item)) return;
+    const v = this.vid[slotIdx];
+    v.playing = false;
+    v.ended = false;
+    v.startedAt = 0;
+    cx.notify();
+    cx.timer.after(40, (cx) => {
+      if (this.items[slotIdx] !== item) return;
+      this.vid[slotIdx].ended = false;
+      this.vid[slotIdx].playing = true;
+      this.vid[slotIdx].startedAt = Date.now();
+      cx.notify();
+    });
+  }
+
+  toggleLoop(slotIdx, cx) {
+    const item = this.items[slotIdx];
+    if (!isVideoItem(item)) return;
+    this.vid[slotIdx].loop = !this.vid[slotIdx].loop;
+    cx.notify();
+  }
+
+  playBothVideos(cx) {
+    for (let i = 0; i < this.items.length; i++) {
+      if (isVideoItem(this.items[i])) {
+        this.vid[i].playing = false;
+        this.vid[i].ended = false;
+        this.vid[i].startedAt = 0;
+      }
+    }
+    cx.notify();
+    cx.timer.after(40, (cx) => {
+      const now = Date.now();
+      for (let i = 0; i < this.items.length; i++) {
+        if (isVideoItem(this.items[i])) {
+          this.vid[i].ended = false;
+          this.vid[i].playing = true;
+          this.vid[i].startedAt = now;
+        }
+      }
+      cx.notify();
+    });
+  }
+
   stageMetrics() {
     const isSplit = this.items.length === 2;
     const hasStrip = this.gallery.length > 1;
+    const singleVideoBarH = !isSplit && isVideoItem(this.items[0]) ? 58 : 0;
     const topH = 44;
     const stripH = hasStrip ? 56 : 0;
     const stagePadX = 16;
     const stagePadY = 12;
     const stageW = Math.max(200, this.vw - stagePadX * 2);
-    const stageH = Math.max(160, this.vh - topH - stripH - stagePadY * 2);
+    const stageH = Math.max(160, this.vh - topH - stripH - singleVideoBarH - stagePadY * 2);
     const gap = 12;
     const paneHeaderH = 30;
+    const paneVideoBarH = 44;
     const paneW = Math.max(120, Math.floor((stageW - gap) / 2));
     const paneBoxW = Math.max(80, paneW - 2);
     const paneBoxH = Math.max(80, stageH - paneHeaderH - 2);
-    return { isSplit, hasStrip, topH, stripH, stagePadX, stagePadY, stageW, stageH, gap, paneHeaderH, paneBoxW, paneBoxH };
+    return { isSplit, hasStrip, singleVideoBarH, topH, stripH, stagePadX, stagePadY, stageW, stageH, gap, paneHeaderH, paneVideoBarH, paneBoxW, paneBoxH };
   }
 
   slotBox(slotIdx) {
     const m = this.stageMetrics();
-    return m.isSplit ? { w: m.paneBoxW, h: m.paneBoxH } : { w: m.stageW, h: m.stageH };
+    if (!m.isSplit) return { w: m.stageW, h: m.stageH };
+    const vidBar = isVideoItem(this.items[slotIdx]) ? m.paneVideoBarH : 0;
+    return { w: m.paneBoxW, h: Math.max(80, m.paneBoxH - vidBar) };
   }
 
   slotLayout(slotIdx) {
@@ -281,6 +397,7 @@ export default class Lightbox {
     const next = cur < 0 ? 0 : (cur + delta + this.gallery.length) % this.gallery.length;
     this.items = [this.gallery[next]];
     this.views[0] = freshView();
+    this.vid[0] = freshVid(isVideoItem(this.items[0]));
     cx.notify();
   }
 
@@ -288,6 +405,7 @@ export default class Lightbox {
     if (this.items.length !== 2) return;
     this.items = [this.items[1], this.items[0]];
     this.views = [this.views[1], this.views[0]];
+    this.vid = [this.vid[1], this.vid[0]];
     cx.notify();
   }
 
@@ -298,6 +416,7 @@ export default class Lightbox {
     if (next && !sameImg(next, this.items[0])) {
       this.items = [this.items[0], next];
       this.views = [freshView(), freshView()];
+      this.vid = [this.vid[0] ?? freshVid(isVideoItem(this.items[0])), freshVid(isVideoItem(next))];
       this.activeSlot = 1;
       cx.notify();
     }
@@ -306,8 +425,10 @@ export default class Lightbox {
   keepOnly(slotIdx, cx) {
     const keep = this.items[slotIdx];
     if (!keep) return;
+    const keepVid = this.vid[slotIdx] ?? freshVid(isVideoItem(keep));
     this.items = [keep];
     this.views = [freshView(), freshView()];
+    this.vid = [keepVid, freshVid(false)];
     cx.notify();
   }
 
@@ -317,10 +438,12 @@ export default class Lightbox {
       if (alt && !sameImg(this.items[0], img)) {
         this.items = [this.items[0], img];
         this.views = [freshView(), freshView()];
+        this.vid = [this.vid[0] ?? freshVid(isVideoItem(this.items[0])), freshVid(isVideoItem(img))];
         this.activeSlot = 1;
       } else {
         this.items = [img];
         this.views[0] = freshView();
+        this.vid[0] = freshVid(isVideoItem(img));
       }
       cx.notify();
       return;
@@ -339,6 +462,7 @@ export default class Lightbox {
     next[target] = img;
     this.items = next;
     this.views[target] = freshView();
+    this.vid[target] = freshVid(isVideoItem(img));
     cx.notify();
   }
 
@@ -348,6 +472,25 @@ export default class Lightbox {
     if (k === "escape") {
       cx.stop_propagation();
       this.close();
+      return;
+    }
+    if (k === "space" && isVideoItem(this.items[slot])) {
+      cx.stop_propagation();
+      this.toggleVideo(slot, cx);
+      return;
+    }
+    if (k === "r" && isVideoItem(this.items[slot])) {
+      cx.stop_propagation();
+      if (this.items.length === 2 && isVideoItem(this.items[0]) && isVideoItem(this.items[1]) && (this.syncZoom || ev.modifiers?.shift)) {
+        this.playBothVideos(cx);
+      } else {
+        this.restartVideo(slot, cx);
+      }
+      return;
+    }
+    if (k === "l" && isVideoItem(this.items[slot])) {
+      cx.stop_propagation();
+      this.toggleLoop(slot, cx);
       return;
     }
     if (k === "+" || k === "=" || ev.key_char === "+") {
@@ -393,6 +536,12 @@ export default class Lightbox {
   renderViewport(slotIdx, img, idPrefix, cx) {
     const l = this.slotLayout(slotIdx);
     const dragging = this.drag?.slotIdx === slotIdx || (this.drag?.sync && this.items.length === 2);
+    const isVid = isVideoItem(img);
+    const v = this.vid[slotIdx] ?? freshVid(false);
+    const displayRel = isVid
+      ? (v.playing ? img.clipRel : v.ended ? (img.endRel || img.posterRel || img.relPath) : (img.posterRel || img.relPath))
+      : img.relPath;
+
     return div().id(`${idPrefix}-vp`).flex_1().min_h(0).w_full().relative().overflow_hidden()
       .when(dragging, (el) => el.cursor_grabbing())
       .when(!dragging && l.canPan, (el) => el.cursor_grab())
@@ -405,8 +554,56 @@ export default class Lightbox {
           .rounded(this.views[slotIdx].scale <= 1.01 ? 6 : 0).overflow_hidden()
           .when(this.items.length === 1 && this.views[0].scale <= 1.01, (el) => el.border_1().border_color("#ffffff22"))
           .bg("#000000")
-          .child(image(img.relPath).w(l.drawW).h(l.drawH).flex_none())
+          .child(image(displayRel).w(l.drawW).h(l.drawH).flex_none())
+          .when(isVid && !v.playing, (el) => el.child(
+            div().id(`${idPrefix}-playov`).absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
+              .child(div().id(`${idPrefix}-playpill`).px(16).py(8).rounded(22).bg("#000000d8").border_1().border_color("#ffffff33")
+                .text_size(13).font_semibold().text_color("#ffffff").cursor_pointer()
+                .hover((s) => s.bg("#000000f0").border_color("#ffffff66"))
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => { cx.stop_propagation(); this.toggleVideo(slotIdx, cx); })
+                .child(v.ended ? "↺  Replay" : "▶  Play"))
+          ))
       );
+  }
+
+  renderVideoBar(slotIdx, img, barW, compact, t, cx) {
+    const { v, clipDur, elapsed, pct } = this.videoProgress(slotIdx);
+    const totalDur = Number(img.duration) || clipDur;
+    const trackW = Math.max(80, barW - (compact ? 20 : 32));
+    const fillW = Math.round(trackW * pct);
+    const pfx = `gh-lb-v${slotIdx}`;
+
+    const vbtn = (id, label, onClick, opts = {}) =>
+      div().id(id).flex_none().px(opts.px ?? (compact ? 7 : 9)).h(compact ? 22 : 25).flex().items_center().rounded(5)
+        .bg(opts.accent ? t.accent : "#ffffff16")
+        .border_1().border_color(opts.accent ? t.accent : "#ffffff26")
+        .text_size(compact ? 10.5 : 11.5).font_medium()
+        .text_color(opts.accent ? (t.accent_foreground ?? "#ffffff") : "#f3f4f6")
+        .cursor_pointer().hover((s) => s.bg(opts.accent ? t.accent : "#ffffff2a"))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+        .child(label);
+
+    return v_flex().id(`${pfx}-bar`).flex_none().w_full().px(compact ? 10 : 16).py(compact ? 6 : 8).gap(compact ? 5 : 7)
+      .bg("#0d1117f0").border_t(1).border_color("#ffffff1c")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => cx.stop_propagation())
+      // Full-width visible progress track
+      .child(div().id(`${pfx}-track`).flex_none().w(trackW).h(compact ? 5 : 6).rounded(3).overflow_hidden().bg("#ffffff24")
+        .when(fillW > 0, (el) => el.child(div().w(fillW).h_full().rounded(3).bg(t.accent))))
+      // Playback controls + timestamp
+      .child(h_flex().w_full().gap(compact ? 6 : 8).items_center()
+        .child(vbtn(`${pfx}-play`, v.playing ? "⏹ Stop" : v.ended ? "↺ Replay" : "▶ Play", (cx) => this.toggleVideo(slotIdx, cx), { accent: !v.playing }))
+        .when(v.playing, (el) => el.child(vbtn(`${pfx}-rst`, "↺", (cx) => this.restartVideo(slotIdx, cx), { px: 7 })))
+        .child(vbtn(`${pfx}-loop`, v.loop ? "Loop: ON" : "Loop", (cx) => this.toggleLoop(slotIdx, cx), { accent: v.loop }))
+        .child(div().flex_none().text_size(compact ? 10.5 : 11.5).font_medium().text_color("#e5e7eb").child(
+          `${fmtDur(elapsed)} / ${fmtDur(clipDur)}${totalDur > 60 ? ` (${fmtDur(totalDur)} total)` : ""}`
+        ))
+        .when(Boolean(img.hasAudio), (el) => el.child(div().flex_none().px(5).py(1).rounded(4).bg("#ffffff14").text_size(10).text_color("#9ca3af").child("audio in VLC")))
+        .child(div().flex_1())
+        .when(!compact, (el) => el.child(div().flex_none().text_size(11).text_color("#9ca3af").child("Space play/stop · R replay · L loop")))
+        .when(Boolean(img.absPath), (el) => el.child(vbtn(`${pfx}-vlc`, "VLC", () => exec("vlc", [img.absPath])))));
   }
 
   render(cx) {
@@ -486,8 +683,10 @@ export default class Lightbox {
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => { cx.stop_propagation(); this.keepOnly(idx === 0 ? 1 : 0, cx); })
               .child("×")))
-          // Zoomable / pannable image viewport
-          .child(this.renderViewport(idx, img, `gh-lb-h${idx}`, cx));
+          // Zoomable / pannable image or video viewport
+          .child(this.renderViewport(idx, img, `gh-lb-h${idx}`, cx))
+          // Per-pane video progress bar & controls in split view
+          .when(isVideoItem(img), (el) => el.child(this.renderVideoBar(idx, img, m.paneBoxW, true, t, cx)));
       };
 
       stageEl = h_flex().id("gh-lb-stage-split").flex_1().w_full().min_h(0).px(stagePadX).py(stagePadY).gap(gap)
@@ -556,14 +755,18 @@ export default class Lightbox {
           .child(btn("gh-lb-next", "→", (cx) => this.stepSingle(1, cx), { px: 8 }))
           .child(btn("gh-lb-split", "Compare", (cx) => this.enterSplitWithNext(cx))))
         .when(isSplit, (el) => el
+          .when(isVideoItem(this.items[0]) && isVideoItem(this.items[1]), (v) => v
+            .child(btn("gh-lb-playboth", "↺ Replay both", (cx) => this.playBothVideos(cx), { accent: true })))
           .child(btn("gh-lb-sync", this.syncZoom ? "Sync: ON" : "Sync zoom", (cx) => { this.syncZoom = !this.syncZoom; cx.notify(); }, { accent: this.syncZoom }))
           .child(btn("gh-lb-swap", "⇄ Swap", (cx) => this.swapSides(cx)))
           .child(btn("gh-lb-single", "Single", (cx) => this.keepOnly(this.activeSlot, cx))))
-        .when(!isSplit && Boolean(single?.absPath), (el) => el
+        .when(!isSplit && Boolean(single?.absPath) && !isVideoItem(single), (el) => el
           .child(btn("gh-lb-ext", "External", () => exec("xdg-open", [single.absPath]))))
         .child(btn("gh-lb-close", "× Close", () => this.close())))
       // Main full-screen stage
       .child(stageEl)
+      // Full-screen video player progress bar & controls (single video mode)
+      .when(!isSplit && isVideoItem(single), (el) => el.child(this.renderVideoBar(0, single, this.vw, false, t, cx)))
       // Bottom gallery strip (when PR/issue has 2+ images)
       .when(hasStrip, (el) => el.child(
         h_flex().id("gh-lb-strip").h(stripH).flex_none().w_full().px(16).gap(8).items_center()
@@ -595,6 +798,10 @@ export default class Lightbox {
                     this.pickFromStrip(g, alt, cx);
                   })
                   .child(image(g.relPath).w(tw).h(36).flex_none())
+                  .when(isVideoItem(g), (b) => b.child(
+                    div().absolute().bottom(2).right(2).px(3).rounded(3).bg("#000000cc")
+                      .text_size(8.5).font_semibold().text_color("#ffffff").child("▶")
+                  ))
                   .when(isShown, (b) => b.child(
                     div().absolute().top(2).left(2).px(4).rounded(3).bg(t.accent)
                       .text_size(9.5).font_semibold().text_color(t.accent_foreground ?? "#ffffff")
