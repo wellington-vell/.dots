@@ -16,6 +16,7 @@ function publishChanges(contextKey, root, count) {
 }
 import { isLightTheme, fileIcon } from "./icons.js";
 
+const repoScans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
 const spaceCwd = globalThis[Symbol.for("herdr.spaceCwd.v1")] ??= new Map();
 const viewerTabs = globalThis[Symbol.for("herdr.viewerTabs.v1")] ??= new Map();
 
@@ -392,6 +393,7 @@ export default class Changes extends View {
       this.limited = false;
       this.extra = { graph: [], branches: [], remotes: [], stashes: [] };
       this.loading = false;
+      this.refreshing = false;
     }
     const context = this.context;
     const now = Date.now();
@@ -401,11 +403,21 @@ export default class Changes extends View {
       context.pollAt = now + 10000;
       return;
     }
-    if (this.loading || this.busy) return;
+    if (this.loading || this.busy) {
+      if (force) {
+        context.catchUp = true;
+        context.dirtyAt = now + 1;
+      }
+      return;
+    }
     if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
     context.catchUp = false;
     context.pollAt = context.watchAt = now + 10000;
     this.loading = true;
+    if (force) {
+      this.refreshing = true;
+      cx.notify();
+    }
     cx.spawn(async (cx) => {
       try {
         const started = Date.now();
@@ -418,6 +430,7 @@ export default class Changes extends View {
           return;
         }
         const root = top.stdout.trim();
+        if (force) repoScans.delete(JSON.stringify([on, root]));
         const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
         this.watch(root, context, cx);
 
@@ -452,6 +465,7 @@ export default class Changes extends View {
         this.limited = staged.length > 1000 || unstaged.length > 1000;
         this.error = null;
         publishChanges(context.key, root, staged.length + unstaged.length);
+        cx.notify();
 
         for (const sec of ["graph", "branches", "remotes", "stashes"]) {
           if (!this.collapsed[sec]) await this.loadSection(sec, context);
@@ -459,7 +473,10 @@ export default class Changes extends View {
       } catch (e) {
         if (this.current(context)) this.error = String(e);
       } finally {
-        if (this.context === context) this.loading = false;
+        if (this.context === context) {
+          this.loading = false;
+          this.refreshing = false;
+        }
         cx.notify();
       }
     });
@@ -1071,7 +1088,13 @@ export default class Changes extends View {
         .when(bare, (el) => el.text_size(12.5))
         .when(!bare, (el) => el.border_b(1).border_color(t.border))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Source Control"))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12 : 11.5).text_color(t.dim).tooltip(this.root ?? "").child(String(this.branch ?? this.root?.split(/[\\/]/).pop() ?? ""))))
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12 : 11.5).text_color(t.dim).tooltip(this.root ?? "").child(String(this.branch ?? this.root?.split(/[\\/]/).pop() ?? "")))
+        .child(div().id("changes-refresh").size(24).flex().items_center().justify_center().rounded(5).flex_none()
+          .tooltip("Refresh source control")
+          .when(!this.refreshing && !this.busy, (el) => el.cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.refresh(cx, true)))
+          .when(Boolean(this.refreshing || this.busy), (el) => el.text_color(t.dim).opacity(0.45))
+          .child(svg("mods/changes-material/refresh.svg").size(14))))
       // Top commit input + full-width Commit button
       .child(v_flex().flex_none().px(10).pt(4).pb(8).gap(8)
         .child(div().id("commit-message").w_full().h(32).px(10).flex().items_center().rounded(6).bg(t.input ?? t.raised).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()

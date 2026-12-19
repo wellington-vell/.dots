@@ -38,22 +38,6 @@
         "type": "github"
       }
     },
-    "identity": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1797696051,
-        "narHash": "sha256-YVaiBogPfv1bDyP5eIFKF/5YIqtNK2rjf6kGU5VHwhY=",
-        "ref": "refs/heads/main",
-        "rev": "5cf48bf30c371eefe89d709d1df1767126927071",
-        "revCount": 3,
-        "type": "git",
-        "url": "file:///home/well/.secrets"
-      },
-      "original": {
-        "type": "git",
-        "url": "file:///home/well/.secrets"
-      }
-    },
     "import-tree": {
       "locked": {
         "lastModified": 1788467110,
@@ -229,7 +213,6 @@
       "inputs": {
         "flake-parts": "flake-parts",
         "hjem": "hjem",
-        "identity": "identity",
         "import-tree": "import-tree",
         "luciole": "luciole",
         "nixpkgs": "nixpkgs_2",
@@ -237,6 +220,7 @@
         "noctalia": "noctalia",
         "noctalia-greeter": "noctalia-greeter",
         "rust-overlay": "rust-overlay",
+        "secrets": "secrets",
         "umbriel": "umbriel"
       }
     },
@@ -258,6 +242,22 @@
         "owner": "oxalica",
         "repo": "rust-overlay",
         "type": "github"
+      }
+    },
+    "secrets": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797722466,
+        "narHash": "sha256-GcnFoJV8NIGQ5JvKHxhXXMg79+cl8lU8dBrX5Cp2Ips=",
+        "ref": "refs/heads/main",
+        "rev": "342cd1b3089baf04d9693a8b340fd5adbae43e93",
+        "revCount": 7,
+        "type": "git",
+        "url": "file:///home/well/.secrets"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///home/well/.secrets"
       }
     },
     "umbriel": {

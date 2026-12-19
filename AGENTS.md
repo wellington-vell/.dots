@@ -53,7 +53,7 @@ Three layers:
 
 Named modules under `system/` do **not** become `base` — path is for humans; composition is via `desktop`. Files under `core/` / `home/` may target `base` or named modules.
 
-Private modules also load via `inputs.identity` (`~/.secrets/modules`, when present) and merge into `desktop` just like `modules/features/` — check `~/.secrets/modules` too when auditing installed apps or `$HOME` data dirs.
+Private modules also load via `inputs.secrets` (`~/.secrets/modules`, when present) and merge into `desktop` just like `modules/features/` — check `~/.secrets/modules` too when auditing installed apps or `$HOME` data dirs.
 
 ### Entry points (exceptions to the pattern)
 

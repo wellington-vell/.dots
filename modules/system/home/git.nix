@@ -6,7 +6,7 @@
   flake.modules.nixos.base =
     { pkgs, ... }:
     let
-      identity = import "${inputs.identity}/identity.nix";
+      identity = import "${inputs.secrets}/identity.nix";
     in
     {
       programs.git = {

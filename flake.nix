@@ -21,7 +21,7 @@
   # Umbriel compositor; `cachix` branch = last commit with binaries on
   # noctalia.cachix.org. No `follows` (store paths must match the cache).
   inputs.umbriel.url = "github:noctalia-dev/umbriel/cachix";
-  inputs.identity = {
+  inputs.secrets = {
     url = "git+file:///home/well/.secrets";
     flake = false;
   };
@@ -45,8 +45,8 @@
       imports = [
         (inputs.import-tree ./modules)
       ]
-      ++ inputs.nixpkgs.lib.optional (builtins.pathExists (inputs.identity + "/modules")) (
-        inputs.import-tree (inputs.identity + "/modules")
+      ++ inputs.nixpkgs.lib.optional (builtins.pathExists (inputs.secrets + "/modules")) (
+        inputs.import-tree (inputs.secrets + "/modules")
       );
     };
 }

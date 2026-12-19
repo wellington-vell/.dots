@@ -384,7 +384,7 @@ export default class Files extends View {
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
   }
 
-  refresh(cx) {
+  refresh(cx, force = false) {
     const { cwd, on } = location(), next = key();
     const visiting = next !== this.context?.key;
     if (visiting) {
@@ -405,6 +405,7 @@ export default class Files extends View {
       this.error = null;
       this.limited = false;
       this.loading = false;
+      this.refreshing = false;
     }
     const context = this.context;
     const now = Date.now();
@@ -414,18 +415,28 @@ export default class Files extends View {
       context.pollAt = now + 10000;
       return;
     }
-    if (this.loading) return;
-    if (context.catchUp && !context.dirtyAt) context.dirtyAt = now + 1;
+    if (this.loading) {
+      if (force) {
+        context.catchUp = true;
+        context.dirtyAt = now + 1;
+      }
+      return;
+    }
+    if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
     const request = {
-      after: visiting ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
-      visiting,
-      urgent: visiting || context.catchUp,
-      allowInactive: visiting,
+      after: visiting || force ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
+      visiting: visiting || force,
+      urgent: visiting || force || context.catchUp,
+      allowInactive: visiting || force,
     };
     context.catchUp = false;
     context.pollAt = context.watchAt = now + 10000;
     this.loading = true;
     this.limited = false;
+    if (force) {
+      this.refreshing = true;
+      cx.notify();
+    }
     cx.spawn(async cx => {
       try {
         this.watch(cwd, context, cx);
@@ -433,7 +444,16 @@ export default class Files extends View {
         const topPromise = exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
         for (const path of ["", ...this.folders]) {
           if (!this.current(context)) return;
-          await this.loadFolder(path, context);
+          if (!path) {
+            await this.loadFolder(path, context);
+          } else {
+            try {
+              await this.loadFolder(path, context);
+            } catch {
+              this.folders.delete(path);
+              this.entries.delete(path);
+            }
+          }
         }
         const top = await topPromise;
         if (!this.current(context)) return;
@@ -467,7 +487,10 @@ export default class Files extends View {
         this.marks = marks; this.error = null;
       } catch (e) { if (this.current(context)) this.error = String(e); }
       finally {
-        if (this.context === context) this.loading = false;
+        if (this.context === context) {
+          this.loading = false;
+          this.refreshing = false;
+        }
         cx.notify();
       }
     });
@@ -599,12 +622,19 @@ export default class Files extends View {
         .when(!bare, el => el.border_b(1).border_color(t.border))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).tooltip(this.root ?? "").child(this.root?.split(/[\\/]/).pop() ?? ""))
-        .child(div().id("files-collapse-all").size(24).flex().items_center().justify_center().rounded(5).flex_none()
-          .tooltip("Collapse all folders")
-          .when(hasOpen, el => el.cursor_pointer().text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => this.collapseAll(cx)))
-          .when(!hasOpen, el => el.text_color(t.dim).opacity(0.45))
-          .child(svg("mods/files-material/collapse-all.svg").size(14))))
+        .child(h_flex().flex_none().gap(2).items_center()
+          .child(div().id("files-refresh").size(24).flex().items_center().justify_center().rounded(5).flex_none()
+            .tooltip("Refresh explorer")
+            .when(!this.refreshing, el => el.cursor_pointer().text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.refresh(cx, true)))
+            .when(Boolean(this.refreshing), el => el.text_color(t.dim).opacity(0.45))
+            .child(svg("mods/files-material/refresh.svg").size(14)))
+          .child(div().id("files-collapse-all").size(24).flex().items_center().justify_center().rounded(5).flex_none()
+            .tooltip("Collapse all folders")
+            .when(hasOpen, el => el.cursor_pointer().text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.collapseAll(cx)))
+            .when(!hasOpen, el => el.text_color(t.dim).opacity(0.45))
+            .child(svg("mods/files-material/collapse-all.svg").size(14)))))
       .child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t, light))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total"))));
