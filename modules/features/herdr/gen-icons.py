@@ -253,6 +253,83 @@ VSCODE_LANG_FILES = {
     "zshrc_apple_terminal": "shellscript",
 }
 
+# Custom Material-styled icons bundled in ./icons/ (plus extra aliases to
+# built-in material-icon-theme icons) for folders/tools missing upstream.
+CUSTOM_FILES = {
+    "devenv.nix": "devenv.svg",
+    "devenv.local.nix": "devenv.svg",
+    "devenv.yaml": "devenv.svg",
+    "devenv.yml": "devenv.svg",
+    "devenv.local.yaml": "devenv.svg",
+    "devenv.local.yml": "devenv.svg",
+    "devenv.lock": "devenv.svg",
+    ".devenv.flake.nix": "devenv.svg",
+    ".envrc": "direnv.svg",
+    ".direnvrc": "direnv.svg",
+    "direnvrc": "direnv.svg",
+    "direnv.toml": "direnv.svg",
+    ".tmux.conf": "tmux.svg",
+    ".tmux.conf.local": "tmux.svg",
+    "tmux.conf": "tmux.svg",
+    ".fallowrc.json": "fallow.svg",
+    ".fallow.json": "fallow.svg",
+    "fallow.json": "fallow.svg",
+    ".fallow.toml": "fallow.svg",
+    "fallow.toml": "fallow.svg",
+    "valkey.conf": "valkey.svg",
+    "buildspec.yml": "codebuild.svg",
+    "buildspec.yaml": "codebuild.svg",
+}
+
+CUSTOM_LIGHT_VARIANTS = {
+    "devenv.svg": "devenv_light.svg",
+    "fallow.svg": "fallow_light.svg",
+}
+
+CUSTOM_LIGHT_FILES = {
+    k: CUSTOM_LIGHT_VARIANTS[v]
+    for k, v in CUSTOM_FILES.items()
+    if v in CUSTOM_LIGHT_VARIANTS
+}
+
+CUSTOM_FOLDER_STEMS = {
+    ".devenv": "folder-devenv",
+    "devenv": "folder-devenv",
+    ".direnv": "folder-direnv",
+    "direnv": "folder-direnv",
+    "host": "folder-server",
+    "hosts": "folder-server",
+    "sys": "folder-system",
+    "system": "folder-system",
+    "driver": "folder-drivers",
+    "drivers": "folder-drivers",
+    "term": "folder-terminal",
+    "terminal": "folder-terminal",
+    "terminals": "folder-terminal",
+    ".tmux": "folder-tmux",
+    "tmux": "folder-tmux",
+    "umbriel": "folder-umbriel",
+    ".fallow": "folder-fallow",
+    "fallow": "folder-fallow",
+    "s3": "folder-s3",
+    "valkey": "folder-valkey",
+    "loadtest": "folder-benchmark",
+    "loadtests": "folder-benchmark",
+    "load-test": "folder-benchmark",
+    "load-tests": "folder-benchmark",
+    "codebuild": "folder-codebuild",
+    "diagram": "folder-diagrams",
+    "diagrams": "folder-diagrams",
+    ".noctalia": "folder-noctalia",
+    "noctalia": "folder-noctalia",
+    ".herdr": "folder-herdr",
+    "herdr": "folder-herdr",
+    "herdr-app": "folder-herdr",
+}
+
+CUSTOM_FOLDERS = {k: f"{v}.svg" for k, v in CUSTOM_FOLDER_STEMS.items()}
+CUSTOM_FOLDERS_OPEN = {k: f"{v}-open.svg" for k, v in CUSTOM_FOLDER_STEMS.items()}
+
 
 def main():
     manifest_path, out_path = sys.argv[1], sys.argv[2]
@@ -288,13 +365,13 @@ def main():
         "defFile": defs[data["file"]],
         "defFolder": defs[data["folder"]],
         "defFolderOpen": defs[data["folderExpanded"]],
-        "files": resolve_map(data.get("fileNames")),
+        "files": {**resolve_map(data.get("fileNames")), **CUSTOM_FILES},
         "exts": resolve_map(data.get("fileExtensions")),
-        "folders": resolve_map(data.get("folderNames")),
-        "foldersOpen": resolve_map(data.get("folderNamesExpanded")),
+        "folders": {**resolve_map(data.get("folderNames")), **CUSTOM_FOLDERS},
+        "foldersOpen": {**resolve_map(data.get("folderNamesExpanded")), **CUSTOM_FOLDERS_OPEN},
         "langFiles": resolve_lang_map(VSCODE_LANG_FILES, lids),
         "langExts": resolve_lang_map(VSCODE_LANG_EXTS, lids),
-        "lightFiles": resolve_map(light.get("fileNames")),
+        "lightFiles": {**resolve_map(light.get("fileNames")), **CUSTOM_LIGHT_FILES},
         "lightExts": resolve_map(light.get("fileExtensions")),
         "lightFolders": resolve_map(light.get("folderNames")),
         "lightFoldersOpen": resolve_map(light.get("folderNamesExpanded")),
@@ -304,6 +381,10 @@ def main():
         "docker": defs.get("docker", defs[data["file"]]),
         "tsconfig": defs.get("tsconfig", defs.get("json", defs[data["file"]])),
         "jsconfig": defs.get("jsconfig", defs.get("json", defs[data["file"]])),
+        "devenv": "devenv.svg",
+        "devenvLight": "devenv_light.svg",
+        "direnv": "direnv.svg",
+        "codebuild": "codebuild.svg",
     }
 
     js = f"""// Generated from PKief.material-icon-theme at Nix build time.
@@ -336,6 +417,13 @@ function matchExt(parts, lightMap, darkMap, light) {{
   return null;
 }}
 
+function matchCustomPattern(lower, light) {{
+  if (/^\\.envrc\\..+$/.test(lower)) return DATA.direnv;
+  if (/^devenv\\..+\\.(nix|ya?ml)$/.test(lower)) return light ? DATA.devenvLight : DATA.devenv;
+  if (/^buildspec[.-].+\\.ya?ml$/.test(lower)) return DATA.codebuild;
+  return null;
+}}
+
 function matchPattern(lower) {{
   if (lower.startsWith("dockerfile.") || lower.startsWith("containerfile.")) return DATA.docker;
   if (/^(compose\\..+|.*docker.*compose.*)\\.ya?ml$/.test(lower)) return DATA.docker;
@@ -351,6 +439,9 @@ export function fileIcon(name, light = false, relPath = "") {{
   const lower = String(name || "").toLowerCase();
   const exact = (light && DATA.lightFiles[lower]) || DATA.files[lower];
   if (exact) return PREFIX + exact;
+
+  const byCustom = matchCustomPattern(lower, light);
+  if (byCustom) return PREFIX + byCustom;
 
   const parts = lower.split(".");
   if (parts.length > 1) {{

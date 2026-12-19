@@ -10,7 +10,7 @@
         version = "0-unstable-2026-10-02-${kernel.version}";
 
         src = pkgs.fetchFromGitHub {
-          owner = "ADCDS";
+          owner = "wellington-vell";
           repo = "bcm43569-usb3-linux";
           rev = "0a34c80c17b27f39a2ea151aca2bc6b650f5915e";
           hash = "sha256-DJpJWRoG4UPne/xzk5xIDdD2uKpcqv0Bb6SfxiDfxCc=";

@@ -97,6 +97,12 @@
             python3 ${./gen-icons.py} ${materialIconsExt}/dist/material-icons.json $out
           '';
 
+      materialIconsDir = pkgs.runCommand "herdr-material-icons" { } ''
+        mkdir -p $out
+        ln -s ${materialIconsExt}/icons/* $out/
+        ln -sf ${./icons}/*.svg $out/
+      '';
+
       # Mirror ./layouts and ./mods into ~/.config/herdr-app/.
       # Herdr's JS module loader rejects symlinks resolving outside a mod dir,
       # so every layout and mod file is deployed with type = "copy".
@@ -151,7 +157,7 @@
                 source = ./keys.json;
                 type = "copy";
               };
-              "herdr-app/material-icons".source = "${materialIconsExt}/icons";
+              "herdr-app/material-icons".source = materialIconsDir;
             };
         }
       ];
