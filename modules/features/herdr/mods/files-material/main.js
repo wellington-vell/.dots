@@ -494,6 +494,18 @@ export default class Files extends View {
     cx.notify();
   }
 
+  collapseAll(cx) {
+    if (!this.folders.size && !this.nestedToggled.size) return;
+    for (const folder of [...this.folders]) {
+      this.folders.delete(folder);
+      this.entries.delete(folder);
+    }
+    for (const [k, v] of [...this.nestedToggled.entries()]) {
+      if (v) this.nestedToggled.set(k, false);
+    }
+    cx.notify();
+  }
+
   isNestedOpen(path) {
     if (this.nestedToggled.has(path)) return this.nestedToggled.get(path);
     return Boolean(this.nesting?.expand);
@@ -579,13 +591,20 @@ export default class Files extends View {
     const t = theme();
     const light = isLightTheme(t);
     const bare = props()?.bare === true;
+    const hasOpen = this.folders.size > 0;
     return v_flex().id("files").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
       .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
         .when(bare, el => el.text_size(12.5))
         .when(!bare, el => el.border_b(1).border_color(t.border))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).tooltip(this.root ?? "").child(this.root?.split(/[\\/]/).pop() ?? "")))
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).tooltip(this.root ?? "").child(this.root?.split(/[\\/]/).pop() ?? ""))
+        .child(div().id("files-collapse-all").size(24).flex().items_center().justify_center().rounded(5).flex_none()
+          .tooltip("Collapse all folders")
+          .when(hasOpen, el => el.cursor_pointer().text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.collapseAll(cx)))
+          .when(!hasOpen, el => el.text_color(t.dim).opacity(0.45))
+          .child(svg("mods/files-material/collapse-all.svg").size(14))))
       .child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t, light))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total"))));
