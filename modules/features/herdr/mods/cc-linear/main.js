@@ -2,9 +2,46 @@
 // filterable by team, grouped by state, and linked to spaces/tabs by branch name.
 // Issues come from cc-status (shared "cc.linear"); this panel only asks for a refresh.
 
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, panes, shared, setShared, theme, run, exec, openOverlay } from "herdr";
+import { spaces, panes, shared, setShared, theme, run } from "herdr";
+
+const linearTabs = globalThis[Symbol.for("herdr.linearTabs.v1")] ??= new Map();
+
+function openLinearTab(issue) {
+  const space = spaces().find((s) => s.active);
+  const spaceTabs = space?.tabs ?? [];
+  const tabKey = `${space?.id ?? ""}:${String(issue.identifier || "").toUpperCase()}`;
+  const existingId = linearTabs.get(tabKey);
+  if (existingId && spaceTabs.some((t) => t.id === existingId)) {
+    run("tab.select", { id: existingId });
+    return;
+  }
+  const name = `${issue.identifier} · ${String(issue.title || "").slice(0, 22)}`;
+  const allPanes = panes();
+  const byName = spaceTabs.find((t) => (t.name === name || t.name.startsWith(`${issue.identifier} ·`)) && allPanes.some((p) => p.tab === t.id && p.mod === "cc-linear-view"));
+  if (byName) {
+    linearTabs.set(tabKey, byName.id);
+    run("tab.select", { id: byName.id });
+    return;
+  }
+  run("tab.new", {
+    name,
+    space: space?.id,
+    mod: "cc-linear-view",
+    props: {
+      identifier: issue.identifier,
+      title: issue.title,
+      url: issue.url,
+      team: issue.team,
+      state: issue.state,
+      stateType: issue.stateType,
+      priority: issue.priority,
+      assignee: issue.assignee,
+      branchName: issue.branchName,
+    },
+  });
+}
 
 const TYPE_RANK = { started: 0, unstarted: 1, triage: 2, backlog: 3 };
 const PRIORITY = { 1: ["Urgent", "blocked"], 2: ["High", "working"] };
@@ -26,7 +63,11 @@ export function linkOf(issue, allPanes, allSpaces) {
 
 export default class Linear extends View {
   init(_props, cx) {
-    this.showBacklog = localStorage.getItem("backlog") !== "0";
+    try {
+      const saved = localStorage.getItem("folded");
+      if (saved !== null) this.folded = new Set(JSON.parse(saved));
+      else this.folded = localStorage.getItem("backlog") === "0" ? new Set(["Backlog"]) : new Set();
+    } catch { this.folded = new Set(); }
     this.team = localStorage.getItem("team") || "";
     cx.timer.every(60_000, (cx) => cx.notify());
     const l = shared("cc.linear") ?? {};
@@ -76,11 +117,6 @@ export default class Linear extends View {
       ? div().size(9).rounded(5).border_2().border_color(t.working)
       : div().size(8).rounded(4).bg(status ? t[status] : t.dim);
 
-    const button = (id, label, primary, action) => div().id(id).flex_none().px(9).py(3).rounded(5).text_size(11.5).font_medium().border_1()
-      .border_color(primary ? t.solid : t.border).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)
-      .hover((s) => s.opacity(0.85)).on_mouse_down("left", stop)
-      .on_click((_e, cx) => { cx.stop_propagation(); action(); }).child(label);
-
     const chip = (id, label, count) => {
       const on = activeTeam === id;
       return h_flex().id(`lt-${id}`).h(23).px(8).gap(5).items_center().rounded(12).text_size(11.5).border_1().cursor_pointer()
@@ -94,17 +130,16 @@ export default class Linear extends View {
       const link = linkOf(i, allPanes, allSpaces);
       const pr = link && prs.find((p) => p.branch === link.branch);
       const pri = PRIORITY[i.priority];
-      const open = () => link ? (run("space.select", { id: link.space.id }), run("tab.select", { id: link.tab.id })) : exec("xdg-open", [i.url]);
       const meta = i.assignee || "";
-      return v_flex().id(`li-${i.identifier}`).w_full().px(14).py(8).gap(4).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(() => open())
+      return v_flex().id(`li-${i.identifier}`).w_full().px(14).py(8).gap(4).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(() => openLinearTab(i))
         .child(h_flex().gap(8).items_center()
           .child(div().flex_none().text_size(11).text_color(t.dim).child(i.identifier))
           .child(div().flex_1().min_w(0).truncate().font_medium().child(i.title))
-          .when(Boolean(pri), (el) => el.child(div().flex_none().text_size(11).text_color(t[pri[1]]).child(pri[0])))
-          .when(!link, (el) => el.child(button(`start-${i.identifier}`, "Start", true,
-            () => openOverlay({ mod: "cc-start", kind: "dialog", width: 640, props: { issue: i } }))))
-          .when(Boolean(link), (el) => el.child(button(`open-${i.identifier}`, "Linear", false, () => exec("xdg-open", [i.url])))))
-        .when(Boolean(link), (el) => el.child(h_flex().gap(8).items_center().text_size(11.5).text_color(t.muted)
+          .when(Boolean(pri), (el) => el.child(div().flex_none().text_size(11).text_color(t[pri[1]]).child(pri[0]))))
+        .when(Boolean(link), (el) => el.child(h_flex().id(`li-link-${i.identifier}`).gap(8).items_center().text_size(11.5).text_color(t.muted)
+          .hover((s) => s.text_color(t.foreground))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => { cx.stop_propagation(); run("space.select", { id: link.space.id }); run("tab.select", { id: link.tab.id }); })
           .child(dot(link.tab.status))
           .child(div().flex_1().min_w(0).truncate().child(`${link.space.name} › ${link.tab.name}${link.tab.status ? ` · ${link.tab.status === "blocked" ? "needs you" : link.tab.status}` : ""}`))
           .when(Boolean(pr), (el) => el.child(div().flex_none().text_color(pr.ci === "fail" ? t.blocked : pr.ci === "pass" ? t.done : t.muted)
@@ -113,13 +148,19 @@ export default class Linear extends View {
     };
 
     const section = (g) => {
-      const folded = g.type === "backlog" && !this.showBacklog;
+      const folded = this.folded.has(g.name);
       return [
-        h_flex().id(`lg-${g.name}`).px(14).pt(10).pb(4).gap(8).items_center().text_size(11.5)
-          .when(g.type === "backlog", (el) => el.cursor_pointer().on_click((_e, cx) => { this.showBacklog = !this.showBacklog; localStorage.setItem("backlog", this.showBacklog ? "1" : "0"); cx.notify(); }))
+        h_flex().id(`lg-${g.name}`).px(14).py(7).gap(6).items_center().text_size(11.5).cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            if (folded) this.folded.delete(g.name);
+            else this.folded.add(g.name);
+            localStorage.setItem("folded", JSON.stringify([...this.folded]));
+            cx.notify();
+          })
+          .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
           .child(div().font_semibold().text_color(t.foreground).child(g.name))
-          .child(div().text_color(t.dim).child(String(g.items.length)))
-          .when(g.type === "backlog", (el) => el.child(div().text_color(t.dim).child(folded ? "show" : "hide"))),
+          .child(div().text_color(t.dim).child(String(g.items.length))),
         ...(folded ? [] : g.items.map(row)),
       ];
     };

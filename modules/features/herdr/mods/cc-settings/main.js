@@ -3,24 +3,21 @@
 // ~/.config/herdr-app/command-center.json.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex } from "gpui-base";
 import { shared, setShared, theme, props, closeOverlay, home } from "herdr";
 
 const tilde = (p) => p.replace(home(), "~");
-const untilde = (p) => p.trim().replace(/^~(?=\/|$)/, home());
 const clone = (v) => JSON.parse(JSON.stringify(v));
 
 export default class Settings extends View {
   init(_props, cx) {
     const s = shared("cc.settings");
-    this.draft = s ? clone({ repoRoots: s.repoRoots, github: s.github, linear: s.linear, usage: s.usage }) : null;
-    this.roots = InputState.new({ value: (s?.repoRoots ?? []).map(tilde).join(", "), placeholder: "Leave empty: the folders of the repos open in Herdr" });
+    this.draft = s ? clone({ github: s.github, linear: s.linear, usage: s.usage }) : null;
     this.handle = cx.focus_handle();
   }
 
   save() {
-    const roots = this.roots.value().split(",").map(untilde).filter(Boolean);
-    setShared("cc.settings.update", { patch: { ...this.draft, repoRoots: roots.length ? roots : null }, at: Date.now() });
+    setShared("cc.settings.update", { patch: { ...this.draft }, at: Date.now() });
     closeOverlay(props()?.overlay);
   }
 
@@ -53,7 +50,7 @@ export default class Settings extends View {
       .size_full().bg(t.popover).text_color(t.foreground).text_size(13)
       .child(v_flex().flex_none().px(20).pt(18).pb(12).gap(4).border_b(1).border_color(t.border)
         .child(h_flex().items_center().child(div().flex_1().text_size(16).font_semibold().child("Command Center settings")).child(div().text_size(11).text_color(t.dim).child("Esc")))
-        .child(div().text_size(12).text_color(t.muted).child("Refresh intervals, repo folders, and usage meters.")))
+        .child(div().text_size(12).text_color(t.muted).child("Refresh intervals and usage meters.")))
       .child(v_flex().id("cc-settings-body").flex_1().min_h(0).overflow_y_scrollbar().px(20).py(14).gap(12)
         .child(card("gh", "GitHub", "Open issues, PRs, checks, and review requests via gh. Free.", d.github.enabled, () => { d.github.enabled = !d.github.enabled; }, [
           row("Check every", seg("gh-every", [3, 5, 10].map((m) => ({ id: m, label: `${m} min` })), d.github.everyMin, (v) => { d.github.everyMin = v; })),
@@ -62,12 +59,9 @@ export default class Settings extends View {
         .child(card("lin", "Linear", "Open issues across all Linear teams via linear CLI. Free.", d.linear.enabled, () => { d.linear.enabled = !d.linear.enabled; }, [
           row("Check every", every("linear", [5, 10, 15, 30])),
         ]))
-        .child(card("repos", "Repo folders", "Where Start from issue looks for repos (three levels deep).", undefined, null, [
-          Input.new(this.roots).h(32).px(10).rounded(7).border_1().border_color(t.input).bg(t.popover).text_size(12.5),
-          div().pt(4).text_size(11).text_color(t.dim).child("Comma separated. Empty: the folders of the repos open in Herdr."),
-        ]))
-        .child(card("use", "Usage bars", "Plan limits at the foot of the sidebar (Claude via ~/.claude/.credentials.json, Antigravity via agy usage).", undefined, null, [
+        .child(card("use", "Usage bars", "Plan limits at the foot of the sidebar (Claude via ~/.claude/.credentials.json, Cursor via the CLI login, Antigravity via agy usage).", undefined, null, [
           row("Claude Code", toggle("use-claude", d.usage.claude, () => { d.usage.claude = !d.usage.claude; })),
+          row("Cursor", toggle("use-cursor", d.usage.cursor, () => { d.usage.cursor = !d.usage.cursor; })),
           row("Antigravity", toggle("use-agy", d.usage.antigravity, () => { d.usage.antigravity = !d.usage.antigravity; })),
         ])))
       .child(h_flex().flex_none().px(20).py(12).gap(8).items_center().border_t(1).border_color(t.border)

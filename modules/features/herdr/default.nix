@@ -138,6 +138,27 @@
           }
         ) materialIconMods
       );
+
+      # Share cc-gh-view's low-level rendering primitives (markdown, media, highlighting,
+      # diagrams, emoji, lightbox) with cc-linear-view (Herdr requires real copies inside each mod).
+      ccLinearViewSharedFiles = lib.listToAttrs (
+        map
+          (
+            file:
+            lib.nameValuePair "herdr-app/mods/cc-linear-view/${file}" {
+              source = ./mods/cc-gh-view/${file};
+              type = "copy";
+            }
+          )
+          [
+            "diagrams.js"
+            "emoji.js"
+            "highlight.js"
+            "lightbox.js"
+            "markdown.js"
+            "media.js"
+          ]
+      );
     in
     {
       environment.systemPackages = [
@@ -152,6 +173,7 @@
             (copyTree "herdr-app/layouts" ./layouts)
             // (copyTree "herdr-app/mods" ./mods)
             // materialIconFiles
+            // ccLinearViewSharedFiles
             // {
               "herdr-app/keys.json" = {
                 source = ./keys.json;

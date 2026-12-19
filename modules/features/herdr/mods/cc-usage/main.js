@@ -1,17 +1,36 @@
-// Claude Code and Antigravity plan usage at the foot of the sidebar: collapsible overall
+// Claude Code, Cursor, and Antigravity plan usage at the foot of the sidebar: collapsible overall
 // and per-provider, with one bar per limit window. Reads shared "cc.usage" (cc-status fetches it).
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { shared, setShared, theme, run } from "herdr";
+import { shared, setShared, theme, run, layout } from "herdr";
 
 const AGENTS = [
-  { key: "claude", name: "Claude", short: "Claude" },
-  { key: "antigravity", name: "Antigravity", short: "Agy" },
+  { key: "claude", name: "Claude", short: "Claude", icon: "icons/claude.svg", tint: false },
+  { key: "cursor", name: "Cursor", short: "Cursor", icon: "icons/cursor.svg", tint: true },
+  { key: "antigravity", name: "Antigravity", short: "Agy", icon: "icons/antigravity.svg", tint: false },
 ];
 const HEADER = 32, PROV_HEAD = 22, ROW = 46, ROW_SHORT = 28, GAP = 8, BAR_GAP = 6, PAD_B = 10;
+const RAIL_ROW = 34, RAIL_GAP = 4, RAIL_PAD = 12;
 const ANIM_H = { duration: 190, easing: "ease-out" };
 const ANIM_O = { duration: 150, easing: "ease-out" };
+
+function findNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+// Match workspace-chrome / spaces / agents: collapsed rail is driven by sidebar width.
+const narrow = () => (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+
+function expandSidebar() {
+  setShared("sidebar.collapsed", false);
+  run("layout.resize", { id: "sidebar", px: shared("sidebar.width") ?? 268 });
+}
 
 // "resets in 25m", "resets at 14:20" (today), "resets on Mon 02:29" (another day).
 function resets(at) {
@@ -76,8 +95,10 @@ function summaryInfo(agentKey, entry) {
     const chosen = pool.reduce((best, cur) => (windowPct(agentKey, cur) < windowPct(agentKey, best) ? cur : best), pool[0]);
     return { pct: Math.round(windowPct(agentKey, chosen)), mode: "remaining", win: chosen };
   }
-  const weekly = ws.find((w) => /^weekly$/i.test((w.label ?? "").trim()));
-  const chosen = weekly ?? ws.reduce((best, cur) => ((Number(cur.used) || 0) > (Number(best.used) || 0) ? cur : best), ws[0]);
+  const preferred = agentKey === "cursor"
+    ? ws.find((w) => /^auto$/i.test((w.label ?? "").trim())) ?? ws[0]
+    : ws.find((w) => /^weekly$/i.test((w.label ?? "").trim()));
+  const chosen = preferred ?? ws.reduce((best, cur) => ((Number(cur.used) || 0) > (Number(best.used) || 0) ? cur : best), ws[0]);
   return { pct: Math.round(Number(chosen.used) || 0), mode: "used", win: chosen };
 }
 
@@ -85,6 +106,7 @@ export default class Usage extends View {
   init(_props, cx) {
     this.height = 0;
     this.resizeSeq = 0;
+    this.wasCollapsed = null;
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem("cc-usage.ui") || "{}"); } catch {}
     this.open = saved.open !== false;
@@ -112,6 +134,7 @@ export default class Usage extends View {
 
   render(cx) {
     const t = theme();
+    const collapsed = narrow();
     const data = shared("cc.usage") ?? {};
     const shown = AGENTS.filter((a) => visibleWindows(a.key, data[a.key]).length || data[a.key]?.error);
     const stop = (_e, cx) => cx.stop_propagation();
@@ -151,14 +174,19 @@ export default class Usage extends View {
 
     // Resize the layout slot: expand immediately (so inner drawer glides up inside the slot),
     // and shrink after the collapse animation finishes so the drawer glides smoothly down first.
+    const railHeight = shown.length
+      ? shown.length * RAIL_ROW + Math.max(0, shown.length - 1) * RAIL_GAP + RAIL_PAD + 1
+      : 0;
     let targetHeight = 0;
     if (shown.length) {
-      targetHeight = this.open ? HEADER + openBodyH + 4 : HEADER + 2;
+      targetHeight = collapsed ? railHeight : (this.open ? HEADER + openBodyH + 4 : HEADER + 2);
     }
+    const modeChanged = this.wasCollapsed !== null && this.wasCollapsed !== collapsed;
+    this.wasCollapsed = collapsed;
     if (targetHeight !== this.height) {
-      const growing = targetHeight > this.height || this.height === 0;
+      const immediate = modeChanged || targetHeight > this.height || this.height === 0;
       const seq = ++this.resizeSeq;
-      if (growing) {
+      if (immediate) {
         this.height = targetHeight;
         cx.spawn(async () => { run("layout.resize", { id: "usage", px: Math.max(targetHeight, 1) }); });
       } else {
@@ -171,6 +199,40 @@ export default class Usage extends View {
     }
 
     if (!shown.length) return div().id("cc-usage").size_full().bg(t.chrome);
+
+    const providerIcon = (a, size = 13) => a.tint
+      ? svg(a.icon).size(size).flex_none().text_color(t.foreground)
+      : image(a.icon).size(size).flex_none();
+
+    // Compact icon + percentage rail when the left sidebar is collapsed.
+    if (collapsed) {
+      return v_flex().id("cc-usage").size_full().overflow_hidden().bg(t.chrome)
+        .border_t(1).border_color(t.border).py(RAIL_PAD / 2).gap(RAIL_GAP).items_center().justify_center()
+        .children(shown.map((a) => {
+          const ws = visibleWindows(a.key, data[a.key]);
+          const err = data[a.key]?.error;
+          const info = summaryInfo(a.key, data[a.key]);
+          const st = info ? statusFor(a.key, info.win) : null;
+          const pctText = err ? "!" : info !== null ? `${info.pct}%` : "–";
+          const pctColor = err ? t.blocked : st?.alert ? st.color : t.muted;
+          const tipLines = err
+            ? `${a.name}: ${err}`
+            : `${a.name} · ${ws.map((w) => `${w.label} ${Math.round(windowPct(a.key, w))}%`).join(" · ")}`;
+          return v_flex().id(`urail-${a.key}`).w(34).h(RAIL_ROW).flex_none().rounded(7)
+            .items_center().justify_center().gap(2).cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .tooltip(tipLines)
+            .on_click((_e, cx) => {
+              this.open = true;
+              this.collapsed[a.key] = false;
+              this.saveUi();
+              expandSidebar();
+              cx.notify();
+            })
+            .child(providerIcon(a, 13))
+            .child(div().text_size(9.5).line_height(1).font_medium().text_color(pctColor).child(pctText));
+        }));
+    }
 
     const summary = shown
       .map((a) => ({ a, info: summaryInfo(a.key, data[a.key]), err: Boolean(data[a.key]?.error) }))
@@ -210,8 +272,8 @@ export default class Usage extends View {
             .when(!this.open && summary.length > 0, (el) => el.child(
               h_flex().flex_none().gap(8).items_center().text_size(11).children(summary.map(({ a, info, err }) => {
                 const st = info ? statusFor(a.key, info.win) : null;
-                return h_flex().id(`usum-${a.key}`).gap(3).items_center()
-                  .child(div().text_color(t.dim).child(a.short))
+                return h_flex().id(`usum-${a.key}`).gap(4).items_center()
+                  .child(providerIcon(a, 11))
                   .child(div().font_medium().text_color(err ? t.blocked : st?.alert ? st.color : t.muted).child(err ? "!" : `${info.pct}%`));
               }))
             ))
@@ -238,10 +300,11 @@ export default class Usage extends View {
                   const ws = visibleWindows(a.key, data[a.key]);
                   const rowsH = provHeights[a.key];
                   return v_flex().w_full()
-                    .child(h_flex().id(`uprov-${a.key}`).h(PROV_HEAD).gap(5).items_center().rounded(4).cursor_pointer()
+                    .child(h_flex().id(`uprov-${a.key}`).h(PROV_HEAD).gap(6).items_center().rounded(4).cursor_pointer()
                       .hover((s) => s.bg(t.hover))
                       .on_click((_e, cx) => this.toggleProvider(a.key, cx))
                       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
+                      .child(providerIcon(a, 13))
                       .child(div().text_size(11.5).font_medium().text_color(t.foreground).child(a.name))
                       .when(Boolean(err), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.blocked).child(err)))
                       .when(!err && folded && info !== null, (e) => {

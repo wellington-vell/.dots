@@ -4,10 +4,9 @@
 import * as fs from "fs/promises";
 
 export const DEFAULTS = {
-  repoRoots: null, // null: the parent folders of the repos open in Herdr
   github: { enabled: true, everyMin: 3, reviews: "direct" },
   linear: { enabled: true, everyMin: 5 },
-  usage: { claude: true, antigravity: true },
+  usage: { claude: true, cursor: true, antigravity: true },
   demo: false,
 };
 

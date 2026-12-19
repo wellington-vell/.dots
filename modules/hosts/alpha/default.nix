@@ -16,6 +16,7 @@
       nvidia
       bcm43569-usb3
       noctalia
+      tailscale
       alpha
     ];
   };

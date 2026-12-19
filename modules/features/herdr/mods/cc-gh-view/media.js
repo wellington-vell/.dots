@@ -10,7 +10,7 @@ import { parseMarkdownBlocks, extractHtmlLinkMap, extractReferenceDefinitions, u
 const MEDIA_EXT_RE = /\.(png|jpe?g|gif|webp|avif|svg|mp4|mov|webm|m4v|mkv|ogv)(?:[?#].*)?$/i;
 const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|mkv|ogv)(?:[?#].*)?$/i;
 const MD_VIDEO_LINK_RE = /(?<!!)\[[^\]]*\]\((?:https?:|\/\/|\/)[^\s)]+\.(?:mp4|mov|webm|m4v|mkv|ogv)(?:[?#][^\s)]*)?\)/i;
-const ATTACHMENT_RE = /https?:\/\/github\.com\/(?:user-attachments\/assets\/[\w-]+|[^/]+\/[^/]+\/assets\/\d+\/[\w-]+)/i;
+const ATTACHMENT_RE = /https?:\/\/(?:github\.com\/(?:user-attachments\/assets\/[\w-]+|[^/]+\/[^/]+\/assets\/\d+\/[\w-]+)|uploads\.linear\.app\/[\w-]+\/[\w-]+\/[\w-]+)/i;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 export function normalizeGitHubMediaUrl(rawUrl, repoName = "") {
@@ -239,14 +239,14 @@ function extractInlineMedia(text, htmlMap, refDefs = null, repoName = "") {
     return "";
   });
 
-  // 7. Markdown video links: [▶ antes.webm](https://...webm?raw=true)
+  // 7. Markdown video links: [▶ antes.webm](https://...webm?raw=true) or [demo.mp4](https://uploads.linear.app/...)
   const videoLinkLabels = [];
   cleaned = cleaned.replace(/(?<!!)\[([^\]]*)\]\(([^\s)]+)\)/g, (full, label, rawUrl) => {
     const linkUrl = normalizeGitHubMediaUrl(rawUrl, repoName);
     if (!/^https?:\/\//i.test(linkUrl)) return full;
     const res = lookupResolved(linkUrl, htmlMap);
-    if (!VIDEO_EXT_RE.test(linkUrl) && res.hint !== "video") return full;
     const cleanLabel = label.replace(/^[▶▸►\s]+/, "").trim();
+    if (!VIDEO_EXT_RE.test(linkUrl) && !(ATTACHMENT_RE.test(linkUrl) && VIDEO_EXT_RE.test(cleanLabel)) && res.hint !== "video") return full;
     items.push({ url: linkUrl, resolvedUrl: res.resolvedUrl, alt: cleanLabel, hint: "video" });
     const marker = `__VIDLINK_${videoLinkLabels.length}__`;
     videoLinkLabels.push(cleanLabel);
@@ -439,7 +439,7 @@ export function parseRichBody(markdown, bodyHtml, repoName = "") {
     },
     tryMediaTable: (tableLines) => {
       const hasMedia = tableLines.slice(2).some((l) =>
-        /!\[[^\]]*\]\([^\s)]+\)|!\[[^\]]*\]\[[^\]]*\]|<img\b|<video\b|<picture\b|user-attachments\/assets\/|\/assets\/\d+\//i.test(l) || MD_VIDEO_LINK_RE.test(l)
+        /!\[[^\]]*\]\([^\s)]+\)|!\[[^\]]*\]\[[^\]]*\]|<img\b|<video\b|<picture\b|user-attachments\/assets\/|\/assets\/\d+\/|uploads\.linear\.app\//i.test(l) || MD_VIDEO_LINK_RE.test(l)
       );
       if (!hasMedia) return null;
       const headers = splitTableRow(tableLines[0]);
@@ -492,10 +492,13 @@ export function parseRichBody(markdown, bodyHtml, repoName = "") {
   return { blocks, mediaList: [...seenUrls.values()], htmlLinks, refDefs };
 }
 
-// Lightweight avatar downloader/cache for GitHub user avatars (32-64px PNG/JPEG).
+// Lightweight avatar downloader/cache for GitHub and Linear user avatars (32-72px PNG/JPEG).
 export async function fetchAvatar(avatarUrl) {
   if (!avatarUrl) return null;
-  const sizedUrl = avatarUrl.includes("?") ? `${avatarUrl}&s=72` : `${avatarUrl}?s=72`;
+  const isGhAvatar = /githubusercontent\.com|github\.com/i.test(avatarUrl);
+  const sizedUrl = isGhAvatar
+    ? (avatarUrl.includes("?") ? `${avatarUrl}&s=72` : `${avatarUrl}?s=72`)
+    : avatarUrl;
   const key = `av-${mediaKey(sizedUrl)}`;
   const dir = `${appHome()}/data/cc-gh-media`;
   const relDir = "data/cc-gh-media";
@@ -528,7 +531,7 @@ function downloadTarget(url, resolvedUrl) {
   if (/private-user-images\.githubusercontent\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com/i.test(target)) {
     return { fetchUrl: target, useAuth: false };
   }
-  if (/raw\.githubusercontent\.com|media\.githubusercontent\.com|github\.com\/(?:user-attachments\/|[^/]+\/[^/]+\/assets\/\d+\/)/i.test(target)) {
+  if (/raw\.githubusercontent\.com|media\.githubusercontent\.com|github\.com\/(?:user-attachments\/|[^/]+\/[^/]+\/assets\/\d+\/)|uploads\.linear\.app\//i.test(target)) {
     return { fetchUrl: target, useAuth: true };
   }
   return { fetchUrl: target, useAuth: false };
@@ -558,9 +561,15 @@ TOKEN="$4"
 
 CT=""
 if [ "$USE_AUTH" = "1" ] && [ -n "$TOKEN" ]; then
+  rm -f "$OUT"
   CT=$(curl -fsSL --max-time 45 --max-filesize 52428800 -H "Authorization: Bearer $TOKEN" -w '%{content_type}' -o "$OUT" "$URL" 2>/dev/null) || CT=""
+  if [ ! -s "$OUT" ]; then
+    rm -f "$OUT"
+    CT=$(curl -fsSL --max-time 45 --max-filesize 52428800 -H "Authorization: $TOKEN" -w '%{content_type}' -o "$OUT" "$URL" 2>/dev/null) || CT=""
+  fi
 fi
 if [ ! -s "$OUT" ]; then
+  rm -f "$OUT"
   CT=$(curl -fsSL --max-time 45 --max-filesize 52428800 -w '%{content_type}' -o "$OUT" "$URL")
 fi
 printf '%s\\n' "$CT"

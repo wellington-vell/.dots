@@ -2,14 +2,14 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, panes, focused, theme, run, exec, hc, keys, window, shared, setShared, appHome, notify, nextCommand, openOverlay, checking } from "herdr";
-import { USAGE_EVERY, claudeUsage, antigravityUsage, backoff } from "./usage.js";
+import { spaces, agents, panes, focused, theme, run, exec, hc, keys, window, shared, setShared, appHome, nextCommand, openOverlay, checking } from "herdr";
+import { USAGE_EVERY, claudeUsage, cursorUsage, antigravityUsage, backoff } from "./usage.js";
 import { WINDOW, sample } from "./system.js";
 import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
 
 const spaceCwd = globalThis[Symbol.for("herdr.spaceCwd.v1")] ??= new Map();
 
-// Linear goes through the linear CLI (`linear api` / `linear issue start`), fetching all open issues across all teams.
+// Linear goes through the linear CLI (`linear api`), fetching all open issues across all teams.
 const LINEAR_TIMEOUT = 30_000;
 const LINEAR_SYNC_QUERY = `query($after: String) {
   teams(first: 100) { nodes { name } }
@@ -103,7 +103,6 @@ export default class CcStatus extends View {
     this.linearBusy = false;
     this.handled = {
       request: shared("cc.linear.request") ?? 0,
-      move: shared("cc.linear.move")?.at ?? 0,
       githubRequest: shared("cc.github.request") ?? 0,
       usage: shared("cc.usage.request") ?? 0,
       settings: shared("cc.settings.update")?.at ?? 0,
@@ -152,6 +151,12 @@ export default class CcStatus extends View {
               }
             )
           : Promise.resolve().then(() => { out.claude = null; }),
+        this.settings.usage.cursor
+          ? cursorUsage().then(
+              (windows) => { out.cursor = { windows, at: Date.now(), error: null }; },
+              (e) => { out.cursor = { ...(prev.cursor ?? {}), error: String(e?.message ?? e).slice(0, 120) }; }
+            )
+          : Promise.resolve().then(() => { out.cursor = null; }),
         this.settings.usage.antigravity
           ? antigravityUsage().then(
               (windows) => { out.antigravity = { windows, at: Date.now(), error: null }; },
@@ -183,27 +188,13 @@ export default class CcStatus extends View {
   }
 
   publishSettings() {
-    const next = { ...this.settings, roots: this.settings.repoRoots ?? this.autoRoots ?? [], file: this.settingsPath, fileError: this.settingsError ?? null };
+    const next = { ...this.settings, file: this.settingsPath, fileError: this.settingsError ?? null };
     if (!same(next, shared("cc.settings"))) setShared("cc.settings", next);
-  }
-
-  async findAutoRoots() {
-    const parents = new Set();
-    for (const s of spaces()) {
-      if (s.machine) continue;
-      const tabIds = new Set(s.tabs.map((t) => t.id));
-      for (const p of panes().filter((x) => tabIds.has(x.tab) && x.cwd)) {
-        const repo = await this.repoOf(p.cwd);
-        if (repo) parents.add(repo.replace(/\/[^/]+$/, ""));
-      }
-    }
-    const roots = [...parents].sort();
-    if (!same(roots, this.autoRoots)) { this.autoRoots = roots; this.publishSettings(); }
   }
 
   tick(cx) {
     const st = this.settings, now = Date.now();
-    cx.spawn(async () => { await this.readSettings(); if (!st.repoRoots) await this.findAutoRoots(); });
+    cx.spawn(async () => { await this.readSettings(); });
     this.usage(cx);
     if (st.github.enabled && now - this.lastRun >= st.github.everyMin * 60_000) this.refresh(cx, false);
     const l = shared("cc.linear") ?? {};
@@ -271,21 +262,6 @@ export default class CcStatus extends View {
     });
   }
 
-  moveToStarted(cx, identifier) {
-    cx.spawn(async (cx) => {
-      const r = await exec("linear", ["issue", "start", "--no-input", identifier], { timeout: LINEAR_TIMEOUT })
-        .catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
-      const ok = r.code === 0;
-      const msg = (r.stderr || r.stdout || `linear exited ${r.code}`).trim().split("\n")[0];
-      notify({
-        title: ok ? `${identifier} moved to In Progress` : `Couldn't move ${identifier}`,
-        body: ok ? undefined : msg.slice(0, 160),
-        level: ok ? "success" : "warning",
-      });
-      this.linear(cx, true);
-    });
-  }
-
   syncRequests(cx) {
     const up = shared("cc.settings.update");
     if (up?.at > this.handled.settings) {
@@ -295,12 +271,10 @@ export default class CcStatus extends View {
         try { await saveSettings(this.settingsPath, next); this.settings = next; this.settingsError = null; }
         catch (e) { this.settingsError = String(e?.message ?? e); }
         this.publishSettings();
-        if (!next.repoRoots) await this.findAutoRoots();
       });
     }
-    const request = shared("cc.linear.request") ?? 0, move = shared("cc.linear.move");
+    const request = shared("cc.linear.request") ?? 0;
     if (request > this.handled.request) { this.handled.request = request; this.linear(cx, true); }
-    if (move?.at > this.handled.move) { this.handled.move = move.at; this.moveToStarted(cx, move.identifier); }
     const ghReq = shared("cc.github.request") ?? 0;
     if (ghReq > this.handled.githubRequest) { this.handled.githubRequest = ghReq; this.refresh(cx, true); }
     const ureq = shared("cc.usage.request") ?? 0;

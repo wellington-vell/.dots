@@ -13,15 +13,25 @@
           builtins.elem (lib.getName pkg) [
             "antigravity-cli"
             "claude-code"
-            "cursor-cli"
+            "grok-build"
           ];
       };
-      # Upstream install script links both `agent` (primary) and `cursor-agent`
-      # (legacy) to the same binary; nixpkgs only ships `cursor-agent`.
-      agentAlias = pkgs.runCommand "cursor-agent-alias" { } ''
-        mkdir -p $out/bin
-        ln -s ${lib.getExe unstable.cursor-cli} $out/bin/agent
-      '';
+      # nixos-unstable ships the legacy 1.x stock build; pin the unified Grok
+      # Build (Cursor CLI + Grok CLI merge) and expose `grok`, `agent`,
+      # `agent-host`, and `cursor-agent`. Bump from https://x.ai/cli/unified/latest
+      # and https://x.ai/cli/unified/agent-host-<ver>-linux-x86_64.sha256.
+      grokBuild = unstable.grok-build.overrideAttrs (old: rec {
+        version = "2.0.25";
+        src = pkgs.fetchurl {
+          url = "https://x.ai/cli/unified/agent-host-${version}-linux-x86_64";
+          hash = "sha256-vqtVh02ADQwSlG80nyUI6Dxkz0dzwD83dhHa/PMOb28=";
+        };
+        dontStrip = true;
+        postInstall = (old.postInstall or "") + ''
+          ln -s grok "$out/bin/agent-host"
+          ln -s grok "$out/bin/cursor-agent"
+        '';
+      });
       # nixos-unstable trails upstream releases; pin claude-code to a newer
       # build via the package's `manifest` arg. Bump from
       # https://downloads.claude.ai/claude-code-releases/<ver>/manifest.zst.json
@@ -55,8 +65,7 @@
     {
       environment.systemPackages = [
         unstable.opencode
-        unstable.cursor-cli
-        agentAlias
+        grokBuild
         claudeCode
         antigravityCli
       ];

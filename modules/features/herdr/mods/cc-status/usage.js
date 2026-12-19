@@ -1,5 +1,6 @@
-// Plan usage for Claude Code and Antigravity.
+// Plan usage for Claude Code, Cursor, and Antigravity.
 // Claude: the usage endpoint /usage uses, with Claude Code's login from ~/.claude/.credentials.json (% used).
+// Cursor: DashboardService/GetCurrentPeriodUsage, with the CLI login from the keyring or ~/.config/cursor/auth.json (% used).
 // Antigravity: official `agy usage --json` CLI output, displayed as % remaining (matching `agy usage`).
 
 import * as fs from "fs/promises";
@@ -9,7 +10,7 @@ export const USAGE_EVERY = 3 * 60_000;
 const MAX_WAIT = 15 * 60_000;
 
 const clamp = (n) => Math.max(0, Math.min(100, Number(n)));
-const ms = (v) => (typeof v === "number" ? (v < 1e12 ? v * 1000 : v) : v ? Date.parse(v) : null);
+const ms = (v) => (v == null || v === "" ? null : Number.isFinite(+v) ? (+v < 1e12 ? +v * 1000 : +v) : Date.parse(v));
 
 async function claudeToken() {
   let raw;
@@ -50,6 +51,42 @@ function windowLabel(w, fallback) {
   if (w === "5h") return "5-hour";
   if (w === "weekly") return "weekly";
   return w || fallback || "limit";
+}
+
+async function cursorToken() {
+  const extract = (raw) => {
+    try { const d = JSON.parse(raw); return d?.accessToken || d?.access_token || null; }
+    catch { return raw.includes(".") ? raw : null; }
+  };
+  for (const p of [`${home()}/.config/cursor/auth.json`, `${home()}/.cursor/auth.json`]) {
+    const t = await fs.readFile(p, "utf8").then(extract, () => null);
+    if (t) return t;
+  }
+  const r = await exec("secret-tool", ["lookup", "service", "cursor-credentials", "account", "cursor-user"], { timeout: 10_000 }).catch(() => null);
+  const t = r?.code === 0 ? extract((r.stdout || "").trim()) : null;
+  if (!t) throw new Error("Cursor login not found; run agent login");
+  return t;
+}
+
+export async function cursorUsage() {
+  const token = await cursorToken();
+  const res = await fetch("https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "Connect-Protocol-Version": "1", "User-Agent": "herdr-command-center" },
+    body: "{}",
+  });
+  if (res.status === 401 || res.status === 403) throw new Error("Cursor login has expired; run agent login");
+  if (!res.ok) throw new Error(`usage endpoint answered ${res.status}`);
+  const u = await res.json();
+  const plan = u.planUsage ?? {};
+  const resetsAt = ms(u.billingCycleEnd);
+  const pct = (v) => (v != null && v !== "" && Number.isFinite(Number(v)) ? clamp(v) : null);
+  const included = pct(plan.totalPercentUsed) ?? (Number(plan.limit) > 0 ? pct((Number(plan.includedSpend) / Number(plan.limit)) * 100) : null);
+  const windows = [["Included", included], ["Auto", pct(plan.autoPercentUsed)], ["API", pct(plan.apiPercentUsed)]]
+    .filter(([, used]) => used !== null)
+    .map(([label, used]) => ({ label, used, resetsAt }));
+  if (!windows.length) throw new Error("Cursor plan usage is unavailable");
+  return windows;
 }
 
 export async function antigravityUsage() {

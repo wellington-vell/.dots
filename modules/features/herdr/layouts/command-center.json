@@ -36,7 +36,7 @@
           },
           "window_drag": true,
           "content": {
-            "mod": "workspace-chrome"
+            "mod": "cc-chrome"
           }
         },
         {
@@ -51,7 +51,7 @@
               },
               "min": 90,
               "content": {
-                "mod": "spaces"
+                "mod": "cc-spaces"
               }
             },
             {
@@ -62,7 +62,7 @@
               },
               "min": 90,
               "content": {
-                "mod": "agents"
+                "mod": "cc-agents"
               }
             }
           ]
@@ -84,7 +84,7 @@
             "px": 69
           },
           "content": {
-            "mod": "workspace-chrome",
+            "mod": "cc-chrome",
             "props": {
               "footer": true
             }
