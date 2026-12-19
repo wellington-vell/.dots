@@ -3,7 +3,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input } from "gpui-base";
-import { spaces, panes, props, theme, run, exec, knownAgents, closeOverlay, shared, setShared, pickFolder, home, appHome } from "herdr";
+import { spaces, panes, props, theme, run, exec, knownAgents, closeOverlay, shared, setShared, pickFolder, home } from "herdr";
 
 // Folders scanned for git repos, three levels deep: settings' repoRoots, or when unset the parent folders of
 // the repos open in Herdr (cc-status works them out). "Change folders" saves them to settings.
@@ -34,44 +34,55 @@ async function mainOf(root) {
 const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
 const shortTitle = (s) => s.split(/\s+/).reduce((acc, w) => (acc.length + w.length < 26 ? `${acc} ${w}`.trim() : acc), "");
 
-// The issue list (cc.linear) holds only the start of each description, so the whole issue is read when the dialog
-// opens. A headless Claude run calls Linear; the text comes from the tools' own answers in its stream, never from
-// what the model writes back.
-const ISSUE_TOOLS = ["ToolSearch", "mcp__claude_ai_Linear__get_issue", "mcp__claude_ai_Linear__list_comments"];
-const issuePrompt = (id) => `Load the Linear tools with ToolSearch. Call get_issue for ${id}. Call list_comments for ${id} with limit 250, and again with the returned cursor while hasNextPage is true.
-Read only: never create, change or comment on anything. Reply with just: done.`;
-
-function readIssue(stdout, id) {
-  const calls = new Map(), pages = [];
-  let issue = null, said = "";
-  for (const line of stdout.split("\n")) {
-    let m;
-    try { m = JSON.parse(line); } catch { continue; }
-    if (m.type === "result") said = String(m.result ?? "");
-    for (const c of Array.isArray(m.message?.content) ? m.message.content : []) {
-      if (c.type === "tool_use") calls.set(c.id, c);
-      if (c.type !== "tool_result") continue;
-      const call = calls.get(c.tool_use_id);
-      let data;
-      try { data = JSON.parse(typeof c.content === "string" ? c.content : (c.content ?? []).map((x) => x.text ?? "").join("")); } catch { continue; }
-      if (call?.name.endsWith("__get_issue") && String(data.id).toUpperCase() === id.toUpperCase() && typeof data.title === "string") issue = data;
-      if (call?.name.endsWith("__list_comments") && Array.isArray(data.comments)) pages.push({ of: String(call.input?.issueId ?? ""), ...data });
+// The issue list (cc.linear) holds only the start of each description, so the whole issue and its comments
+// are read directly through `linear api` when the dialog opens.
+const ISSUE_QUERY = `query($id: String!, $after: String) {
+  issue(id: $id) {
+    identifier title description
+    comments(first: 250, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id body createdAt
+        user { name displayName }
+        externalUser { name }
+      }
     }
   }
-  if (!issue) throw new Error(/^done\.?$/i.test(said.trim()) ? "" : said.split("\n")[0].slice(0, 160));
-  const mine = pages.filter((p) => [id.toUpperCase(), String(issue.uuid).toUpperCase()].includes(p.of.toUpperCase()));
-  const comments = [...new Map(mine.flatMap((p) => p.comments).map((c) => [c.id, c])).values()]
-    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-  return { description: issue.description ?? "", comments, partial: !mine.length || Boolean(mine[mine.length - 1].hasNextPage) };
-}
+}`;
 
 async function fetchIssue(id) {
-  const dir = `${appHome()}/data/cc-claude`;
-  await exec("mkdir", ["-p", dir]);
-  const r = await exec("claude", ["-p", issuePrompt(id), "--model", "haiku", "--tools", "ToolSearch", "--allowedTools", ISSUE_TOOLS.join(","),
-    "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--max-budget-usd", "0.3"], { cwd: dir, timeout: 120_000 });
-  try { return readIssue(r.stdout ?? "", id); }
-  catch (e) { throw new Error(e.message || (r.stderr ?? "").trim().split("\n")[0].slice(0, 160) || `claude exited ${r.code}`); }
+  let description = "";
+  const byId = new Map();
+  let after = null;
+  let partial = false;
+  for (let page = 0; page < 10; page++) {
+    const vars = after ? { id, after } : { id };
+    const r = await exec("linear", ["api", "--no-input", "--variables-json", JSON.stringify(vars), ISSUE_QUERY], { timeout: 30_000 });
+    if (r.code === 4) throw new Error("Linear CLI not authenticated — run `linear auth login`");
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout || `linear exited ${r.code}`).trim().split("\n")[0].slice(0, 160));
+    const parsed = JSON.parse(r.stdout || "{}");
+    if (parsed?.errors?.length) throw new Error(String(parsed.errors[0]?.message || "Linear API error").split("\n")[0].slice(0, 160));
+    const issue = parsed?.data?.issue;
+    if (!issue) throw new Error(`Issue ${id} not found`);
+    if (page === 0) description = issue.description ?? "";
+    const conn = issue.comments ?? {};
+    for (const c of conn.nodes ?? []) {
+      byId.set(c.id, {
+        id: c.id,
+        body: c.body ?? "",
+        createdAt: c.createdAt ?? "",
+        author: { name: c.user?.name || c.user?.displayName || c.externalUser?.name || "Someone" },
+      });
+    }
+    if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) {
+      partial = false;
+      break;
+    }
+    after = conn.pageInfo.endCursor;
+    partial = true;
+  }
+  const comments = [...byId.values()].sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  return { description, comments, partial };
 }
 
 // full: what fetchIssue read, or null when it failed and only the list's start of the description is known.

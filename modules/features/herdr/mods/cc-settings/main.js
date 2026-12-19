@@ -6,20 +6,9 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { shared, setShared, theme, props, closeOverlay, home } from "herdr";
 
-const HOURS = [{ id: "9-19", label: "09–19", v: [9, 19] }, { id: "7-22", label: "07–22", v: [7, 22] }, { id: "0-24", label: "All day", v: [0, 24] }];
-const MODELS = [{ id: "haiku", label: "Haiku" }, { id: "sonnet", label: "Sonnet" }];
-const RUN = { linear: { haiku: 0.008, sonnet: 0.05 } };
-
-const span = ([from, to]) => (from <= to ? to - from : 24 - from + to);
 const tilde = (p) => p.replace(home(), "~");
 const untilde = (p) => p.trim().replace(/^~(?=\/|$)/, home());
 const clone = (v) => JSON.parse(JSON.stringify(v));
-
-export function dailyCost(s) {
-  const runs = (x) => (x.enabled ? (span(x.hours) * 60) / x.everyMin : 0);
-  const linear = runs(s.linear) * RUN.linear[s.linear.model];
-  return { linear, total: linear };
-}
 
 export default class Settings extends View {
   init(_props, cx) {
@@ -57,27 +46,21 @@ export default class Settings extends View {
         .child(v_flex().flex_1().gap(1).child(div().font_semibold().child(title)).child(div().text_size(11.5).text_color(t.dim).child(sub)))
         .when(Boolean(flip), (el) => el.child(toggle(`${id}-on`, enabled, flip))))
       .when(enabled !== false, (el) => el.child(v_flex().pt(6).children(body)));
-    const hours = (x) => seg(`${x}-hours`, HOURS, HOURS.find((h) => h.v.join() === d[x].hours.join())?.id ?? "", (id) => { d[x].hours = HOURS.find((h) => h.id === id).v; });
     const every = (x, options) => seg(`${x}-every`, options.map((m) => ({ id: m, label: m < 60 ? `${m} min` : `${m / 60} h` })), d[x].everyMin, (v) => { d[x].everyMin = v; });
-
-    const cost = dailyCost(d);
-    const money = (v) => (v < 0.01 ? "<1¢" : `$${v.toFixed(2)}`);
 
     return v_flex().id("cc-settings").track_focus(this.handle)
       .on_key_down((e, cx) => { if (e.key === "escape") { close(); cx.stop_propagation(); } })
       .size_full().bg(t.popover).text_color(t.foreground).text_size(13)
       .child(v_flex().flex_none().px(20).pt(18).pb(12).gap(4).border_b(1).border_color(t.border)
         .child(h_flex().items_center().child(div().flex_1().text_size(16).font_semibold().child("Command Center settings")).child(div().text_size(11).text_color(t.dim).child("Esc")))
-        .child(div().text_size(12).text_color(t.muted).child(`About ${money(cost.total)} a day in Claude runs for Linear sync.`)))
+        .child(div().text_size(12).text_color(t.muted).child("Refresh intervals, repo folders, and usage meters.")))
       .child(v_flex().id("cc-settings-body").flex_1().min_h(0).overflow_y_scrollbar().px(20).py(14).gap(12)
         .child(card("gh", "GitHub", "Open issues, PRs, checks, and review requests via gh. Free.", d.github.enabled, () => { d.github.enabled = !d.github.enabled; }, [
           row("Check every", seg("gh-every", [3, 5, 10].map((m) => ({ id: m, label: `${m} min` })), d.github.everyMin, (v) => { d.github.everyMin = v; })),
           row("Review requests", seg("gh-rev", [{ id: "direct", label: "Asked of me" }, { id: "all", label: "Including my teams" }], d.github.reviews, (v) => { d.github.reviews = v; })),
         ]))
-        .child(card("lin", "Linear", "Open issues across all Linear teams, through Claude's Linear connector.", d.linear.enabled, () => { d.linear.enabled = !d.linear.enabled; }, [
-          row("Check every", every("linear", [15, 30, 60])),
-          row("Between", hours("linear")),
-          row("Model", seg("lin-model", MODELS, d.linear.model, (v) => { d.linear.model = v; })),
+        .child(card("lin", "Linear", "Open issues across all Linear teams via linear CLI. Free.", d.linear.enabled, () => { d.linear.enabled = !d.linear.enabled; }, [
+          row("Check every", every("linear", [5, 10, 15, 30])),
         ]))
         .child(card("repos", "Repo folders", "Where Start from issue looks for repos (three levels deep).", undefined, null, [
           Input.new(this.roots).h(32).px(10).rounded(7).border_1().border_color(t.input).bg(t.popover).text_size(12.5),

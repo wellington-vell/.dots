@@ -47,7 +47,7 @@ export default class Linear extends View {
     return v_flex().p(20).gap(10)
       .child(div().font_semibold().child("Connect Linear to see your tickets"))
       .child(div().text_size(12.5).text_color(t.muted).line_height(1.5).child(
-        "Issues are read through Claude's Linear connector. In claude.ai, open Settings → Connectors → Linear and connect it, then check again."))
+        "Issues are read through the linear CLI. Run `linear auth login --oauth` (or `linear auth login`) in a terminal, then check again."))
       .child(h_flex().gap(8).pt(4)
         .child(button("lin-check", data.running ? "Checking…" : "Check again", true, () => !data.running && setShared("cc.linear.request", Date.now())))
         .child(button("lin-off", "I don't use Linear", false, () => settings({ linear: { enabled: false } }))));

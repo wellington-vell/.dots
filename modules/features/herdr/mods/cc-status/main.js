@@ -2,42 +2,29 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, panes, focused, theme, run, exec, hc, keys, window, shared, setShared, home, appHome, notify, nextCommand, openOverlay, checking } from "herdr";
-import * as fs from "fs/promises";
+import { spaces, agents, panes, focused, theme, run, exec, hc, keys, window, shared, setShared, appHome, notify, nextCommand, openOverlay, checking } from "herdr";
 import { USAGE_EVERY, claudeUsage, antigravityUsage, backoff } from "./usage.js";
 import { WINDOW, sample } from "./system.js";
-import { withDefaults, patch, loadSettings, saveSettings, inHours } from "./settings.js";
+import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
 
 const spaceCwd = globalThis[Symbol.for("herdr.spaceCwd.v1")] ??= new Map();
 
-async function needsAuth(name) {
-  try { return Object.keys(JSON.parse(await fs.readFile(`${home()}/.claude/mcp-needs-auth-cache.json`, "utf8"))).some((k) => k.includes(name)); }
-  catch { return false; }
-}
-
-// Linear goes through the claude.ai connector in a headless claude run, fetching all open issues across all teams.
-const LINEAR_TIMEOUT = 240_000;
-const LINEAR_READ = ["ToolSearch", "mcp__claude_ai_Linear__list_issues", "mcp__claude_ai_Linear__get_issue", "mcp__claude_ai_Linear__list_teams", "mcp__claude_ai_Linear__get_user", "mcp__claude_ai_Linear__whoami"];
-const LINEAR_WRITE = ["ToolSearch", "mcp__claude_ai_Linear__get_issue", "mcp__claude_ai_Linear__list_issue_statuses", "mcp__claude_ai_Linear__save_issue"];
-const LINEAR_SCHEMA = JSON.stringify({
-  type: "object", required: ["teams", "issues", "error", "connected"],
-  properties: {
-    error: { type: "string" }, connected: { type: "boolean" },
-    teams: { type: "array", items: { type: "string" } },
-    issues: { type: "array", items: { type: "object", required: ["identifier", "title", "team", "state", "stateType", "url"], properties: {
-      identifier: { type: "string" }, title: { type: "string" }, team: { type: "string" },
-      state: { type: "string" }, stateType: { type: "string" }, priority: { type: "number" },
-      assignee: { type: "string" }, url: { type: "string" }, branchName: { type: "string" },
-      description: { type: "string" }, cycle: { type: "string" }, project: { type: "string" } } } },
-  },
-});
-const LINEAR_PROMPT = `List every open Linear issue across ALL teams in my workspace (every issue whose status type is NOT completed and NOT canceled, regardless of assignee — include unassigned issues and issues across every team).
-Load the Linear tools with ToolSearch first: call list_teams, then call list_issues for each team (paginating if needed so no open issue is missed).
-Return teams: array of all team names.
-For each issue: identifier, title, team (team name), state (status name), stateType (backlog, unstarted, started or triage), priority number (0 none, 1 urgent, 2 high, 3 medium, 4 low), assignee (assignee display name, or "" if unassigned), url, gitBranchName as branchName, the first 600 characters of the description, cycle name, project name.
-Read only: never create, change or comment on anything.
-connected: false when no Linear tools are available or they say I need to sign in; then return empty lists.
-If the Linear tools are there but keep failing, return empty lists and one short reason in error; otherwise error is "".`;
+// Linear goes through the linear CLI (`linear api` / `linear issue start`), fetching all open issues across all teams.
+const LINEAR_TIMEOUT = 30_000;
+const LINEAR_SYNC_QUERY = `query($after: String) {
+  teams(first: 100) { nodes { name } }
+  issues(first: 100, after: $after, filter: { state: { type: { nin: ["completed", "canceled"] } } }) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      identifier title url branchName description priority
+      team { name }
+      state { name type }
+      assignee { name displayName }
+      cycle { name number }
+      project { name }
+    }
+  }
+}`;
 
 const REVIEWS_EVERY = 5 * 60_000;
 const GH_PAGE_SIZE = 30;
@@ -215,44 +202,66 @@ export default class CcStatus extends View {
   }
 
   tick(cx) {
-    const st = this.settings, now = Date.now(), hour = new Date().getHours();
+    const st = this.settings, now = Date.now();
     cx.spawn(async () => { await this.readSettings(); if (!st.repoRoots) await this.findAutoRoots(); });
     this.usage(cx);
     if (st.github.enabled && now - this.lastRun >= st.github.everyMin * 60_000) this.refresh(cx, false);
     const l = shared("cc.linear") ?? {};
     const linearStale = !Array.isArray(l.teams) || now - Math.max(l.at ?? 0, l.failedAt ?? 0, this.linearStarted ?? 0) >= st.linear.everyMin * 60_000;
-    if (st.linear.enabled && !l.notConnected && inHours(hour, st.linear.hours) && linearStale) this.linear(cx);
+    if (st.linear.enabled && !l.notConnected && linearStale) this.linear(cx);
     cx.notify();
   }
 
-  claude(prompt, tools, extra, timeout, model = "haiku", budget = "0.5") {
-    const dir = `${appHome()}/data/cc-claude`;
-    return exec("mkdir", ["-p", dir]).then(() => exec("claude", [
-      "-p", prompt, "--model", model, "--tools", "ToolSearch", "--allowedTools", tools.join(","),
-      "--output-format", "json", "--no-session-persistence", "--max-budget-usd", budget, ...extra,
-    ], { cwd: dir, timeout }));
-  }
-
-  linear(cx, forced = false) {
+  linear(cx, _forced = false) {
     if (this.linearBusy) return;
     this.linearBusy = true;
     this.linearStarted = Date.now();
     cx.spawn(async (cx) => {
       const prev = shared("cc.linear") ?? {};
-      if (!forced && await needsAuth("Linear")) {
-        setShared("cc.linear", { ...prev, running: false, notConnected: true, error: null, failedAt: Date.now() });
-        this.linearBusy = false;
-        return;
-      }
-      setShared("cc.linear", { ...prev, running: true });
+      setShared("cc.linear", { ...prev, running: true, error: null });
       try {
-        const r = await this.claude(LINEAR_PROMPT, LINEAR_READ, ["--json-schema", LINEAR_SCHEMA], LINEAR_TIMEOUT, this.settings.linear.model);
-        const out = JSON.parse(r.stdout || "{}");
-        const s = out.structured_output;
-        if (!s) throw new Error(String(out.result || r.stderr || `claude exited ${r.code}`).split("\n")[0]);
-        if (s.connected === false) setShared("cc.linear", { ...prev, running: false, notConnected: true, error: null, failedAt: Date.now() });
-        else if (s.error) setShared("cc.linear", { ...prev, running: false, notConnected: false, error: s.error, failedAt: Date.now() });
-        else setShared("cc.linear", { teams: s.teams ?? [], issues: s.issues ?? [], at: Date.now(), running: false, notConnected: false, error: null });
+        let teams = [];
+        const issues = [];
+        let after = null;
+        for (let page = 0; page < 20; page++) {
+          const args = ["api", "--no-input"];
+          if (after) args.push("--variables-json", JSON.stringify({ after }));
+          args.push(LINEAR_SYNC_QUERY);
+          const r = await exec("linear", args, { timeout: LINEAR_TIMEOUT });
+          if (r.code === 4) {
+            setShared("cc.linear", { ...prev, running: false, notConnected: true, error: null, failedAt: Date.now() });
+            return;
+          }
+          if (r.code !== 0) {
+            const msg = (r.stderr || r.stdout || `linear exited ${r.code}`).trim().split("\n")[0];
+            throw new Error(msg);
+          }
+          const parsed = JSON.parse(r.stdout || "{}");
+          if (parsed?.errors?.length) throw new Error(String(parsed.errors[0]?.message || "Linear API error").split("\n")[0]);
+          const data = parsed?.data;
+          if (!data) throw new Error("Empty response from linear api");
+          if (page === 0) teams = (data.teams?.nodes ?? []).map((t) => t.name).filter(Boolean);
+          const conn = data.issues ?? {};
+          for (const n of conn.nodes ?? []) {
+            issues.push({
+              identifier: n.identifier ?? "",
+              title: n.title ?? "",
+              team: n.team?.name ?? "",
+              state: n.state?.name ?? "",
+              stateType: n.state?.type ?? "",
+              priority: Number(n.priority) || 0,
+              assignee: n.assignee?.name || n.assignee?.displayName || "",
+              url: n.url ?? "",
+              branchName: n.branchName ?? "",
+              description: (n.description ?? "").slice(0, 600),
+              cycle: n.cycle?.name || (n.cycle?.number != null ? `Cycle ${n.cycle.number}` : ""),
+              project: n.project?.name ?? "",
+            });
+          }
+          if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) break;
+          after = conn.pageInfo.endCursor;
+        }
+        setShared("cc.linear", { teams, issues, at: Date.now(), running: false, notConnected: false, error: null });
       } catch (e) {
         setShared("cc.linear", { ...prev, running: false, error: String(e?.message ?? e).slice(0, 160), failedAt: Date.now() });
       } finally {
@@ -264,11 +273,15 @@ export default class CcStatus extends View {
 
   moveToStarted(cx, identifier) {
     cx.spawn(async (cx) => {
-      const prompt = `Move Linear issue ${identifier} to its team's "In Progress" state (or the team's first state of type started). Change nothing else: no comments, no other fields. Reply with one short sentence.`;
-      const r = await this.claude(prompt, LINEAR_WRITE, [], 180_000).catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
-      let ok = r.code === 0, text = "";
-      try { const o = JSON.parse(r.stdout); ok = ok && !o.is_error; text = o.result ?? ""; } catch { ok = false; }
-      notify({ title: ok ? `${identifier} moved to In Progress` : `Couldn't move ${identifier}`, body: ok ? undefined : (text || r.stderr || "").slice(0, 160), level: ok ? "success" : "warning" });
+      const r = await exec("linear", ["issue", "start", "--no-input", identifier], { timeout: LINEAR_TIMEOUT })
+        .catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
+      const ok = r.code === 0;
+      const msg = (r.stderr || r.stdout || `linear exited ${r.code}`).trim().split("\n")[0];
+      notify({
+        title: ok ? `${identifier} moved to In Progress` : `Couldn't move ${identifier}`,
+        body: ok ? undefined : msg.slice(0, 160),
+        level: ok ? "success" : "warning",
+      });
       this.linear(cx, true);
     });
   }
