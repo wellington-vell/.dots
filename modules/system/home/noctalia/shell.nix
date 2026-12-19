@@ -89,6 +89,7 @@
             "noctalia/screen_recorder:recorder"
             "network"
             "bluetooth"
+            "input_volume"
             "volume"
             "brightness"
             "battery"
@@ -96,9 +97,11 @@
           ];
         };
 
+        # Stable /etc path so persisted wallpaper selections in settings.toml
+        # don't break when old /nix/store/*-source paths are garbage-collected.
         wallpaper = {
-          directory = "${wallpapers}";
-          default.path = "${wallpapers}/nix-wallpaper-moonscape.png";
+          directory = "/etc/noctalia/wallpapers";
+          default.path = "/etc/noctalia/wallpapers/nix-wallpaper-moonscape.png";
         };
 
         # Feeds Weather, Night Light, and Theme auto (not host.timeZone —
@@ -137,6 +140,16 @@
 
         widget.media.hide_when_no_media = true;
         widget.network.show_label = false;
+        widget.input_volume = {
+          type = "volume";
+          device = "input";
+          hide_when_inactive = false;
+          actions = {
+            left = "mic-mute";
+            scroll_up = "mic-volume-up";
+            scroll_down = "mic-volume-down";
+          };
+        };
 
         plugins.enabled = [
           "noctalia/screen_recorder"
@@ -174,7 +187,7 @@
           glyph_recording = "screen-share";
         };
 
-        shell.avatar_path = "${self}/assets/avatar.jpg";
+        shell.avatar_path = "/etc/noctalia/avatar.jpg";
         shell.screenshot = {
           pipe_to_command = true;
           pipe_command = lib.getExe noctaliaScreenshotNotify;
@@ -255,10 +268,13 @@
 
       environment.sessionVariables.QT_QPA_PLATFORMTHEME = "qt6ct";
 
-      # Stable paths: long-lived Noctalia keeps env from launch; /etc symlinks
-      # update on rebuild so hooks/config track the new generation.
+      # Stable paths: long-lived Noctalia keeps env from launch, and persisted
+      # state (settings.toml) records wallpaper paths verbatim; /etc symlinks
+      # update on rebuild so hooks/config/assets survive Nix GC.
       environment.etc."noctalia-config-home".source = configHome;
       environment.etc."noctalia/on-colors-changed".source = lib.getExe noctaliaOnColorsChanged;
+      environment.etc."noctalia/wallpapers".source = wallpapers;
+      environment.etc."noctalia/avatar.jpg".source = "${self}/assets/avatar.jpg";
 
       environment.systemPackages = [
         noctaliaScreenshotNotify
@@ -307,6 +323,16 @@
             rm -rf ${h}/.vscode/extensions/noctalia.noctaliatheme-0.0.5 \
                    ${h}/.vscode/extensions/noctalia.noctaliatheme-*-universal
 
+            # Migrate persisted /nix/store/*-source/assets/wallpapers/ paths in
+            # settings.toml to the stable /etc/noctalia/wallpapers symlink.
+            if [ -f ${h}/.local/state/noctalia/settings.toml ] && \
+               ${pkgs.gnugrep}/bin/grep -q '/nix/store/[^"/]*-source/assets/wallpapers/' ${h}/.local/state/noctalia/settings.toml; then
+              ${pkgs.gnused}/bin/sed -i -E \
+                's|/nix/store/[^"/]+-source/assets/wallpapers/|/etc/noctalia/wallpapers/|g' \
+                ${h}/.local/state/noctalia/settings.toml
+              chown --reference=${h} ${h}/.local/state/noctalia/settings.toml 2>/dev/null || true
+            fi
+
             chown -R --reference=${h} \
               ${h}/.config/ghostty \
               ${h}/.config/qt6ct \
@@ -320,7 +346,7 @@
       # umbriel/pkill), so use store paths, and borrow the compositor session from
       # the running Noctalia's environment. Starting the new store path directly
       # avoids resolving `noctalia` through a not-yet-switched /run/current-system.
-      system.activationScripts.noctaliaRelaunch = lib.stringAfter [ "noctaliaTheming" "users" ] ''
+      system.activationScripts.noctaliaRelaunch = lib.stringAfter [ "etc" "noctaliaTheming" "users" ] ''
         stamp=/run/noctalia-generation
         want=${lib.escapeShellArg "${noctaliaWrapped} ${configHome}"}
         if [ "$(cat "$stamp" 2>/dev/null)" != "$want" ]; then

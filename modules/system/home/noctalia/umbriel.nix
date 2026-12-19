@@ -65,6 +65,14 @@
           "XF86AudioMute" = locked (ipc "volume-mute") // {
             repeat = false;
           };
+          "XF86AudioMicMute" = locked (ipc "mic-mute") // {
+            repeat = false;
+          };
+          "Mod+A" = locked (ipc "mic-mute") // {
+            repeat = false;
+          };
+          "Mod+G" = locked (ipc "mic-volume-up");
+          "Mod+H" = locked (ipc "mic-volume-down");
           "XF86AudioPlay" = locked (ipc "media toggle") // {
             repeat = false;
           };

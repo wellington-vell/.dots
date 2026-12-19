@@ -37,6 +37,8 @@
       { "keys": "SHIFT + Print", "label": "Fullscreen screenshot", "details": "Captures the whole screen (hover to pick a monitor)." },
       { "keys": "SUPER + Print", "label": "Color picker", "details": "Runs hyprpicker and copies the picked color; press again to cancel." },
       { "keys": "SUPER + SHIFT + R", "label": "Toggle recording", "details": "Starts/stops the screen recorder; the saved toast can open the video or show it in its folder." },
+      { "keys": "SUPER + A", "label": "Mute microphone", "details": "Toggles microphone mute via Noctalia (also bound to XF86AudioMicMute)." },
+      { "keys": "SUPER + G / H", "label": "Microphone volume", "details": "Raises (G) or lowers (H) microphone volume via Noctalia." },
       { "keys": "SUPER + M", "label": "Exit Umbriel", "details": "Exits the Umbriel session (session-quit)." }
     ]
   },
