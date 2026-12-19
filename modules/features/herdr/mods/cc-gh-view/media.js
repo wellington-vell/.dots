@@ -4,6 +4,7 @@
 
 import * as fs from "fs/promises";
 import { exec, appHome } from "herdr";
+import { parseMarkdownBlocks, extractHtmlLinkMap, unescapeHtml } from "./markdown.js";
 
 const MEDIA_EXT_RE = /\.(png|jpe?g|gif|webp|svg|mp4|mov|webm|m4v|mkv)(?:[?#].*)?$/i;
 const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|mkv)(?:[?#].*)?$/i;
@@ -21,15 +22,6 @@ export function mediaKey(url) {
     h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
   }
   return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
-}
-
-function unescapeHtml(s) {
-  return String(s || "")
-    .replace(/&amp;/g, "&")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">");
 }
 
 // Maps original markdown URLs (especially user-attachments/assets/<uuid>) to signed URLs from GitHub's body_html.
@@ -148,19 +140,13 @@ function splitTableRow(line) {
   return trimmed.split("|").map((c) => c.trim());
 }
 
-const isTableSep = (line) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
-const isTableLine = (line) => /^\s*\|.*\|\s*$/.test(line);
-
-// Splits GitHub markdown into ordered blocks: Markdown text chunks, standalone media blocks,
-// and side-by-side media comparison tables (like | Antes | Depois |).
+// Splits GitHub markdown into rich GFM blocks (headings, paragraphs, tables, fenced code,
+// collapsible <details>, lists, blockquotes, standalone media, and side-by-side media grids)
+// plus extracts GitHub's resolved HTML links from body_html.
 export function parseRichBody(markdown, bodyHtml) {
   const htmlMap = resolveHtmlMediaMap(bodyHtml);
-  const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
-  const blocks = [];
+  const htmlLinks = extractHtmlLinkMap(bodyHtml);
   const seenUrls = new Map();
-  let mdBuf = [];
-  let inFence = false;
-  let fenceChar = "";
 
   const registerMedia = (item) => {
     if (!item?.url) return item;
@@ -168,76 +154,53 @@ export function parseRichBody(markdown, bodyHtml) {
     return item;
   };
 
-  const flushMd = () => {
-    const text = mdBuf.join("\n").trim();
-    if (text) blocks.push({ type: "md", text });
-    mdBuf = [];
+  const isBareMediaUrl = (line) => {
+    const bareM = line.trim().match(/^(https?:\/\/\S+)$/);
+    if (!bareM) return null;
+    const url = bareM[1];
+    if (ATTACHMENT_RE.test(url) || MEDIA_EXT_RE.test(url) || htmlMap.has(url)) return url;
+    return null;
   };
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const fenceM = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceM) {
-      if (!inFence) { inFence = true; fenceChar = fenceM[1][0]; }
-      else if (fenceM[1][0] === fenceChar) { inFence = false; fenceChar = ""; }
-      mdBuf.push(line);
-      continue;
-    }
-    if (inFence) {
-      mdBuf.push(line);
-      continue;
-    }
+  const hasInlineMedia = (line) =>
+    /!\[[^\]]*\]\(https?:\/\/|<img\b|<video\b/i.test(line) || MD_VIDEO_LINK_RE.test(line);
 
-    // Detect Markdown table that contains media (images/videos) in its cells -> render as side-by-side grid!
-    if (i + 1 < lines.length && isTableLine(line) && isTableSep(lines[i + 1])) {
-      let end = i + 2;
-      while (end < lines.length && isTableLine(lines[end])) end++;
-      const tableLines = lines.slice(i, end);
-      const hasMedia = tableLines.slice(2).some((l) => /!\[[^\]]*\]\(https?:\/\/|<img\b|<video\b|user-attachments\/assets\//i.test(l) || MD_VIDEO_LINK_RE.test(l));
-      if (hasMedia) {
-        flushMd();
-        const headers = splitTableRow(tableLines[0]);
-        const rows = tableLines.slice(2).map((l) =>
-          splitTableRow(l).map((cell) => {
-            const { cleaned, items } = extractInlineMedia(cell, htmlMap);
-            items.forEach(registerMedia);
-            return { text: cleaned, media: items };
-          })
-        );
-        blocks.push({ type: "media_grid", headers, rows });
-        i = end - 1;
-        continue;
+  const hooks = {
+    isMediaLine: (line) => Boolean(isBareMediaUrl(line) || hasInlineMedia(line)),
+    tryMediaTable: (tableLines) => {
+      const hasMedia = tableLines.slice(2).some((l) =>
+        /!\[[^\]]*\]\(https?:\/\/|<img\b|<video\b|user-attachments\/assets\//i.test(l) || MD_VIDEO_LINK_RE.test(l)
+      );
+      if (!hasMedia) return null;
+      const headers = splitTableRow(tableLines[0]);
+      const rows = tableLines.slice(2).map((l) =>
+        splitTableRow(l).map((cell) => {
+          const { cleaned, items } = extractInlineMedia(cell, htmlMap);
+          items.forEach(registerMedia);
+          return { text: cleaned, media: items };
+        })
+      );
+      return { type: "media_grid", headers, rows };
+    },
+    tryMediaLine: (line) => {
+      const bareUrl = isBareMediaUrl(line);
+      if (bareUrl) {
+        const res = lookupResolved(bareUrl, htmlMap);
+        const item = registerMedia({ url: bareUrl, resolvedUrl: res.resolvedUrl, alt: "", hint: res.hint });
+        return { cleaned: "", mediaBlock: { type: "media", items: [item] } };
       }
-    }
-
-    // Bare media URL on its own line (GitHub drag-and-drop videos & attachments!)
-    const bareM = line.trim().match(/^(https?:\/\/\S+)$/);
-    if (bareM) {
-      const url = bareM[1];
-      if (ATTACHMENT_RE.test(url) || MEDIA_EXT_RE.test(url) || htmlMap.has(url)) {
-        flushMd();
-        const res = lookupResolved(url, htmlMap);
-        const item = registerMedia({ url, resolvedUrl: res.resolvedUrl, alt: "", hint: res.hint });
-        blocks.push({ type: "media", items: [item] });
-        continue;
+      if (hasInlineMedia(line)) {
+        const { cleaned, items } = extractInlineMedia(line, htmlMap);
+        if (items.length) {
+          items.forEach(registerMedia);
+          return { cleaned, mediaBlock: { type: "media", items } };
+        }
       }
-    }
+      return null;
+    },
+  };
 
-    // Line containing markdown images, markdown video links, or HTML <img>/<video>
-    if (/!\[[^\]]*\]\(https?:\/\/|<img\b|<video\b/i.test(line) || MD_VIDEO_LINK_RE.test(line)) {
-      const { cleaned, items } = extractInlineMedia(line, htmlMap);
-      if (items.length) {
-        items.forEach(registerMedia);
-        if (cleaned) mdBuf.push(cleaned);
-        flushMd();
-        blocks.push({ type: "media", items });
-        continue;
-      }
-    }
-
-    mdBuf.push(line);
-  }
-  flushMd();
+  const blocks = parseMarkdownBlocks(markdown, hooks);
 
   // Catch any <video> present only in body_html that wasn't matched in markdown.
   for (const [key, val] of htmlMap.entries()) {
@@ -249,7 +212,33 @@ export function parseRichBody(markdown, bodyHtml) {
     }
   }
 
-  return { blocks, mediaList: [...seenUrls.values()] };
+  return { blocks, mediaList: [...seenUrls.values()], htmlLinks };
+}
+
+// Lightweight avatar downloader/cache for GitHub user avatars (32-64px PNG/JPEG).
+export async function fetchAvatar(avatarUrl) {
+  if (!avatarUrl) return null;
+  const sizedUrl = avatarUrl.includes("?") ? `${avatarUrl}&s=72` : `${avatarUrl}?s=72`;
+  const key = `av-${mediaKey(sizedUrl)}`;
+  const dir = `${appHome()}/data/cc-gh-media`;
+  const relDir = "data/cc-gh-media";
+  for (const ext of ["png", "jpg", "webp"]) {
+    const p = `${dir}/${key}.${ext}`;
+    if (await exists(p)) return `${relDir}/${key}.${ext}`;
+  }
+  await fs.mkdir(dir, { recursive: true });
+  const tmpPath = `${dir}/${key}.dl.tmp`;
+  const dl = await exec("sh", ["-c", FETCH_SCRIPT, "sh", sizedUrl, "0", tmpPath, ""], { timeout: 15_000 }).catch(() => null);
+  if (!dl || dl.code !== 0) {
+    await exec("rm", ["-f", tmpPath]).catch(() => {});
+    return null;
+  }
+  const ct = (dl.stdout || "").trim().split("\n").pop() || "";
+  const det = extFromContentType(ct, sizedUrl);
+  const ext = det?.kind === "image" ? det.ext : "png";
+  const finalPath = `${dir}/${key}.${ext}`;
+  await exec("mv", ["-f", tmpPath, finalPath]).catch(() => {});
+  return (await exists(finalPath)) ? `${relDir}/${key}.${ext}` : null;
 }
 
 function downloadTarget(url, resolvedUrl) {
@@ -269,7 +258,13 @@ function downloadTarget(url, resolvedUrl) {
 }
 
 async function exists(path) {
-  try { await fs.stat(path); return true; } catch { return false; }
+  try {
+    if (typeof fs.exists === "function") return Boolean(await fs.exists(path));
+    await fs.stat(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const FETCH_SCRIPT = `

@@ -2,15 +2,52 @@
 // Uses `bat` for rich 24-bit syntax highlighting across 200+ languages (including Nix, TS, Rust, Go),
 // with automatic fallback to GPUI's built-in Editor when `bat` is unavailable.
 // Supports VS Code-style word wrap (Alt+Z), horizontal scrollbar, Ctrl+F in-file search, and line jump.
+import * as fs from "fs/promises";
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, Scrollbar, v_virtual_list, VirtualListScrollHandle, InputState, Input } from "gpui-base";
-import { panes, exec, readTextFile, watchFolder, theme, settings, props, run, spaces, nextCommand, shared } from "herdr";
+import { panes, exec, readTextFile, watchFolder, theme, settings, props, run, spaces, nextCommand, shared, appHome } from "herdr";
 import { isLightTheme, fileIcon } from "./icons.js";
 
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
+const isSvgPath = (path) => Boolean(path && /\.svg$/i.test(String(path)));
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
+
+function hashSvg(str) {
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
+function parseSvgMeta(text) {
+  const s = String(text || "");
+  const vbM = s.match(/\bviewBox\s*=\s*["']\s*([-\d.]+)\s+([-\d.]+)\s+([\d.]+)\s+([\d.]+)\s*["']/i);
+  const wM = s.match(/<svg\b[^>]*\bwidth\s*=\s*["']\s*([\d.]+)/i);
+  const hM = s.match(/<svg\b[^>]*\bheight\s*=\s*["']\s*([\d.]+)/i);
+  const vbW = vbM ? Number(vbM[3]) : 0;
+  const vbH = vbM ? Number(vbM[4]) : 0;
+  const width = (wM ? Number(wM[1]) : 0) || vbW || 24;
+  const height = (hM ? Number(hM[1]) : 0) || vbH || 24;
+  const viewBox = vbM ? `${vbM[1]} ${vbM[2]} ${vbM[3]} ${vbM[4]}` : "";
+  const usesCurrentColor = /\bcurrentColor\b/i.test(s);
+  return { width, height, viewBox, usesCurrentColor, bytes: s.length };
+}
+
+async function cacheSvgPreview(text, tag) {
+  const s = String(text || "").trim();
+  if (!s || !/<svg\b/i.test(s)) return null;
+  const dir = `${appHome()}/data/viewer-svg-preview`;
+  await fs.mkdir(dir, { recursive: true });
+  const fileName = `${tag}-${hashSvg(s)}.svg`;
+  const absPath = `${dir}/${fileName}`;
+  await fs.writeFile(absPath, s, "utf8");
+  return { relPath: `data/viewer-svg-preview/${fileName}`, ...parseSvgMeta(s) };
+}
 const wideGlyph = /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
 
 function isWideCodePoint(cp) {
@@ -265,6 +302,15 @@ export default class Viewer extends View {
     this.wrap = localStorage.getItem("viewer.wrap") !== "0";
     this.viewportWidth = 0;
 
+    // SVG icon/image preview toggle
+    this.svgPreview = false;
+    this.svgData = null;
+    this.svgLoading = false;
+    this.svgError = null;
+    this.svgBg = isLightTheme(theme()) ? "light" : "dark";
+    this.svgSize = 128;
+    this.svgMode = "auto"; // "auto" | "mono" | "color"
+
     // In-file search (Ctrl+F)
     this.findOpen = false;
     this.findCase = false;
@@ -508,6 +554,171 @@ export default class Viewer extends View {
     cx.notify();
   }
 
+  toggleSvgPreview(cx) {
+    if (!isSvgPath(this.p?.path)) return;
+    this.svgPreview = !this.svgPreview;
+    if (this.svgPreview && !this.svgData && !this.svgLoading) {
+      this.loadSvgPreview(cx);
+    }
+    cx.notify();
+  }
+
+  loadSvgPreview(cx) {
+    const p = this.p;
+    if (!p?.root || !isSvgPath(p.path)) return;
+    this.svgLoading = true;
+    this.svgError = null;
+    const seq = (this.svgSeq = (this.svgSeq ?? 0) + 1);
+    const git = (args) => exec("git", [...READ, ...args], { cwd: p.root, on: p.on });
+    const fullPath = under(p.root, p.path);
+
+    cx.spawn(async (cx) => {
+      try {
+        let curText = null;
+        let prevText = null;
+        if (p.kind === "file") {
+          curText = await readTextFile(fullPath, { on: p.on }).catch(() => null);
+        } else if (p.kind === "diff") {
+          const oldSpec = `${this.staged ? "HEAD" : ""}:${p.from || p.path}`;
+          const [curRes, prevRes] = await Promise.all([
+            this.staged
+              ? git(["show", `:${p.path}`]).then((r) => (r.code === 0 ? r.stdout : null)).catch(() => null)
+              : readTextFile(fullPath, { on: p.on }).catch(() => null),
+            git(["show", oldSpec]).then((r) => (r.code === 0 ? r.stdout : null)).catch(() => null),
+          ]);
+          curText = curRes;
+          prevText = prevRes && prevRes !== curRes ? prevRes : null;
+        }
+        if (this.svgSeq !== seq) return;
+        const [current, previous] = await Promise.all([
+          curText ? cacheSvgPreview(curText, "cur") : Promise.resolve(null),
+          prevText ? cacheSvgPreview(prevText, "prev") : Promise.resolve(null),
+        ]);
+        if (this.svgSeq !== seq) return;
+        if (!current && !previous) {
+          this.svgData = null;
+          this.svgError = "Could not parse valid <svg> content";
+        } else {
+          this.svgData = { current, previous };
+        }
+      } catch (e) {
+        if (this.svgSeq === seq) this.svgError = String(e?.message ?? e);
+      } finally {
+        if (this.svgSeq === seq) {
+          this.svgLoading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  renderSvgGraphic(info, maxBox, color, forceMode) {
+    const mode = forceMode === "auto" ? (info.usesCurrentColor ? "mono" : "color") : forceMode;
+    const w = Math.max(1, info.width || 24);
+    const h = Math.max(1, info.height || 24);
+    const scale = Math.min(maxBox / w, maxBox / h);
+    const drawW = Math.max(12, Math.round(w * scale));
+    const drawH = Math.max(12, Math.round(h * scale));
+    if (mode === "mono") {
+      return svg(info.relPath).w(drawW).h(drawH).flex_none().text_color(color);
+    }
+    return image(info.relPath).w(drawW).h(drawH).flex_none();
+  }
+
+  renderSvgPreview(t, cx) {
+    const isDarkBg = this.svgBg === "dark";
+    const stageBg = isDarkBg ? "#0d1117" : "#ffffff";
+    const stageFg = isDarkBg ? "#f0f6fc" : "#1f2328";
+    const stageBorder = isDarkBg ? "#30363d" : "#d1d9e0";
+
+    const pillBtn = (id, label, active, onClick) =>
+      div().id(id).px(8).h(22).flex().items_center().rounded(5).cursor_pointer()
+        .bg(active ? t.selected : t.raised)
+        .border_1().border_color(active ? t.accent : t.border)
+        .hover((s) => s.bg(t.hover))
+        .text_size(11).text_color(active ? t.accent : t.foreground)
+        .on_click((_e, cx2) => onClick(cx2))
+        .child(label);
+
+    const cur = this.svgData?.current ?? null;
+    const prev = this.svgData?.previous ?? null;
+    const primary = cur ?? prev;
+    const effectiveMode = this.svgMode === "auto"
+      ? (primary?.usesCurrentColor ? "mono" : "color")
+      : this.svgMode;
+
+    const renderCard = (info, label, keyPrefix) => {
+      const boxSize = Math.max(this.svgSize + 48, 160);
+      const sizes = [16, 24, 32, 48];
+      const swatches = [
+        { name: "Light on Dark", bg: "#0d1117", fg: "#f0f6fc", bd: "#30363d" },
+        { name: "Dark on Light", bg: "#ffffff", fg: "#1f2328", bd: "#d1d9e0" },
+        { name: "Accent", bg: "#0d1117", fg: t.accent, bd: "#30363d" },
+        { name: "Success", bg: "#0d1117", fg: "#3fb950", bd: "#30363d" },
+      ];
+
+      return v_flex().id(`${keyPrefix}-card`).flex_none().gap(16).items_center()
+        .when(Boolean(label), (el) => el.child(
+          div().text_size(11.5).font_semibold().text_color(t.muted).child(label)
+        ))
+        .child(
+          div().id(`${keyPrefix}-stage`).w(boxSize).h(boxSize).rounded(12)
+            .bg(stageBg).border_1().border_color(stageBorder)
+            .flex().items_center().justify_center()
+            .child(this.renderSvgGraphic(info, this.svgSize, stageFg, this.svgMode))
+        )
+        .child(
+          h_flex().px(14).py(10).gap(16).items_end().rounded(8).bg(stageBg).border_1().border_color(stageBorder)
+            .children(sizes.map((sz) =>
+              v_flex().items_center().gap(6)
+                .child(div().h(48).flex().items_center().justify_center()
+                  .child(this.renderSvgGraphic(info, sz, stageFg, this.svgMode)))
+                .child(div().text_size(10).text_color(isDarkBg ? "#8b949e" : "#59636e").child(`${sz}px`))
+            ))
+        )
+        .when(effectiveMode === "mono", (el) => el.child(
+          h_flex().gap(8).items_center().children(swatches.map((sw, si) =>
+            div().id(`${keyPrefix}-sw-${si}`).size(36).rounded(8).bg(sw.bg).border_1().border_color(sw.bd)
+              .flex().items_center().justify_center().tooltip(sw.name)
+              .child(this.renderSvgGraphic(info, 20, sw.fg, "mono"))
+          ))
+        ));
+    };
+
+    return v_flex().id("viewer-svg-preview").flex_1().min_h(0).w_full().overflow_hidden().bg(t.background)
+      .child(h_flex().h(36).flex_none().px(14).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+        .child(div().text_size(11).text_color(t.dim).child("Background"))
+        .child(pillBtn("vsvg-bg-dark", "Dark", isDarkBg, (cx2) => { this.svgBg = "dark"; cx2.notify(); }))
+        .child(pillBtn("vsvg-bg-light", "Light", !isDarkBg, (cx2) => { this.svgBg = "light"; cx2.notify(); }))
+        .child(div().w(1).h(14).bg(t.border))
+        .child(div().text_size(11).text_color(t.dim).child("Size"))
+        .child(pillBtn("vsvg-sz-64", "64", this.svgSize === 64, (cx2) => { this.svgSize = 64; cx2.notify(); }))
+        .child(pillBtn("vsvg-sz-128", "128", this.svgSize === 128, (cx2) => { this.svgSize = 128; cx2.notify(); }))
+        .child(pillBtn("vsvg-sz-256", "256", this.svgSize === 256, (cx2) => { this.svgSize = 256; cx2.notify(); }))
+        .child(div().w(1).h(14).bg(t.border))
+        .child(pillBtn("vsvg-mode-mono", "Mono", effectiveMode === "mono", (cx2) => { this.svgMode = "mono"; cx2.notify(); }))
+        .child(pillBtn("vsvg-mode-color", "Color", effectiveMode === "color", (cx2) => { this.svgMode = "color"; cx2.notify(); }))
+        .child(div().flex_1())
+        .when(Boolean(primary), (el) => el.child(
+          div().text_size(11).text_color(t.dim).child(
+            `${primary.width}×${primary.height}${primary.viewBox ? ` · viewBox="${primary.viewBox}"` : ""} · ${primary.bytes} B`
+          )
+        )))
+      .child(
+        v_flex().id("viewer-svg-stage").flex_1().min_h(0).w_full().overflow_y_scrollbar()
+          .p(28).items_center().justify_center()
+          .when(this.svgLoading && !primary, (el) => el.child(div().text_color(t.dim).child("Rendering SVG preview…")))
+          .when(Boolean(this.svgError), (el) => el.child(div().text_color(t.ansi1).child(this.svgError)))
+          .when(Boolean(primary), (el) => el.child(
+            prev && cur
+              ? h_flex().gap(28).flex_wrap().items_start().justify_center()
+                  .child(renderCard(prev, "Before", "vsvg-prev"))
+                  .child(renderCard(cur, "After", "vsvg-cur"))
+              : renderCard(primary, prev && !cur ? "Deleted" : "", "vsvg-cur")
+          ))
+      );
+  }
+
   checkPendingJump(size, isDiff, cx) {
     const j = shared("viewer.jump");
     if (j && j.ts && j.ts !== this.lastJumpTs && j.key && j.key === this.myKey) {
@@ -558,6 +769,7 @@ export default class Viewer extends View {
     this.error = null;
     const seq = (this.seq = (this.seq ?? 0) + 1);
     const batTheme = isLightTheme(theme()) ? "Catppuccin Latte" : "Catppuccin Mocha";
+    if (this.svgPreview && isSvgPath(p.path)) this.loadSvgPreview(cx);
 
     cx.spawn(async (cx) => {
       try {
@@ -840,6 +1052,8 @@ export default class Viewer extends View {
         .when(p.kind === "diff", (el) => el
           .child(headerBtn("v-open-file", "Open File", "Open file in a tab", () => this.openSourceFile()))
           .child(headerBtn("v-stage", this.staged ? "Unstage" : "Stage", this.staged ? "Unstage file" : "Stage file", (cx) => this.toggleStage(cx))))
+        .when(p.kind !== "commit" && isSvgPath(p.path), (el) => el
+          .child(headerBtn("v-svg-preview", "Preview", this.svgPreview ? "Show SVG source" : "Preview SVG icon", (cx) => this.toggleSvgPreview(cx), this.svgPreview)))
         .child(headerBtn("v-find", "Find", "Find in file (Ctrl+F)", (cx) => this.findOpen ? this.closeFind(cx) : this.openFind(cx), this.findOpen))
         .child(headerBtn("v-wrap", "Wrap", this.wrap ? "Word wrap ON (Alt+Z to disable)" : "Word wrap OFF (Alt+Z to enable)", (cx) => this.toggleWrap(cx), this.wrap))
         .child(headerBtn("v-reload", "↻", "Reload", (cx) => this.load(cx))))
@@ -868,13 +1082,14 @@ export default class Viewer extends View {
             ))
           ))
       ))
-      // Body: bat-highlighted virtualized code/diff view, or fallback Editor
-      .when(!useVirtual, (el) => el.child(
+      // Body: SVG preview, or bat-highlighted virtualized code/diff view, or fallback Editor
+      .when(this.svgPreview && isSvgPath(p.path), (el) => el.child(this.renderSvgPreview(t, cx)))
+      .when(!(this.svgPreview && isSvgPath(p.path)) && !useVirtual, (el) => el.child(
         this.code
           ? Editor.new(this.code).font_family(font.font_family ?? "JetBrains Mono").text_size(size).flex_1().min_h(0)
           : div().p(16).text_color(t.dim).child(this.error || (this.loading ? "Loading…" : "Empty file"))
       ))
-      .when(useVirtual, (el) => el.child(
+      .when(!(this.svgPreview && isSvgPath(p.path)) && useVirtual, (el) => el.child(
         this.error
           ? div().p(16).text_color(t.ansi1).child(String(this.error))
           : div().id("viewer-body").flex_1().min_h(0).relative().py(6).font_family(font.font_family ?? "JetBrains Mono").text_size(size)

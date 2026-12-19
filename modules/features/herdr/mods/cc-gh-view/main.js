@@ -1,15 +1,47 @@
-// Full-tab GitHub Issue & PR viewer with Markdown rendering, authenticated private-repo
-// image display (including side-by-side comparison tables), inline animated-WebP video playback
-// via ffmpeg (with Play/Pause + VLC), CI checks, comments/reviews, and PR diff inspection.
+// Full-tab GitHub Issue & PR viewer styled after GitHub Primer (Dark & Light Default).
+// Features: sticky GitHub PR/issue header, full GFM rendering (inline code pills, bordered zebra
+// tables, collapsible <details>/<summary>, bat 24-bit highlighted code blocks with Copy button,
+// smart PR/issue/comment links with Octicons, task lists, GitHub alerts, reactions, user avatars),
+// authenticated private-repo images (with side-by-side lightbox), inline animated-WebP video
+// playback via ffmpeg, CI checks, review threads, and PR diff inspection.
 
-import { View, div, image } from "gpui-kit";
-import { v_flex, h_flex, TextView } from "gpui-base";
-import { spaces, panes, exec, theme, settings, props, run, checking, openOverlay, nextCommand } from "herdr";
-import { parseRichBody, fetchMedia, prepareVideoClip } from "./media.js";
+import { View, div, image, svg } from "gpui-kit";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { spaces, panes, exec, theme, settings, props, checking, openOverlay, nextCommand } from "herdr";
+import { parseRichBody, fetchMedia, fetchAvatar, prepareVideoClip } from "./media.js";
+import { renderMarkdownBlocks, renderInlineText, prewarmBlocks } from "./markdown.js";
+import { highlightCode, highlightKey, getCachedHighlight } from "./highlight.js";
+import { ghTheme } from "./theme.js";
 import Lightbox from "./lightbox.js";
 
 const ghTabs = globalThis[Symbol.for("herdr.ghTabs.v1")] ??= new Map();
 const ghCompare = globalThis[Symbol.for("herdr.ghComparePick.v1")] ??= { pick: null };
+
+const ICON = {
+  prOpen: "mods/cc-gh-view/icons/git-pull-request.svg",
+  prMerged: "mods/cc-gh-view/icons/git-merge.svg",
+  prClosed: "mods/cc-gh-view/icons/git-pull-request-closed.svg",
+  prDraft: "mods/cc-gh-view/icons/git-pull-request-draft.svg",
+  issueOpen: "mods/cc-gh-view/icons/issue-opened.svg",
+  issueClosed: "mods/cc-gh-view/icons/issue-closed.svg",
+  copy: "mods/cc-gh-view/icons/copy.svg",
+  check: "mods/cc-gh-view/icons/check.svg",
+  smiley: "mods/cc-gh-view/icons/smiley.svg",
+  discussion: "mods/cc-gh-view/icons/comment-discussion.svg",
+  fileDiff: "mods/cc-gh-view/icons/file-diff.svg",
+  external: "mods/cc-gh-view/icons/link-external.svg",
+};
+
+const REACTION_MAP = [
+  ["+1", "👍"],
+  ["-1", "👎"],
+  ["laugh", "😄"],
+  ["hooray", "🎉"],
+  ["confused", "😕"],
+  ["heart", "❤️"],
+  ["rocket", "🚀"],
+  ["eyes", "👀"],
+];
 
 function cleanImageLabel(alt, headerLabel, url) {
   const a = String(alt || "").trim();
@@ -43,6 +75,17 @@ function fmtDur(sec) {
   const s = Math.max(0, Math.round(Number(sec) || 0));
   const m = Math.floor(s / 60), r = s % 60;
   return `${m}:${String(r).padStart(2, "0")}`;
+}
+
+function fmtNum(n) {
+  return Number(n || 0).toLocaleString("en-US");
+}
+
+function formatRoleBadge(association, isAuthor) {
+  if (isAuthor) return "Author";
+  const a = String(association || "").toUpperCase();
+  if (!a || a === "NONE") return "";
+  return a.charAt(0) + a.slice(1).toLowerCase().replace(/_/g, " ");
 }
 
 const openUrl = (url) => url && exec("xdg-open", [url]);
@@ -120,15 +163,18 @@ export default class GhView extends View {
     }
     this.lightbox = null;
     this.handle = cx.focus_handle();
-    this.width = 920;
+    this.convScroll = ScrollHandle.new();
+    this.filesScroll = ScrollHandle.new();
+    this.width = 960;
     this.tab = "conversation"; // "conversation" | "files"
     this.loading = false;
     this.error = null;
     this.issue = null;
     this.pr = null;
-    this.bodyParsed = { blocks: [], mediaList: [] };
+    this.bodyParsed = { blocks: [], mediaList: [], htmlLinks: new Map() };
     this.timeline = [];
     this.media = new Map();       // url -> { status: "loading"|"ready"|"error", data?, error? }
+    this.avatars = new Map();     // avatar_url -> relPath
     this.playing = new Set();     // url -> currently playing inline animated WebP
     this.ended = new Set();       // url -> finished playing once (frozen on final frame)
     this.looping = new Set();     // url -> user explicitly opted into looping
@@ -140,6 +186,10 @@ export default class GhView extends View {
     this.diffMap = null;
     this.openFiles = new Set();
     this.collapsedThreads = new Set();
+    this.openDetails = new Map(); // detKey -> boolean (overrides default open attr)
+    this.expandedCode = new Set();
+    this.copiedKey = null;
+    this._hiRequested = new Set();
     this.registerTab();
     if (checking()) return;
     cx.timer.every(120, (cx) => {
@@ -170,6 +220,11 @@ export default class GhView extends View {
     this.load(cx);
   }
 
+  close() {
+    this.convScroll?.release();
+    this.filesScroll?.release();
+  }
+
   registerTab() {
     const space = spaces().find((s) => s.active);
     const activeTab = space?.tabs?.find((t) => t.active);
@@ -177,6 +232,50 @@ export default class GhView extends View {
     if (k && activeTab && panes().some((pn) => pn.tab === activeTab.id && pn.mod === "cc-gh-view")) {
       ghTabs.set(k, activeTab.id);
     }
+  }
+
+  copyWithFeedback(key, text, cx) {
+    if (!text) return;
+    cx.write_to_clipboard(String(text));
+    this.copiedKey = key;
+    cx.notify();
+    cx.timer.after(1500, (cx) => {
+      if (this.copiedKey === key) {
+        this.copiedKey = null;
+        cx.notify();
+      }
+    });
+  }
+
+  requestHighlight(code, lang, batTheme, cx) {
+    const key = highlightKey(code, lang, batTheme);
+    if (this._hiRequested.has(key)) return;
+    this._hiRequested.add(key);
+    const seq = this.seq;
+    cx.spawn(async (cx) => {
+      const res = await highlightCode(code, lang, batTheme);
+      if (res && this.seq === seq) cx.notify();
+    });
+  }
+
+  toggleDetails(detKey, defaultOpen, cx, innerBlocks = null) {
+    const cur = this.openDetails.has(detKey) ? this.openDetails.get(detKey) : Boolean(defaultOpen);
+    const next = !cur;
+    this.openDetails.set(detKey, next);
+    if (next && innerBlocks?.length) {
+      const ghPalette = ghTheme(theme());
+      const seq = this.seq;
+      const walk = (bs) => {
+        for (const b of bs ?? []) {
+          if (b.type === "code" && b.lang) this.requestHighlight(b.code, b.lang, ghPalette.batTheme, cx);
+          else if (b.type === "blockquote") walk(b.blocks);
+          else if (b.type === "list") for (const it of b.items ?? []) walk(it.children);
+        }
+      };
+      walk(innerBlocks);
+      void seq;
+    }
+    cx.notify();
   }
 
   load(cx) {
@@ -197,7 +296,7 @@ export default class GhView extends View {
           gh(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/issues/${p.number}/comments?per_page=100`, "-H", "Accept: application/vnd.github.full+json"]).catch(() => null),
           isPr
             ? gh(["pr", "view", String(p.number), "--repo", p.repoName, "--json",
-                "state,isDraft,headRefName,baseRefName,additions,deletions,changedFiles,mergeable,reviewDecision,statusCheckRollup,files"]).catch(() => null)
+                "state,isDraft,headRefName,baseRefName,additions,deletions,changedFiles,mergeable,reviewDecision,statusCheckRollup,files,commits"]).catch(() => null)
             : Promise.resolve(null),
           isPr
             ? gh(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${p.number}/reviews?per_page=100`, "-H", "Accept: application/vnd.github.full+json"]).catch(() => null)
@@ -237,21 +336,31 @@ export default class GhView extends View {
           } catch {}
         }
 
+        const issueAuthor = issue.user?.login ?? "";
+        const avatarUrls = new Set();
+        if (issue.user?.avatar_url) avatarUrls.add(issue.user.avatar_url);
+
         const bodyParsed = parseRichBody(issue.body || "", issue.body_html || "");
         const allMedia = new Map();
         for (const m of bodyParsed.mediaList) allMedia.set(m.url, m);
 
         const timeline = [];
         for (const c of comments) {
+          if (c.user?.avatar_url) avatarUrls.add(c.user.avatar_url);
           const parsed = parseRichBody(c.body || "", c.body_html || "");
           for (const m of parsed.mediaList) if (!allMedia.has(m.url)) allMedia.set(m.url, m);
+          const author = c.user?.login ?? "unknown";
           timeline.push({
             id: `c-${c.id}`,
             kind: "comment",
-            author: c.user?.login ?? "unknown",
-            badge: c.author_association && c.author_association !== "NONE" ? c.author_association.toLowerCase() : "",
+            author,
+            avatarUrl: c.user?.avatar_url || "",
+            isAuthor: author === issueAuthor,
+            badge: formatRoleBadge(c.author_association, author === issueAuthor),
             at: Date.parse(c.created_at || "") || 0,
+            rawBody: c.body || "",
             parsed,
+            reactions: c.reactions || null,
             url: c.html_url,
           });
         }
@@ -270,6 +379,7 @@ export default class GhView extends View {
 
         const threadsByRoot = new Map();
         for (const rc of reviewComments) {
+          if (rc.user?.avatar_url) avatarUrls.add(rc.user.avatar_url);
           const root = rootOf(rc);
           if (!root) continue;
           let th = threadsByRoot.get(root.id);
@@ -296,12 +406,17 @@ export default class GhView extends View {
           }
           const parsed = parseRichBody(rc.body || "", rc.body_html || "");
           for (const m of parsed.mediaList) if (!allMedia.has(m.url)) allMedia.set(m.url, m);
+          const author = rc.user?.login ?? "unknown";
           th.comments.push({
             id: `rc-${rc.id}`,
-            author: rc.user?.login ?? "unknown",
-            badge: rc.author_association && rc.author_association !== "NONE" ? rc.author_association.toLowerCase() : "",
+            author,
+            avatarUrl: rc.user?.avatar_url || "",
+            isAuthor: author === issueAuthor,
+            badge: formatRoleBadge(rc.author_association, author === issueAuthor),
             at: Date.parse(rc.created_at || "") || 0,
+            rawBody: rc.body || "",
             parsed,
+            reactions: rc.reactions || null,
             url: rc.html_url,
           });
         }
@@ -319,26 +434,31 @@ export default class GhView extends View {
           }
         }
 
-        // Attach each review's inline threads directly under the review, matching GitHub's conversation order.
         const matchedReviewIds = new Set();
         for (const r of restReviews) {
+          if (r.user?.avatar_url) avatarUrls.add(r.user.avatar_url);
           const threads = threadsByReview.get(r.id) ?? [];
           const hasBody = Boolean(r.body?.trim());
           const state = String(r.state || "COMMENTED").toUpperCase();
           if (!hasBody && state === "COMMENTED" && !threads.length) continue;
           matchedReviewIds.add(r.id);
-          const parsed = hasBody ? parseRichBody(r.body || "", r.body_html || "") : { blocks: [], mediaList: [] };
+          const parsed = hasBody ? parseRichBody(r.body || "", r.body_html || "") : { blocks: [], mediaList: [], htmlLinks: new Map() };
           for (const m of parsed.mediaList) if (!allMedia.has(m.url)) allMedia.set(m.url, m);
           threads.sort((a, b) => a.at - b.at);
+          const author = r.user?.login ?? "unknown";
           timeline.push({
             id: `rev-${r.id}`,
             kind: "review",
             state,
-            author: r.user?.login ?? "unknown",
-            badge: r.author_association && r.author_association !== "NONE" ? r.author_association.toLowerCase() : "",
+            author,
+            avatarUrl: r.user?.avatar_url || "",
+            isAuthor: author === issueAuthor,
+            badge: formatRoleBadge(r.author_association, author === issueAuthor),
             at: Date.parse(r.submitted_at || "") || (threads[0]?.at ?? 0),
+            rawBody: r.body || "",
             parsed,
             threads,
+            url: r.html_url || issue.html_url,
           });
         }
         for (const [revId, list] of threadsByReview.entries()) {
@@ -352,8 +472,90 @@ export default class GhView extends View {
         this.bodyParsed = bodyParsed;
         this.timeline = timeline;
         this.collapsedThreads = collapsedThreads;
+
+        // Prewarm inline token caches outside render() so render() never parses markdown.
+        const yieldTick = () => new Promise((r) => cx.timer.after(0, () => r()));
+        const ghPalette = ghTheme(theme());
+        const codeQueue = [];
+        const collectCode = (blocks) => {
+          for (const b of blocks ?? []) {
+            if (b.type === "code" && b.lang) codeQueue.push({ code: b.code, lang: b.lang });
+            else if (b.type === "blockquote") collectCode(b.blocks);
+            else if (b.type === "details" && b.open) collectCode(b.blocks);
+            else if (b.type === "list") for (const it of b.items ?? []) collectCode(it.children);
+          }
+        };
+        const hunkLang = (path) => {
+          const ext = String(path || "").split(".").pop()?.toLowerCase() || "";
+          return ext && ext !== path?.toLowerCase() ? ext : "";
+        };
+        const collectThreadHunk = (th) => {
+          if (!th?.hunk?.length) return;
+          const lang = hunkLang(th.path);
+          if (!lang) return;
+          codeQueue.push({ code: th.hunk.map((r) => r.text).join("\n"), lang });
+        };
+        const baseCtx = {
+          repoName: this.p?.repoName || "",
+          number: this.p?.number || null,
+          title: issue.title || this.p?.title || "",
+          state: pr?.state || (issue.state || "open").toUpperCase(),
+          isDraft: Boolean(pr?.isDraft),
+        };
+        prewarmBlocks(bodyParsed.blocks, { ...baseCtx, htmlLinks: bodyParsed.htmlLinks });
+        collectCode(bodyParsed.blocks);
+        for (const item of timeline) {
+          await yieldTick();
+          if (this.seq !== seq) return;
+          if (item.parsed) {
+            prewarmBlocks(item.parsed.blocks, { ...baseCtx, htmlLinks: item.parsed.htmlLinks });
+            collectCode(item.parsed.blocks);
+          }
+          if (item.kind === "review") {
+            for (const th of item.threads ?? []) {
+              if (collapsedThreads.has(th.id)) continue;
+              collectThreadHunk(th);
+              for (const c of th.comments ?? []) {
+                prewarmBlocks(c.parsed.blocks, { ...baseCtx, htmlLinks: c.parsed.htmlLinks });
+                collectCode(c.parsed.blocks);
+              }
+            }
+          } else if (item.kind === "thread" && !collapsedThreads.has(item.id)) {
+            collectThreadHunk(item);
+            for (const c of item.comments ?? []) {
+              prewarmBlocks(c.parsed.blocks, { ...baseCtx, htmlLinks: c.parsed.htmlLinks });
+              collectCode(c.parsed.blocks);
+            }
+          }
+        }
+
         this.loading = false;
         cx.notify();
+
+        // Highlight visible code blocks asynchronously in background via bat.
+        if (codeQueue.length) {
+          cx.spawn(async (cx) => {
+            for (const c of codeQueue) {
+              if (this.seq !== seq) return;
+              const res = await highlightCode(c.code, c.lang, ghPalette.batTheme).catch(() => null);
+              if (res && this.seq === seq) cx.notify();
+            }
+          });
+        }
+
+        // Fetch GitHub avatars in background (cached locally).
+        const avList = [...avatarUrls].filter((u) => !this.avatars.has(u));
+        if (avList.length) {
+          cx.spawn(async (cx) => {
+            await Promise.all(avList.map(async (u) => {
+              const rel = await fetchAvatar(u).catch(() => null);
+              if (rel && this.seq === seq) {
+                this.avatars.set(u, rel);
+                cx.notify();
+              }
+            }));
+          });
+        }
 
         // Download & prepare media with concurrency limit of 4 so images/posters pop in progressively.
         const queue = [...allMedia.values()];
@@ -370,7 +572,6 @@ export default class GhView extends View {
               if (this.seq !== seq) return;
               this.media.set(item.url, { status: "ready", data });
               cx.notify();
-              // Silently pre-encode clips (<= 60s) in the background so Play starts immediately without auto-looping.
               if (data.kind === "video" && data.duration > 0 && data.duration <= 60 && !data.clipRel) {
                 this.startVideoClip(item.url, data, seq, cx, false);
               }
@@ -512,8 +713,8 @@ export default class GhView extends View {
   collectReadyImages() {
     const out = [];
     const seen = new Set();
-    const visit = (parsed) => {
-      for (const b of parsed?.blocks ?? []) {
+    const visitBlocks = (blocks) => {
+      for (const b of blocks ?? []) {
         if (b.type === "media") {
           for (const item of b.items ?? []) {
             if (seen.has(item.url)) continue;
@@ -537,18 +738,22 @@ export default class GhView extends View {
               }
             });
           }
+        } else if (b.type === "details" || b.type === "blockquote") {
+          visitBlocks(b.blocks);
+        } else if (b.type === "list") {
+          for (const li of b.items ?? []) visitBlocks(li.children);
         }
       }
     };
-    visit(this.bodyParsed);
+    visitBlocks(this.bodyParsed?.blocks);
     for (const t of this.timeline) {
-      if (t.parsed) visit(t.parsed);
+      if (t.parsed) visitBlocks(t.parsed.blocks);
       if (t.kind === "review") {
         for (const th of t.threads ?? []) {
-          for (const c of th.comments ?? []) visit(c.parsed);
+          for (const c of th.comments ?? []) visitBlocks(c.parsed?.blocks);
         }
       } else if (t.kind === "thread") {
-        for (const c of t.comments ?? []) visit(c.parsed);
+        for (const c of t.comments ?? []) visitBlocks(c.parsed?.blocks);
       }
     }
     return out;
@@ -559,7 +764,6 @@ export default class GhView extends View {
     if (!chosen.length) return;
     const gallery = this.collectReadyImages();
     const seen = new Set(gallery.map((g) => g.url || g.relPath));
-    // Ensure cross-tab picked image is also present in the gallery strip.
     for (const c of chosen) {
       const k = c.url || c.relPath;
       if (!seen.has(k)) {
@@ -597,7 +801,6 @@ export default class GhView extends View {
       this.openLightbox([picked, entry]);
       return;
     }
-    // Plain click: if a 1st compare image was staged via Alt+Click, complete the pair.
     if (picked && picked.url !== entry.url) {
       ghCompare.pick = null;
       cx.notify();
@@ -611,22 +814,66 @@ export default class GhView extends View {
     this.openLightbox([entry]);
   }
 
-  renderMediaItem(item, maxWidth, idPrefix, t, cx, headerLabel = "") {
+  renderAvatar(author, avatarUrl, gh, size = 34) {
+    const rel = avatarUrl ? this.avatars.get(avatarUrl) : null;
+    const initial = String(author || "?").charAt(0).toUpperCase();
+    const r = Math.round(size / 2);
+    if (rel) {
+      const inner = Math.max(8, size - 2);
+      return div().flex_none().size(size).rounded(r).overflow_hidden()
+        .border_1().border_color(gh.borderMuted).bg(gh.surface)
+        .flex().items_center().justify_center()
+        .child(image(rel).size(inner).rounded(Math.round(inner / 2)).flex_none());
+    }
+    return div().flex_none().size(size).rounded(r).flex().items_center().justify_center()
+      .border_1().border_color(gh.border).bg(gh.raised)
+      .text_size(Math.round(size * 0.42)).font_semibold().text_color(gh.fgMuted)
+      .child(initial);
+  }
+
+  renderReactions(reactions, url, idPrefix, gh) {
+    const active = [];
+    if (reactions) {
+      for (const [key, emoji] of REACTION_MAP) {
+        const count = Number(reactions[key] || 0);
+        if (count > 0) active.push({ key, emoji, count });
+      }
+    }
+    return h_flex().flex_none().pt(4).gap(6).flex_wrap().items_center()
+      .child(
+        div().id(`${idPrefix}-rx-add`).size(26).rounded(13).flex().items_center().justify_center()
+          .bg(gh.surface).border_1().border_color(gh.border)
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .tooltip("React on GitHub")
+          .on_click(() => openUrl(url))
+          .child(svg(ICON.smiley).size(14).text_color(gh.fgMuted))
+      )
+      .children(active.map((r) =>
+        h_flex().id(`${idPrefix}-rx-${r.key}`).h(26).px(9).gap(5).items_center().rounded(13)
+          .bg(gh.surface).border_1().border_color(gh.border)
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .on_click(() => openUrl(url))
+          .child(div().text_size(12.5).child(r.emoji))
+          .child(div().text_size(11.5).font_medium().text_color(gh.fgMuted).child(String(r.count)))
+      ));
+  }
+
+  renderMediaItem(item, maxWidth, idPrefix, gh, cx, headerLabel = "") {
     const entry = this.media.get(item.url);
     const wCap = Math.max(160, Math.floor(maxWidth));
 
     if (!entry || entry.status === "loading") {
-      return h_flex().id(`${idPrefix}-load`).w(Math.min(wCap, 420)).h(44).px(12).gap(8).items_center().rounded(8)
-        .bg(t.raised).border_1().border_color(t.border).text_size(11.5).text_color(t.dim)
+      return h_flex().id(`${idPrefix}-load`).w(Math.min(wCap, 420)).h(44).px(12).gap(8).items_center().rounded(6)
+        .bg(gh.surface).border_1().border_color(gh.border).text_size(12).text_color(gh.fgMuted)
         .child(`Loading ${item.hint === "video" ? "video" : "media"}${item.alt ? `: ${item.alt}` : "…"}`);
     }
 
     if (entry.status === "error") {
-      return h_flex().id(`${idPrefix}-err`).w_full().px(12).py(8).gap(8).items_center().rounded(8)
-        .bg(t.raised).border_1().border_color(t.border).text_size(11.5)
-        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`${item.alt || "Media"} (${entry.error})`))
-        .child(div().id(`${idPrefix}-ext`).flex_none().px(8).py(3).rounded(5).bg(t.background).border_1().border_color(t.border)
-          .text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+      return h_flex().id(`${idPrefix}-err`).w_full().px(12).py(8).gap(8).items_center().rounded(6)
+        .bg(gh.surface).border_1().border_color(gh.border).text_size(12)
+        .child(div().flex_1().min_w(0).truncate().text_color(gh.fgMuted).child(`${item.alt || "Media"} (${entry.error})`))
+        .child(div().id(`${idPrefix}-ext`).flex_none().px(8).py(3).rounded(6).bg(gh.raised).border_1().border_color(gh.border)
+          .text_color(gh.fg).cursor_pointer().hover((s) => s.bg(gh.hover))
           .on_click(() => openUrl(item.url)).child("Open in browser"));
     }
 
@@ -651,9 +898,9 @@ export default class GhView extends View {
           : "Click: full screen · Alt+Click: select for side-by-side full screen";
 
       return v_flex().id(`${idPrefix}-imgbox`).flex_none().gap(4).items_start()
-        .child(div().id(`${idPrefix}-img`).flex_none().relative().rounded(8).overflow_hidden().bg(t.chrome).cursor_pointer()
-          .when(isPicked, (el) => el.border_2().border_color(t.accent))
-          .when(!isPicked, (el) => el.border_1().border_color(t.border).hover((s) => s.border_color(t.accent)))
+        .child(div().id(`${idPrefix}-img`).flex_none().relative().rounded(6).overflow_hidden().bg(gh.surface).cursor_pointer()
+          .when(isPicked, (el) => el.border_2().border_color(gh.accent))
+          .when(!isPicked, (el) => el.border_1().border_color(gh.border).hover((s) => s.border_color(gh.accent)))
           .tooltip(tip)
           .on_mouse_down("left", (ev) => { this._imgDownAlt = Boolean(ev?.modifiers?.alt); })
           .on_click((ev, cx) => {
@@ -663,23 +910,23 @@ export default class GhView extends View {
           })
           .child(image(m.relPath).w(drawW).h(drawH).flex_none())
           .when(isPicked, (el) => el.child(
-            div().absolute().top(8).left(8).px(8).py(3).rounded(6).bg(t.accent)
-              .text_size(11).font_semibold().text_color(t.accent_foreground ?? "#ffffff")
+            div().absolute().top(8).left(8).px(8).py(3).rounded(6).bg(gh.accent)
+              .text_size(11).font_semibold().text_color(gh.accentFg)
               .child("1 · Compare")
           )))
-        .child(h_flex().gap(10).items_center().text_size(11).text_color(t.dim)
+        .child(h_flex().gap(10).items_center().text_size(11).text_color(gh.fgMuted)
           .when(Boolean(item.alt), (el) => el.child(div().truncate().child(item.alt)))
           .child(div().child(`${m.width}×${m.height}`))
           .child(div().id(`${idPrefix}-cmp`).cursor_pointer()
-            .text_color(isPicked ? t.accent : t.dim)
-            .hover((s) => s.text_color(t.foreground))
+            .text_color(isPicked ? gh.link : gh.fgMuted)
+            .hover((s) => s.text_color(gh.fgStrong))
             .on_click((_e, cx) => this.handleImageClick(imgEntry, true, cx))
             .child(isPicked ? "Cancel compare" : hasOtherPick ? "Compare with #1" : "Compare (Alt+Click)"))
-          .child(div().id(`${idPrefix}-open`).cursor_pointer().hover((s) => s.text_color(t.foreground))
+          .child(div().id(`${idPrefix}-open`).cursor_pointer().hover((s) => s.text_color(gh.fgStrong))
             .on_click(() => exec("xdg-open", [m.absPath])).child("External")));
     }
 
-    // Video player card with play-once inline GPU animated-WebP playback, progress bar, Play/Pause/Replay, Loop toggle, Fullscreen/Compare + VLC
+    // Video player card
     const playing = this.playing.has(item.url) && Boolean(m.clipRel);
     const ended = !playing && this.ended.has(item.url);
     const isLoop = this.looping.has(item.url);
@@ -709,26 +956,24 @@ export default class GhView extends View {
     const isPicked = Boolean(picked && picked.url === item.url);
     const hasOtherPick = Boolean(picked && picked.url !== item.url);
 
-    const btn = (id, label, primary, onClick) => div().id(id).flex_none().px(8).py(3).rounded(5).text_size(11).font_medium().border_1().cursor_pointer()
-      .border_color(primary ? t.solid : t.border).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)
-      .hover((s) => s.opacity(0.85)).on_click((_e, cx) => onClick(cx)).child(label);
+    const btn = (id, label, primary, onClick) => div().id(id).flex_none().px(8).py(3).rounded(6).text_size(11).font_medium().border_1().cursor_pointer()
+      .border_color(primary ? gh.openBg : gh.border).bg(primary ? gh.openBg : gh.raised).text_color(primary ? "#ffffff" : gh.fg)
+      .hover((s) => s.opacity(0.88)).on_click((_e, cx) => onClick(cx)).child(label);
 
-    return v_flex().id(`${idPrefix}-vidbox`).flex_none().w(drawW + 2).rounded(8).overflow_hidden()
-      .when(isPicked, (el) => el.border_2().border_color(t.accent))
-      .when(!isPicked, (el) => el.border_1().border_color(t.border))
-      .bg(t.chrome)
-      // Player header bar
-      .child(h_flex().px(10).py(6).gap(8).items_center().border_b(1).border_color(t.border).bg(t.raised)
-        .child(div().flex_none().px(5).py(1).rounded(4).bg(`${t.accent}26`).text_size(9.5).font_semibold().text_color(t.accent).child("VIDEO"))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(vidLabel))
-        .when(m.width > 0 && m.height > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${m.width}×${m.height}`)))
-        .when(converting && !wantPlay, (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child("buffering…"))))
-      // Video stage
-      .child(div().id(`${idPrefix}-stage`).flex_none().relative().w(drawW).h(drawH).bg(t.background).cursor_pointer()
+    return v_flex().id(`${idPrefix}-vidbox`).flex_none().w(drawW + 2).rounded(6).overflow_hidden()
+      .when(isPicked, (el) => el.border_2().border_color(gh.accent))
+      .when(!isPicked, (el) => el.border_1().border_color(gh.border))
+      .bg(gh.surface)
+      .child(h_flex().px(10).py(6).gap(8).items_center().border_b(1).border_color(gh.border).bg(gh.surface)
+        .child(div().flex_none().px(5).py(1).rounded(4).bg(gh.branchBg).text_size(9.5).font_semibold().text_color(gh.branchFg).child("VIDEO"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(gh.fgStrong).child(vidLabel))
+        .when(m.width > 0 && m.height > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(gh.fgMuted).child(`${m.width}×${m.height}`)))
+        .when(converting && !wantPlay, (el) => el.child(div().flex_none().text_size(10).text_color(gh.fgMuted).child("buffering…"))))
+      .child(div().id(`${idPrefix}-stage`).flex_none().relative().w(drawW).h(drawH).bg("#010409").cursor_pointer()
         .tooltip(playing ? "Click to stop" : ended ? "Click to replay" : "Click to play inline")
         .on_click((_e, cx) => this.toggleVideo(item.url, m, cx))
         .when(Boolean(visualRel), (el) => el.child(image(visualRel).w(drawW).h(drawH).flex_none()))
-        .when(!visualRel, (el) => el.flex().items_center().justify_center().text_size(12).text_color(t.dim).child("Video ready — click Play or Open in VLC"))
+        .when(!visualRel, (el) => el.flex().items_center().justify_center().text_size(12).text_color(gh.fgMuted).child("Video ready — click Play or Open in VLC"))
         .when(!playing, (el) => el.child(
           div().absolute().inset_0().flex().items_center().justify_center().bg("#00000044")
             .child(div().px(14).py(7).rounded(20).bg("#000000cc").border_1().border_color("#ffffff33")
@@ -736,15 +981,13 @@ export default class GhView extends View {
               .child(converting && wantPlay ? "Preparing playback…" : ended ? "↺  Replay" : "▶  Play"))
         ))
         .when(isPicked, (el) => el.child(
-          div().absolute().top(8).left(8).px(8).py(3).rounded(6).bg(t.accent)
-            .text_size(11).font_semibold().text_color(t.accent_foreground ?? "#ffffff")
+          div().absolute().top(8).left(8).px(8).py(3).rounded(6).bg(gh.accent)
+            .text_size(11).font_semibold().text_color(gh.accentFg)
             .child("1 · Compare")
         )))
-      // Playback progress track
-      .child(div().flex_none().w(drawW).h(4).bg(t.background)
-        .when(progressW > 0, (el) => el.child(div().w(progressW).h(4).bg(t.accent))))
-      // Player controls bar
-      .child(h_flex().px(10).py(7).gap(6).items_center().border_t(1).border_color(t.border).bg(t.chrome)
+      .child(div().flex_none().w(drawW).h(4).bg(gh.canvas)
+        .when(progressW > 0, (el) => el.child(div().w(progressW).h(4).bg(gh.accent))))
+      .child(h_flex().px(10).py(7).gap(6).items_center().border_t(1).border_color(gh.border).bg(gh.surface)
         .child(btn(`${idPrefix}-play`, converting && wantPlay ? "Preparing…" : playing ? "⏹ Stop" : ended ? "↺ Replay" : "▶ Play", !playing, (cx) => this.toggleVideo(item.url, m, cx)))
         .when(playing, (el) => el.child(btn(`${idPrefix}-rst`, "↺", false, (cx) => this.restartVideo(item.url, m, cx))))
         .child(btn(`${idPrefix}-loop`, isLoop ? "Loop: ON" : "Loop", isLoop, (cx) => {
@@ -752,59 +995,122 @@ export default class GhView extends View {
           else this.looping.add(item.url);
           cx.notify();
         }))
-        .when(m.duration > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.muted).child(
+        .when(m.duration > 0, (el) => el.child(div().flex_none().text_size(11).text_color(gh.fgMuted).child(
           playing || ended
             ? `${fmtDur(elapsedSec)} / ${fmtDur(clipDur)}${m.duration > 60 ? ` (${fmtDur(m.duration)} total)` : ""}`
             : `0:00 / ${fmtDur(clipDur)}${m.duration > 60 ? ` (${fmtDur(m.duration)} total)` : ""}`
         )))
-        .when(m.hasAudio, (el) => el.child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("audio in VLC")))
+        .when(m.hasAudio, (el) => el.child(div().flex_none().px(5).py(1).rounded(4).bg(gh.raised).text_size(10).text_color(gh.fgMuted).child("audio in VLC")))
         .child(div().flex_1())
         .when(Boolean(vidLightboxEntry), (el) => el
           .child(btn(`${idPrefix}-cmp`, isPicked ? "Cancel" : hasOtherPick ? "Compare #1" : "Compare", false, (cx) => this.handleImageClick(vidLightboxEntry, true, cx)))
           .child(btn(`${idPrefix}-fs`, "⤢", false, () => this.openLightbox([vidLightboxEntry]))))
         .child(btn(`${idPrefix}-vlc`, "VLC", false, () => exec("vlc", [m.absPath])))
         .child(btn(`${idPrefix}-web`, "Browser", false, () => openUrl(item.url))))
-      .when(Boolean(m.clipError), (el) => el.child(div().px(10).pb(6).text_size(11).text_color(t.blocked).child(m.clipError)));
+      .when(Boolean(m.clipError), (el) => el.child(div().px(10).pb(6).text_size(11).text_color(gh.delFg).child(m.clipError)));
   }
 
-  renderBlocks(parsed, contentW, scopeId, t, cx) {
-    const blocks = parsed?.blocks ?? [];
-    if (!blocks.length) return [div().text_size(12.5).text_color(t.dim).child("No description provided.")];
+  makeLinkCtx(parsed) {
+    const state = this.pr?.state || (this.issue?.state || "open").toUpperCase();
+    return {
+      repoName: this.p?.repoName || "",
+      number: this.p?.number || null,
+      title: this.issue?.title || this.p?.title || "",
+      state,
+      isDraft: Boolean(this.pr?.isDraft),
+      htmlLinks: parsed?.htmlLinks || new Map(),
+    };
+  }
 
-    return blocks.map((b, idx) => {
-      if (b.type === "md") {
-        return div().id(`${scopeId}-md-${idx}`).flex_none().w_full().text_size(13.5).text_color(t.foreground).child(
-          TextView.markdown(`${scopeId}-tv-${idx}`, b.text)
-            .selectable(true)
-            .on_link_click((url) => openUrl(url))
-        );
-      }
-      if (b.type === "media") {
-        return v_flex().id(`${scopeId}-m-${idx}`).flex_none().w_full().gap(10).children(
-          b.items.map((item, j) => this.renderMediaItem(item, contentW, `${scopeId}-m-${idx}-${j}`, t, cx))
-        );
-      }
-      if (b.type === "media_grid") {
+  renderBlocks(parsed, contentW, scopeId, gh, cx) {
+    const blocks = parsed?.blocks ?? [];
+    if (!blocks.length) return [div().text_size(13.5).italic().text_color(gh.fgMuted).child("No description provided.")];
+    const mono = settings().font_family ?? "JetBrains Mono";
+    const ctx = this.makeLinkCtx(parsed);
+
+    return renderMarkdownBlocks(blocks, {
+      gh,
+      mono,
+      contentW,
+      scopeId,
+      ctx,
+      openUrl,
+      openDetails: this.openDetails,
+      toggleDetails: (detKey, defOpen, cx2, innerBlocks) => this.toggleDetails(detKey, defOpen, cx2, innerBlocks),
+      expandedCode: this.expandedCode,
+      toggleExpandCode: (codeId, cx2) => {
+        if (this.expandedCode.has(codeId)) this.expandedCode.delete(codeId);
+        else this.expandedCode.add(codeId);
+        cx2.notify();
+      },
+      copiedKey: this.copiedKey,
+      onCopyCode: (key, code, cx2) => this.copyWithFeedback(key, code, cx2),
+      requestHighlight: null,
+      renderMediaBlock: (b, idx, id) =>
+        v_flex().id(id).flex_none().w_full().gap(10).children(
+          b.items.map((item, j) => this.renderMediaItem(item, contentW, `${id}-m${j}`, gh, cx))
+        ),
+      renderMediaGridBlock: (b, idx, id) => {
         const cols = Math.max(b.headers.length, ...b.rows.map((r) => r.length), 1);
         const cellW = Math.max(160, Math.floor((contentW - 24 - (cols - 1) * 12) / cols));
-        return v_flex().id(`${scopeId}-g-${idx}`).flex_none().w_full().rounded(8).border_1().border_color(t.border).overflow_hidden().bg(t.chrome)
-          .child(h_flex().w_full().px(10).py(6).gap(12).border_b(1).border_color(t.border).bg(t.raised)
-            .children(b.headers.map((h, ci) => div().id(`${scopeId}-gh-${idx}-${ci}`).flex_1().min_w(0).text_size(12).font_semibold().text_color(t.foreground).child(h))))
+        return v_flex().id(id).flex_none().w_full().rounded(6).border_1().border_color(gh.border).overflow_hidden().bg(gh.canvas)
+          .child(h_flex().w_full().px(12).py(7).gap(12).border_b(1).border_color(gh.border).bg(gh.surface)
+            .children(b.headers.map((h, ci) => div().id(`${id}-gh-${ci}`).flex_1().min_w(0).text_size(12.5).font_semibold().text_color(gh.fgStrong).child(h))))
           .children(b.rows.map((row, ri) =>
-            h_flex().id(`${scopeId}-gr-${idx}-${ri}`).w_full().p(10).gap(12).items_start()
-              .when(ri > 0, (el) => el.border_t(1).border_color(t.border))
+            h_flex().id(`${id}-gr-${ri}`).w_full().p(10).gap(12).items_start()
+              .when(ri > 0, (el) => el.border_t(1).border_color(gh.border))
               .children(row.map((cell, ci) =>
-                v_flex().id(`${scopeId}-gc-${idx}-${ri}-${ci}`).flex_1().min_w(0).gap(6)
-                  .children(cell.media.map((item, mi) => this.renderMediaItem(item, cellW, `${scopeId}-gc-${idx}-${ri}-${ci}-${mi}`, t, cx, b.headers?.[ci] ?? "")))
-                  .when(Boolean(cell.text), (el) => el.child(div().text_size(12).text_color(t.muted).child(cell.text)))
+                v_flex().id(`${id}-gc-${ri}-${ci}`).flex_1().min_w(0).gap(6)
+                  .children(cell.media.map((item, mi) => this.renderMediaItem(item, cellW, `${id}-gc-${ri}-${ci}-${mi}`, gh, cx, b.headers?.[ci] ?? "")))
+                  .when(Boolean(cell.text), (el) => el.child(
+                    renderInlineText(cell.text, { gh, mono, fontSize: 12.5, lineH: 1.45, baseColor: gh.fgMuted, ctx, openUrl, idBase: `${id}-gt-${ri}-${ci}` })
+                  ))
               ))
           ));
-      }
-      return div();
+      },
     });
   }
 
-  renderThreadCard(th, maxWidth, t, cx) {
+  renderCommentCard({ id, author, avatarUrl, badge, isAuthor, actionText = "commented", at, rawBody, parsed, reactions, url, headerExtra }, maxWidth, gh, cx, showAvatar = true) {
+    const cardW = showAvatar ? Math.max(300, maxWidth - 48) : maxWidth;
+    const copyId = `${id}-cpmd`;
+    const isCopied = this.copiedKey === copyId;
+
+    const card = v_flex().id(id).flex_1().min_w(0).rounded(6).border_1()
+      .border_color(isAuthor ? gh.authorBorder : gh.border).bg(gh.canvas).overflow_hidden()
+      // Card header bar (GitHub Primer comment header)
+      .child(h_flex().flex_none().px(16).py(9).gap(8).items_center()
+        .bg(isAuthor ? gh.authorHeaderBg : gh.surface)
+        .border_b(1).border_color(isAuthor ? gh.authorBorder : gh.border)
+        .text_size(13)
+        .when(!showAvatar, (el) => el.child(this.renderAvatar(author, avatarUrl, gh, 22)))
+        .child(div().font_semibold().text_color(gh.fgStrong).child(author || ""))
+        .when(Boolean(headerExtra), (el) => el.child(headerExtra))
+        .when(!headerExtra, (el) => el.child(div().text_color(gh.fgMuted).child(`${actionText} ${ago(at)}`)))
+        .child(div().flex_1())
+        .when(Boolean(badge), (el) => el.child(
+          div().px(8).py(1).rounded(12).border_1().border_color(isAuthor ? gh.authorBorder : gh.border)
+            .text_size(11).font_medium().text_color(gh.fgMuted).child(badge)
+        ))
+        .when(Boolean(rawBody), (el) => el.child(
+          div().id(copyId).size(24).rounded(5).flex().items_center().justify_center()
+            .cursor_pointer().hover((s) => s.bg(gh.hover))
+            .tooltip(isCopied ? "Markdown copied!" : "Copy markdown")
+            .on_click((_e, cx2) => this.copyWithFeedback(copyId, rawBody, cx2))
+            .child(svg(isCopied ? ICON.check : ICON.copy).size(13).text_color(isCopied ? gh.openIcon : gh.fgMuted))
+        )))
+      // Card body + reactions footer
+      .child(v_flex().flex_none().px(16).py(16).gap(12)
+        .children(this.renderBlocks(parsed, cardW - 32, id, gh, cx))
+        .child(this.renderReactions(reactions, url, id, gh)));
+
+    if (!showAvatar) return card;
+    return h_flex().id(`${id}-row`).flex_none().w_full().gap(14).items_start()
+      .child(div().pt(2).child(this.renderAvatar(author, avatarUrl, gh, 34)))
+      .child(card);
+  }
+
+  renderThreadCard(th, maxWidth, gh, cx) {
     const collapsed = this.collapsedThreads.has(th.id);
     const mono = settings().font_family ?? "JetBrains Mono";
     const loc = th.subjectType === "file"
@@ -813,135 +1119,158 @@ export default class GhView extends View {
         ? `:${th.startLine}–${th.line}`
         : th.line ? `:${th.line}` : "";
 
-    return v_flex().id(th.id).flex_none().w_full().rounded(10).border_1().border_color(t.border).bg(t.background).overflow_hidden()
-      // Collapsible file header (matches GitHub's review thread box)
-      .child(h_flex().id(`${th.id}-hdr`).flex_none().px(12).py(8).gap(8).items_center().bg(t.chrome)
-        .when(!collapsed, (el) => el.border_b(1).border_color(t.border))
-        .cursor_pointer().hover((s) => s.bg(t.hover))
+    return v_flex().id(th.id).flex_none().w_full().rounded(6).border_1().border_color(gh.border).bg(gh.canvas).overflow_hidden()
+      // Collapsible file header
+      .child(h_flex().id(`${th.id}-hdr`).flex_none().px(14).py(9).gap(8).items_center().bg(gh.surface)
+        .when(!collapsed, (el) => el.border_b(1).border_color(gh.border))
+        .cursor_pointer().hover((s) => s.bg(gh.hover))
         .on_click((_e, cx) => {
-          if (this.collapsedThreads.has(th.id)) this.collapsedThreads.delete(th.id);
-          else this.collapsedThreads.add(th.id);
+          if (this.collapsedThreads.has(th.id)) {
+            this.collapsedThreads.delete(th.id);
+            const ext = String(th.path || "").split(".").pop()?.toLowerCase() || "";
+            if (ext && th.hunk?.length) {
+              this.requestHighlight(th.hunk.map((r) => r.text).join("\n"), ext, gh.batTheme, cx);
+            }
+          } else {
+            this.collapsedThreads.add(th.id);
+          }
           cx.notify();
         })
-        .child(div().flex_none().w(12).text_size(11).text_color(t.dim).child(collapsed ? "▸" : "▾"))
-        .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(12).text_color(t.foreground).child(th.path || "File"))
-        .when(Boolean(loc), (el) => el.child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).font_family(mono).text_size(10.5).text_color(t.dim).child(loc)))
-        .when(th.isOutdated, (el) => el.child(div().flex_none().px(6).py(1).rounded(4).bg(`${t.working}26`).text_size(10).font_medium().text_color(t.working).child("Outdated")))
-        .when(th.isResolved, (el) => el.child(div().flex_none().px(6).py(1).rounded(4).bg(`${t.done}26`).text_size(10).font_medium().text_color(t.done).child("Resolved")))
-        .when(collapsed, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim)
+        .child(div().flex_none().w(12).text_size(11).text_color(gh.fgMuted).child(collapsed ? "▸" : "▾"))
+        .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(12).text_color(gh.fgStrong).child(th.path || "File"))
+        .when(Boolean(loc), (el) => el.child(div().flex_none().px(6).py(1).rounded(5).bg(gh.codeBg).font_family(mono).text_size(11).text_color(gh.fgMuted).child(loc)))
+        .when(th.isOutdated, (el) => el.child(div().flex_none().px(7).py(1).rounded(12).bg(gh.warnBg).border_1().border_color(`${gh.warnFg}66`).text_size(10.5).font_medium().text_color(gh.warnFg).child("Outdated")))
+        .when(th.isResolved, (el) => el.child(div().flex_none().px(7).py(1).rounded(12).bg(gh.addBg).border_1().border_color(`${gh.addFg}66`).text_size(10.5).font_medium().text_color(gh.addFg).child("Resolved")))
+        .when(collapsed, (el) => el.child(div().flex_none().text_size(11.5).text_color(gh.fgMuted)
           .child(`${th.comments.length} comment${th.comments.length === 1 ? "" : "s"}`))))
-      // Diff hunk snippet
-      .when(!collapsed && th.hunk.length > 0, (el) => el.child(
-        v_flex().flex_none().w_full().py(4).bg(t.chrome).border_b(1).border_color(t.border).font_family(mono).text_size(11.5)
-          .children(th.hunk.map((row, ri) => {
-            const isAdd = row.kind === "add";
-            const isDel = row.kind === "del";
-            return h_flex().id(`${th.id}-hk-${ri}`).w_full().px(10).py(1).gap(8).items_start()
-              .when(isAdd, (x) => x.bg(`${t.ansi2}1f`))
-              .when(isDel, (x) => x.bg(`${t.ansi1}1f`))
-              .child(div().flex_none().w(36).text_right().text_size(11).text_color(t.dim).child(row.num != null ? String(row.num) : ""))
-              .child(div().flex_none().w(10).text_color(isAdd ? t.done : isDel ? t.blocked : t.dim).child(row.sign))
-              .child(div().flex_1().min_w(0).text_color(isAdd || isDel ? t.foreground : t.muted).child(row.text || " "));
-          }))
-      ))
-      // Thread comments (root + replies stacked cleanly inside the card)
+      // Diff hunk snippet (with bat syntax highlighting matching GitHub!)
+      .when(!collapsed && th.hunk.length > 0, (el) => {
+        const ext = String(th.path || "").split(".").pop()?.toLowerCase() || "";
+        const hunkCode = th.hunk.map((r) => r.text).join("\n");
+        const hi = ext ? getCachedHighlight(hunkCode, ext, gh.batTheme) : null;
+        return el.child(
+          v_flex().flex_none().w_full().py(4).bg(gh.surface).border_b(1).border_color(gh.border).font_family(mono).text_size(12)
+            .children(th.hunk.map((row, ri) => {
+              const isAdd = row.kind === "add";
+              const isDel = row.kind === "del";
+              const spans = hi?.lines?.[ri];
+              const codeEl = spans?.length
+                ? h_flex().flex_1().min_w(0).overflow_hidden().items_center().children(
+                    spans.map((sp) => {
+                      let sEl = div().whitespace_nowrap().text_color(sp.color || (isAdd || isDel ? gh.fgStrong : gh.fgMuted));
+                      if (sp.bold) sEl = sEl.font_bold();
+                      if (sp.italic) sEl = sEl.italic();
+                      return sEl.child(sp.text);
+                    })
+                  )
+                : div().flex_1().min_w(0).text_color(isAdd || isDel ? gh.fgStrong : gh.fgMuted).child(row.text || " ");
+              return h_flex().id(`${th.id}-hk-${ri}`).w_full().px(10).py(1.5).gap(8).items_start()
+                .when(isAdd, (x) => x.bg(gh.addBg))
+                .when(isDel, (x) => x.bg(gh.delBg))
+                .child(div().flex_none().w(38).text_right().text_size(11).text_color(gh.fgSubtle).child(row.num != null ? String(row.num) : ""))
+                .child(div().flex_none().w(10).text_color(isAdd ? gh.addFg : isDel ? gh.delFg : gh.fgMuted).child(row.sign))
+                .child(codeEl);
+            }))
+        );
+      })
+      // Thread comments (GitHub-style avatar gutter with vertical connector line between replies!)
       .when(!collapsed, (el) => el.child(
-        v_flex().flex_none().w_full().children(th.comments.map((c, ci) =>
-          v_flex().id(c.id).flex_none().w_full().p(14).gap(8)
-            .when(ci > 0, (x) => x.border_t(1).border_color(t.border))
-            .child(h_flex().gap(8).items_center().text_size(12)
-              .child(div().font_semibold().text_color(t.foreground).child(c.author))
-              .when(Boolean(c.badge), (b) => b.child(div().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child(c.badge)))
-              .child(div().text_color(t.dim).child(ago(c.at))))
-            .when(c.parsed.blocks.length > 0, (b) => b.child(
-              v_flex().flex_none().gap(10).children(this.renderBlocks(c.parsed, maxWidth - 28, c.id, t, cx))
-            ))
-        ))
+        v_flex().flex_none().w_full().pt(14).pb(6).children(th.comments.map((c, ci) => {
+          const isLast = ci === th.comments.length - 1;
+          return h_flex().id(c.id).flex_none().w_full().px(16).gap(12).items_stretch()
+            .child(v_flex().flex_none().w(28).items_center()
+              .child(this.renderAvatar(c.author, c.avatarUrl, gh, 28))
+              .when(!isLast, (l) => l.child(
+                div().flex_1().w(2).my(4).bg(gh.borderMuted)
+              )))
+            .child(v_flex().flex_1().min_w(0).pb(isLast ? 10 : 18).gap(8)
+              .child(h_flex().w_full().h(28).gap(8).items_center().text_size(13)
+                .child(div().font_semibold().text_color(gh.fgStrong).child(c.author))
+                .child(div().text_size(12.5).text_color(gh.fgMuted).child(ago(c.at)))
+                .child(div().flex_1())
+                .when(Boolean(c.badge), (b) => b.child(
+                  div().px(8).py(1).rounded(12).border_1().border_color(gh.border)
+                    .text_size(11).font_medium().text_color(gh.fgMuted).child(c.badge)
+                )))
+              .when(c.parsed.blocks.length > 0, (b) => b.child(
+                v_flex().flex_none().gap(10).children(this.renderBlocks(c.parsed, maxWidth - 72, c.id, gh, cx))
+              ))
+              .child(this.renderReactions(c.reactions, c.url, c.id, gh)));
+        }))
       ));
   }
 
-  renderFilesTab(t, cx) {
+  renderFilesTab(gh, cx) {
     const files = this.pr?.files ?? [];
-    if (!files.length) return div().p(24).text_color(t.dim).child("No changed files");
+    if (!files.length) return div().p(24).text_color(gh.fgMuted).child("No changed files");
 
-    return v_flex().flex_none().w_full().max_w(980).gap(8).children(files.map((f, idx) => {
+    return v_flex().flex_none().w_full().max_w(1012).gap(10).children(files.map((f, idx) => {
       const open = this.openFiles.has(f.path);
       const diffLines = this.diffMap?.get(f.path) ?? null;
-      const badge = f.changeType === "ADDED" ? ["A", t.done] : f.changeType === "DELETED" ? ["D", t.blocked] : f.changeType === "RENAMED" ? ["R", t.accent] : ["M", t.working];
-      return v_flex().id(`prf-${idx}`).flex_none().w_full().rounded(8).border_1().border_color(t.border).bg(t.background).overflow_hidden()
-        .child(h_flex().id(`prfh-${idx}`).px(12).py(8).gap(8).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
+      const badge = f.changeType === "ADDED" ? ["A", gh.addFg]
+        : f.changeType === "DELETED" ? ["D", gh.delFg]
+        : f.changeType === "RENAMED" ? ["R", gh.link]
+        : ["M", gh.warnFg];
+      return v_flex().id(`prf-${idx}`).flex_none().w_full().rounded(6).border_1().border_color(gh.border).bg(gh.canvas).overflow_hidden()
+        .child(h_flex().id(`prfh-${idx}`).px(14).py(9).gap(8).items_center().bg(gh.surface).cursor_pointer().hover((s) => s.bg(gh.hover))
           .on_click((_e, cx) => {
             if (open) this.openFiles.delete(f.path);
             else { this.openFiles.add(f.path); this.loadDiff(cx); }
             cx.notify();
           })
+          .child(div().flex_none().w(12).text_size(11).text_color(gh.fgMuted).child(open ? "▾" : "▸"))
           .child(div().w(16).flex_none().text_size(11).font_semibold().text_color(badge[1]).child(badge[0]))
-          .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().child(f.path))
-          .when(f.additions > 0, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.done).child(`+${f.additions}`)))
-          .when(f.deletions > 0, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.blocked).child(`−${f.deletions}`)))
-          .child(div().flex_none().text_size(11).text_color(t.dim).child(open ? "hide" : "diff")))
+          .child(div().flex_1().min_w(0).truncate().font_family(settings().font_family ?? "JetBrains Mono").text_size(12.5).text_color(gh.fgStrong).child(f.path))
+          .when(f.additions > 0, (el) => el.child(div().flex_none().text_size(12).font_semibold().text_color(gh.addFg).child(`+${f.additions}`)))
+          .when(f.deletions > 0, (el) => el.child(div().flex_none().text_size(12).font_semibold().text_color(gh.delFg).child(`−${f.deletions}`))))
         .when(open, (el) => el.child(
-          v_flex().border_t(1).border_color(t.border).bg(t.chrome).py(4).font_family(settings().font_family ?? "JetBrains Mono").text_size(12)
-            .when(this.diffLoading && !diffLines, (d) => d.child(div().px(12).py(8).text_color(t.dim).child("Loading diff…")))
-            .when(!this.diffLoading && !diffLines, (d) => d.child(div().px(12).py(8).text_color(t.dim).child("No text diff available")))
+          v_flex().border_t(1).border_color(gh.border).bg(gh.canvas).py(4).font_family(settings().font_family ?? "JetBrains Mono").text_size(12)
+            .when(this.diffLoading && !diffLines, (d) => d.child(div().px(14).py(10).text_color(gh.fgMuted).child("Loading diff…")))
+            .when(!this.diffLoading && !diffLines, (d) => d.child(div().px(14).py(10).text_color(gh.fgMuted).child("No text diff available")))
             .when(Boolean(diffLines), (d) => d.children(diffLines.slice(0, 400).map((line, li) => {
               const isAdd = line.startsWith("+") && !line.startsWith("+++");
               const isDel = line.startsWith("-") && !line.startsWith("---");
               const isHunk = line.startsWith("@@");
-              return div().id(`dl-${idx}-${li}`).w_full().px(12).py(1)
-                .when(isAdd, (x) => x.bg(`${t.ansi2}1a`).text_color(t.foreground))
-                .when(isDel, (x) => x.bg(`${t.ansi1}1a`).text_color(t.foreground))
-                .when(isHunk, (x) => x.bg(t.raised).text_color(t.dim))
-                .when(!isAdd && !isDel && !isHunk, (x) => x.text_color(t.muted))
+              return div().id(`dl-${idx}-${li}`).w_full().px(14).py(1.5)
+                .when(isAdd, (x) => x.bg(gh.addBg).text_color(gh.fgStrong))
+                .when(isDel, (x) => x.bg(gh.delBg).text_color(gh.fgStrong))
+                .when(isHunk, (x) => x.bg(gh.branchBg).text_color(gh.branchFg))
+                .when(!isAdd && !isDel && !isHunk, (x) => x.text_color(gh.fgMuted))
                 .child(line || " ");
             })))
-            .when((diffLines?.length ?? 0) > 400, (d) => d.child(div().px(12).py(6).text_color(t.dim).child(`… ${diffLines.length - 400} more lines (open in browser for full diff)`)))
+            .when((diffLines?.length ?? 0) > 400, (d) => d.child(div().px(14).py(8).text_color(gh.fgMuted).child(`… ${diffLines.length - 400} more lines (open in browser for full diff)`)))
         ));
     }));
   }
 
   render(cx) {
     if (this.lightbox) return this.lightbox.render(cx);
-    const t = theme();
+    const gh = ghTheme(theme());
+    const mono = settings().font_family ?? "JetBrains Mono";
     const p = this.p;
     const isPr = p.kind === "pr" || Boolean(this.issue?.pull_request);
     const state = this.pr?.state || (this.issue?.state || "open").toUpperCase();
     const isDraft = Boolean(this.pr?.isDraft);
-    const stateBadge = isDraft ? ["DRAFT", t.dim]
-      : state === "MERGED" ? ["MERGED", t.ansi5 ?? t.accent]
-      : state === "CLOSED" ? ["CLOSED", t.blocked]
-      : ["OPEN", t.done];
 
-    const contentW = Math.min(Math.max(360, this.width - 68), 920);
+    const statePill = isPr
+      ? (isDraft ? { label: "Draft", bg: gh.draftBg, fg: gh.draftFg, icon: ICON.prDraft }
+        : state === "MERGED" ? { label: "Merged", bg: gh.mergedBg, fg: gh.mergedFg, icon: ICON.prMerged }
+        : state === "CLOSED" ? { label: "Closed", bg: gh.closedBg, fg: gh.closedFg, icon: ICON.prClosed }
+        : { label: "Open", bg: gh.openBg, fg: gh.openFg, icon: ICON.prOpen })
+      : (state === "CLOSED"
+        ? { label: "Closed", bg: gh.mergedBg, fg: gh.mergedFg, icon: ICON.issueClosed }
+        : { label: "Open", bg: gh.openBg, fg: gh.openFg, icon: ICON.issueOpen });
+
+    const maxPageW = 1012;
+    const contentW = Math.min(Math.max(360, this.width - 48), maxPageW);
+    const showAvatars = contentW >= 640;
     const title = this.issue?.title ?? p.title ?? `#${p.number ?? ""}`;
     const labels = this.issue?.labels ?? [];
     const checks = this.pr?.statusCheckRollup ?? [];
     const failedChecks = checks.filter((c) => ["FAILURE", "CANCELLED", "TIMED_OUT", "ERROR"].includes((c.conclusion || c.state || "").toUpperCase()));
     const pendingChecks = checks.filter((c) => (c.__typename === "CheckRun" && (c.status || "").toUpperCase() !== "COMPLETED") || (c.state || "").toUpperCase() === "PENDING");
-
-    const headerBtn = (id, label, onClick) => div().id(id).px(9).h(24).flex().items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
-      .cursor_pointer().hover((s) => s.bg(t.hover)).text_size(11.5).text_color(t.foreground).on_click((_e, cx) => onClick(cx)).child(label);
-
-    const tabBtn = (id, label) => {
-      const on = this.tab === id;
-      return div().id(`gtab-${id}`).px(10).h(24).flex().items_center().rounded(5).text_size(11.5).cursor_pointer()
-        .bg(on ? t.selected : t.background).text_color(on ? t.foreground : t.muted).when(on, (el) => el.font_medium())
-        .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => {
-          this.tab = id;
-          if (id === "files") this.loadDiff(cx);
-          cx.notify();
-        }).child(label);
-    };
-
-    const labelPill = (l, key) => {
-      const hex = l.color && /^[0-9a-f]{6}$/i.test(l.color) ? `#${l.color}` : null;
-      return div().id(key).px(7).py(1).rounded(9).text_size(10.5).font_medium()
-        .bg(hex ? `${hex}26` : t.raised).border_1().border_color(hex ? `${hex}66` : t.border).text_color(hex ?? t.muted)
-        .child(l.name);
-    };
-
-    const picked = ghCompare.pick;
+    const passedChecks = checks.length - failedChecks.length - pendingChecks.length;
+    const commitCount = Array.isArray(this.pr?.commits) ? this.pr.commits.length : 0;
 
     const convCount = this.timeline.reduce((n, item) => {
       if (item.kind === "review") return n + (item.parsed.blocks.length > 0 ? 1 : 0) + (item.threads ?? []).reduce((s, th) => s + th.comments.length, 0);
@@ -949,7 +1278,48 @@ export default class GhView extends View {
       return n + 1;
     }, 0);
 
-    return v_flex().id("gh-view").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+    const headerBtn = (id, label, onClick, iconPath = null) =>
+      h_flex().id(id).flex_none().px(10).h(28).gap(6).items_center().rounded(6)
+        .bg(gh.raised).border_1().border_color(gh.border)
+        .cursor_pointer().hover((s) => s.bg(gh.hover))
+        .text_size(12).font_medium().text_color(gh.fg)
+        .on_click((_e, cx2) => onClick(cx2))
+        .when(Boolean(iconPath), (el) => el.child(svg(iconPath).size(13).text_color(gh.fgMuted)))
+        .when(Boolean(label), (el) => el.child(label));
+
+    const navTab = (id, iconPath, label, count) => {
+      const on = this.tab === id;
+      return h_flex().id(`gtab-${id}`).h(38).px(12).gap(6).items_center().cursor_pointer()
+        .border_b(2).border_color(on ? gh.tabUnderline : "#00000000")
+        .hover((s) => s.bg(`${gh.hover}80`))
+        .on_click((_e, cx2) => {
+          this.tab = id;
+          if (id === "files") this.loadDiff(cx2);
+          cx2.notify();
+        })
+        .child(svg(iconPath).size(14).text_color(on ? gh.fgStrong : gh.fgMuted))
+        .child(div().text_size(13).text_color(on ? gh.fgStrong : gh.fgMuted).when(on, (el) => el.font_semibold()).child(label))
+        .when(count != null, (el) => el.child(
+          div().px(6).py(1).rounded(10).bg(gh.counterBg).text_size(11).font_medium().text_color(gh.fgMuted).child(String(count))
+        ));
+    };
+
+    const labelPill = (l, key) => {
+      const hex = l.color && /^[0-9a-f]{6}$/i.test(l.color) ? `#${l.color}` : null;
+      return div().id(key).px(8).py(1.5).rounded(12).text_size(11.5).font_medium()
+        .bg(hex ? `${hex}26` : gh.raised).border_1().border_color(hex ? `${hex}66` : gh.border).text_color(hex ?? gh.fgMuted)
+        .child(l.name);
+    };
+
+    const branchPill = (name) =>
+      div().flex_none().px(6).py(1).rounded(6).bg(gh.branchBg)
+        .font_family(mono).text_size(11.5).text_color(gh.branchFg).child(name);
+
+    const picked = ghCompare.pick;
+    const branchCopied = this.copiedKey === "hdr-branch";
+    const issueAuthor = this.issue?.user?.login ?? "";
+
+    return v_flex().id("gh-view").size_full().min_h(0).overflow_hidden().bg(gh.canvas).text_color(gh.fg).text_size(14)
       .track_focus(this.handle)
       .on_key_down((ev, cx) => {
         if (ev.key === "escape" && ghCompare.pick) {
@@ -962,79 +1332,151 @@ export default class GhView extends View {
         const next = Math.round(width / settings().zoom);
         if (Math.abs(next - this.width) > 4) { this.width = next; cx.notify(); }
       })
-      // Top header bar
-      .child(h_flex().h(40).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
-        .child(div().px(7).py(2).rounded(10).bg(`${stateBadge[1]}26`).border_1().border_color(`${stateBadge[1]}66`)
-          .text_size(10.5).font_semibold().text_color(stateBadge[1]).child(stateBadge[0]))
-        .child(div().font_semibold().text_size(13).child(`#${p.number ?? ""}`))
-        .child(div().text_size(12).text_color(t.dim).truncate().child(String(p.repoName ?? "")))
-        .when(isPr && Boolean(this.pr), (el) => el.child(h_flex().ml(8).gap(3)
-          .child(tabBtn("conversation", `Conversation${convCount ? ` (${convCount})` : ""}`))
-          .child(tabBtn("files", `Files (${this.pr.changedFiles ?? this.pr.files?.length ?? 0})`))))
-        .child(div().flex_1())
-        .when(Boolean(this.issue?.html_url || p.url), (el) => el.child(headerBtn("ghv-web", "Open in Browser", () => openUrl(this.issue?.html_url || p.url))))
-        .child(headerBtn("ghv-reload", "↻", (cx) => this.load(cx))))
-      // Main scrollable body
+      // -----------------------------------------------------------------------
+      // Sticky GitHub PR / Issue Header (matches Image 2 top bar!)
+      // -----------------------------------------------------------------------
+      .child(v_flex().flex_none().w_full().bg(gh.canvas).border_b(1).border_color(gh.borderMuted)
+        // Row 1: Solid state pill + Title #number + branch merge line + actions
+        .child(h_flex().w_full().px(18).py(10).gap(12).items_center()
+          // Solid green/purple/red state pill with Octicon
+          .child(h_flex().flex_none().px(12).h(30).gap(6).items_center().rounded(15).bg(statePill.bg)
+            .child(svg(statePill.icon).size(15).text_color(statePill.fg))
+            .child(div().text_size(13).font_semibold().text_color(statePill.fg).child(statePill.label)))
+          // Title + subline (PR merge summary or issue author)
+          .child(v_flex().flex_1().min_w(0).gap(3)
+            .child(h_flex().w_full().gap(6).items_baseline()
+              .child(div().min_w(0).truncate().text_size(14.5).font_semibold().text_color(gh.fgStrong).child(title))
+              .child(div().flex_none().text_size(14.5).text_color(gh.fgMuted).child(`#${p.number ?? ""}`)))
+            .child(h_flex().w_full().gap(6).items_center().flex_wrap().text_size(12).text_color(gh.fgMuted)
+              .when(checks.length > 0, (el) => el.child(
+                h_flex().id("ghv-hdr-chk").flex_none().gap(4).items_center().cursor_pointer()
+                  .text_color(failedChecks.length ? gh.delFg : pendingChecks.length ? gh.warnFg : gh.fgMuted)
+                  .on_click((_e, cx2) => { this.showChecks = !this.showChecks; cx2.notify(); })
+                  .child(div().child(failedChecks.length ? "✗" : pendingChecks.length ? "●" : "✓"))
+                  .child(div().child(`${passedChecks}/${checks.length}`))
+              ).child(div().text_color(gh.border).child("|")))
+              .when(Boolean(issueAuthor), (el) => el.child(
+                div().font_semibold().text_color(gh.fgMuted).underline().cursor_pointer()
+                  .hover((s) => s.text_color(gh.link))
+                  .on_click(() => openUrl(`https://github.com/${issueAuthor}`))
+                  .child(issueAuthor)
+              ))
+              .when(isPr && Boolean(this.pr?.headRefName), (el) => el
+                .child(div().child(
+                  state === "MERGED"
+                    ? `merged ${commitCount ? `${commitCount} commit${commitCount === 1 ? "" : "s"} ` : ""}into`
+                    : `wants to merge ${commitCount ? `${commitCount} commit${commitCount === 1 ? "" : "s"} ` : ""}into`
+                ))
+                .child(branchPill(this.pr.baseRefName))
+                .child(div().child("from"))
+                .child(branchPill(this.pr.headRefName))
+                .child(div().id("ghv-copy-branch").size(22).rounded(5).flex().items_center().justify_center()
+                  .cursor_pointer().hover((s) => s.bg(gh.hover))
+                  .tooltip(branchCopied ? "Branch copied!" : `Copy branch: ${this.pr.headRefName}`)
+                  .on_click((_e, cx2) => this.copyWithFeedback("hdr-branch", this.pr.headRefName, cx2))
+                  .child(svg(branchCopied ? ICON.check : ICON.copy).size(13).text_color(branchCopied ? gh.openIcon : gh.fgMuted))))
+              .when(!isPr && Boolean(this.issue), (el) => el
+                .child(div().child(`opened ${ago(this.issue.created_at)} · ${convCount} comment${convCount === 1 ? "" : "s"}`)))))
+          // Right controls
+          .child(h_flex().flex_none().gap(6).items_center()
+            .when(Boolean(this.issue?.html_url || p.url), (el) => el.child(
+              headerBtn("ghv-web", "Open in Browser", () => openUrl(this.issue?.html_url || p.url), ICON.external)
+            ))
+            .child(headerBtn("ghv-reload", "↻", (cx2) => this.load(cx2)))))
+        // Row 2: GitHub Navigation Tabs + Repo + Diff stat
+        .child(h_flex().w_full().px(18).gap(6).items_center().bg(gh.surface).border_t(1).border_color(gh.borderSubtle)
+          .when(isPr && Boolean(this.pr), (el) => el
+            .child(navTab("conversation", ICON.discussion, "Conversation", convCount))
+            .child(navTab("files", ICON.fileDiff, "Files changed", this.pr.changedFiles ?? this.pr.files?.length ?? 0)))
+          .when(!isPr || !this.pr, (el) => el
+            .child(div().py(8).text_size(12.5).text_color(gh.fgMuted).child(String(p.repoName ?? ""))))
+          .child(div().flex_1())
+          .when(isPr && Boolean(this.pr), (el) => el
+            .child(div().text_size(12).text_color(gh.fgMuted).mr(10).child(String(p.repoName ?? "")))
+            .child(h_flex().gap(6).text_size(12).font_semibold()
+              .child(div().text_color(gh.addFg).child(`+${fmtNum(this.pr.additions)}`))
+              .child(div().text_color(gh.delFg).child(`−${fmtNum(this.pr.deletions)}`))))))
+      // -----------------------------------------------------------------------
+      // Main Scrollable Body
+      // -----------------------------------------------------------------------
       .child(div().flex_1().min_h(0).w_full().overflow_hidden().child(
-        v_flex().id("gh-view-scroll").size_full().overflow_y_scrollbar().px(24).py(18).gap(16).items_center()
-        .when(this.loading && !this.issue, (el) => el.child(div().p(24).text_color(t.dim).child("Loading from GitHub…")))
-        .when(Boolean(this.error), (el) => el.child(div().p(14).w_full().max_w(980).rounded(8).bg(t.raised).border_1().border_color(t.blocked)
-          .text_color(t.blocked).child(`Couldn't load: ${this.error}`)))
+        v_flex().id(this.tab === "files" ? "gh-view-scroll-files" : "gh-view-scroll-conv")
+          .size_full().overflow_y_scrollbar()
+          .track_scroll(this.tab === "files" ? this.filesScroll : this.convScroll)
+          .px(24).py(20).gap(16).items_center()
+        .when(this.loading && !this.issue, (el) => el.child(div().p(24).text_color(gh.fgMuted).child("Loading from GitHub…")))
+        .when(Boolean(this.error), (el) => el.child(
+          div().p(14).w_full().max_w(maxPageW).rounded(6).bg(gh.delBg).border_1().border_color(gh.delFg)
+            .text_color(gh.delFg).child(`Couldn't load: ${this.error}`)
+        ))
         .when(Boolean(this.issue), (el) => el
-          // Title & metadata block
-          .child(v_flex().flex_none().w_full().max_w(980).gap(8)
-            .child(div().text_size(19).font_semibold().line_height(1.3).child(title))
-            .child(h_flex().gap(10).flex_wrap().items_center().text_size(12).text_color(t.muted)
-              .child(div().font_medium().text_color(t.foreground).child(this.issue.user?.login ?? ""))
-              .child(div().text_color(t.dim).child(`opened ${ago(this.issue.created_at)}`))
-              .when(Boolean(this.pr?.headRefName), (x) => x.child(div().px(6).py(1).rounded(5).bg(t.raised).text_size(11.5).text_color(t.foreground)
-                .child(`${this.pr.headRefName} → ${this.pr.baseRefName}`)))
-              .when(Boolean(this.pr), (x) => x.child(h_flex().gap(5).text_size(12)
-                .child(div().text_color(t.done).child(`+${this.pr.additions ?? 0}`))
-                .child(div().text_color(t.blocked).child(`−${this.pr.deletions ?? 0}`)))))
-            .when(labels.length > 0, (x) => x.child(h_flex().gap(5).flex_wrap().children(labels.map((l, i) => labelPill(l, `ghvl-${i}`))))))
+          // Full page title + labels header (when scrolled to top)
+          .child(v_flex().flex_none().w_full().max_w(maxPageW).gap(8).pb(12).border_b(1).border_color(gh.borderMuted)
+            .child(h_flex().w_full().gap(8).flex_wrap().items_baseline()
+              .child(div().text_size(24).font_semibold().line_height(1.25).text_color(gh.fgStrong).child(title))
+              .child(div().text_size(24).text_color(gh.fgMuted).child(`#${p.number ?? ""}`)))
+            .when(labels.length > 0, (x) => x.child(h_flex().gap(6).flex_wrap().children(labels.map((l, i) => labelPill(l, `ghvl-${i}`))))))
           // Conversation tab
           .when(this.tab === "conversation", (conv) => conv
+            .child(v_flex().flex_none().w_full().max_w(maxPageW).gap(0)
             // Issue / PR description card
-            .child(v_flex().flex_none().w_full().max_w(980).rounded(10).border_1().border_color(t.border).bg(t.background).overflow_hidden()
-              .child(h_flex().flex_none().px(14).py(8).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border).text_size(12)
-                .child(div().font_semibold().text_color(t.foreground).child(this.issue.user?.login ?? ""))
-                .child(div().text_color(t.dim).child(`commented ${ago(this.issue.created_at)}`)))
-              .child(v_flex().flex_none().p(16).gap(12).children(this.renderBlocks(this.bodyParsed, contentW - 32, "body", t, cx))))
+            .child(div().flex_none().w_full().child(
+              this.renderCommentCard({
+                id: "body",
+                author: issueAuthor,
+                avatarUrl: this.issue.user?.avatar_url || "",
+                badge: formatRoleBadge(this.issue.author_association, true),
+                isAuthor: true,
+                actionText: "commented",
+                at: this.issue.created_at,
+                rawBody: this.issue.body || "",
+                parsed: this.bodyParsed,
+                reactions: this.issue.reactions || null,
+                url: this.issue.html_url || p.url,
+              }, contentW, gh, cx, showAvatars)
+            ))
             // PR CI checks summary card
             .when(checks.length > 0, (ck) => ck.child(
-              v_flex().flex_none().w_full().max_w(980).rounded(10).border_1().border_color(t.border).bg(t.chrome).overflow_hidden()
-                .child(h_flex().id("ghv-checks-toggle").px(14).py(9).gap(8).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) => { this.showChecks = !this.showChecks; cx.notify(); })
-                  .child(div().size(8).rounded(4).bg(failedChecks.length ? t.blocked : pendingChecks.length ? t.working : t.done))
-                  .child(div().flex_1().text_size(12.5).font_medium().child(
-                    failedChecks.length ? `${failedChecks.length} of ${checks.length} checks failed`
-                      : pendingChecks.length ? `${pendingChecks.length} of ${checks.length} checks running`
-                      : `All ${checks.length} checks passed`
-                  ))
-                  .child(div().text_size(11).text_color(t.dim).child(this.showChecks ? "hide" : "show")))
-                .when(this.showChecks, (list) => list.child(v_flex().border_t(1).border_color(t.border).children(
-                  checks.map((c, ci) => {
-                    const res = (c.conclusion || c.state || "").toUpperCase();
-                    const bad = ["FAILURE", "CANCELLED", "TIMED_OUT", "ERROR"].includes(res);
-                    const pend = (c.__typename === "CheckRun" && (c.status || "").toUpperCase() !== "COMPLETED") || res === "PENDING";
-                    const url = c.detailsUrl || c.targetUrl;
-                    return h_flex().id(`chk-${ci}`).px(14).py(6).gap(8).items_center().text_size(12)
-                      .when(Boolean(url), (u) => u.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(() => openUrl(url)))
-                      .child(div().w(14).text_color(bad ? t.blocked : pend ? t.working : t.done).child(bad ? "✗" : pend ? "⋯" : "✓"))
-                      .child(div().flex_1().min_w(0).truncate().child(c.name || c.context || "check"))
-                      .child(div().text_size(11).text_color(t.dim).child((c.conclusion || c.status || c.state || "").toLowerCase()));
-                  })
-                )))
+              v_flex().flex_none().w_full()
+                .child(div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(16).child(div().w(2).h_full().bg(gh.borderMuted)))
+                .child(v_flex().flex_none().w_full().rounded(6).border_1().border_color(gh.border).bg(gh.canvas).overflow_hidden()
+                  .child(h_flex().id("ghv-checks-toggle").px(16).py(10).gap(10).items_center().bg(gh.surface).cursor_pointer().hover((s) => s.bg(gh.hover))
+                    .on_click((_e, cx2) => { this.showChecks = !this.showChecks; cx2.notify(); })
+                    .child(div().size(10).rounded(5).bg(failedChecks.length ? gh.delFg : pendingChecks.length ? gh.warnFg : gh.addFg))
+                    .child(div().flex_1().text_size(13).font_semibold().text_color(gh.fgStrong).child(
+                      failedChecks.length ? `${failedChecks.length} of ${checks.length} checks failed`
+                        : pendingChecks.length ? `${pendingChecks.length} of ${checks.length} checks running`
+                        : `All ${checks.length} checks have passed`
+                    ))
+                    .child(div().text_size(12).text_color(gh.link).child(this.showChecks ? "Hide all checks" : "Show all checks")))
+                  .when(this.showChecks, (list) => list.child(v_flex().border_t(1).border_color(gh.border).children(
+                    checks.map((c, ci) => {
+                      const res = (c.conclusion || c.state || "").toUpperCase();
+                      const bad = ["FAILURE", "CANCELLED", "TIMED_OUT", "ERROR"].includes(res);
+                      const pend = (c.__typename === "CheckRun" && (c.status || "").toUpperCase() !== "COMPLETED") || res === "PENDING";
+                      const url = c.detailsUrl || c.targetUrl;
+                      return h_flex().id(`chk-${ci}`).px(16).py(8).gap(10).items_center().text_size(12.5)
+                        .when(ci > 0, (x) => x.border_t(1).border_color(gh.borderSubtle))
+                        .when(Boolean(url), (u) => u.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => openUrl(url)))
+                        .child(div().w(14).font_bold().text_color(bad ? gh.delFg : pend ? gh.warnFg : gh.addFg).child(bad ? "✗" : pend ? "●" : "✓"))
+                        .child(div().flex_1().min_w(0).truncate().text_color(gh.fgStrong).child(c.name || c.context || "check"))
+                        .child(div().text_size(11.5).text_color(gh.fgMuted).child((c.conclusion || c.status || c.state || "").toLowerCase()));
+                    })
+                  ))))
             ))
             // Comments, Reviews, and nested Review Threads timeline
             .children(this.timeline.map((item) => {
+              const connector = div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(20)
+                .child(div().w(2).h_full().bg(gh.borderMuted));
               if (item.kind === "thread") {
-                return div().id(`${item.id}-wrap`).flex_none().w_full().max_w(980)
-                  .child(this.renderThreadCard(item, contentW, t, cx));
+                return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
+                  .child(connector)
+                  .child(div().w_full().when(showAvatars, (el) => el.pl(48))
+                    .child(this.renderThreadCard(item, showAvatars ? contentW - 48 : contentW, gh, cx)));
               }
               if (item.kind === "review") {
-                const revColor = item.state === "APPROVED" ? t.done : item.state === "CHANGES_REQUESTED" ? t.blocked : t.muted;
+                const revColor = item.state === "APPROVED" ? gh.addFg : item.state === "CHANGES_REQUESTED" ? gh.delFg : gh.fgMuted;
+                const revBg = item.state === "APPROVED" ? gh.addBg : item.state === "CHANGES_REQUESTED" ? gh.delBg : gh.raised;
                 const actionText = item.state === "APPROVED" ? "approved these changes"
                   : item.state === "CHANGES_REQUESTED" ? "requested changes"
                   : item.parsed.blocks.length > 0 ? "left a comment"
@@ -1042,67 +1484,81 @@ export default class GhView extends View {
                 const hasBody = item.parsed.blocks.length > 0;
                 const showReviewCard = hasBody || item.state !== "COMMENTED";
                 const threads = item.threads ?? [];
-                return v_flex().id(item.id).flex_none().w_full().max_w(980).gap(10)
-                  .when(showReviewCard, (el) => el.child(
-                    v_flex().flex_none().w_full().rounded(10).border_1().border_color(t.border).bg(t.background).overflow_hidden()
-                      .child(h_flex().px(14).py(8).gap(8).items_center().bg(t.chrome)
-                        .when(hasBody, (h) => h.border_b(1).border_color(t.border))
-                        .text_size(12)
-                        .child(div().font_semibold().text_color(t.foreground).child(item.author))
-                        .when(item.state !== "COMMENTED", (r) => r.child(div().px(6).py(1).rounded(4).bg(`${revColor}26`).text_size(10.5).font_semibold().text_color(revColor)
-                          .child(item.state.replace(/_/g, " ").toLowerCase())))
-                        .when(item.state === "COMMENTED", (r) => r.child(div().text_color(t.dim).child(actionText)))
-                        .child(div().text_color(t.dim).child(ago(item.at)))
-                        .child(div().flex_1()))
-                      .when(hasBody, (b) => b.child(
-                        v_flex().flex_none().p(14).gap(10).children(this.renderBlocks(item.parsed, contentW - 28, item.id, t, cx))
-                      ))
-                  ))
-                  .when(!showReviewCard && threads.length > 0, (el) => el.child(
-                    h_flex().flex_none().px(4).gap(6).items_center().text_size(12).text_color(t.dim)
-                      .child(div().font_semibold().text_color(t.foreground).child(item.author))
-                      .child(div().child("reviewed"))
-                      .child(div().child(ago(item.at)))
-                  ))
-                  .when(threads.length > 0, (el) => el.child(
-                    v_flex().flex_none().w_full().pl(16).ml(6).border_l(2).border_color(t.border).gap(10)
-                      .children(threads.map((th) => this.renderThreadCard(th, contentW - 24, t, cx)))
-                  ));
+                return v_flex().id(item.id).flex_none().w_full()
+                  .child(connector)
+                  .child(v_flex().flex_none().w_full().gap(10)
+                    .when(showReviewCard && hasBody, (el) => el.child(
+                      this.renderCommentCard({
+                        id: `${item.id}-card`,
+                        author: item.author,
+                        avatarUrl: item.avatarUrl,
+                        badge: item.badge,
+                        isAuthor: item.isAuthor,
+                        at: item.at,
+                        rawBody: item.rawBody,
+                        parsed: item.parsed,
+                        reactions: null,
+                        url: item.url,
+                        headerExtra: h_flex().gap(8).items_center()
+                          .when(item.state !== "COMMENTED", (r) => r.child(
+                            div().px(7).py(1).rounded(12).bg(revBg).border_1().border_color(`${revColor}66`)
+                              .text_size(11).font_semibold().text_color(revColor)
+                              .child(item.state.replace(/_/g, " ").toLowerCase())
+                          ))
+                          .when(item.state === "COMMENTED", (r) => r.child(div().text_color(gh.fgMuted).child(actionText)))
+                          .child(div().text_color(gh.fgMuted).child(ago(item.at))),
+                      }, contentW, gh, cx, showAvatars)
+                    ))
+                    .when(showReviewCard && !hasBody, (el) => el.child(
+                      h_flex().px(4).gap(8).items_center().text_size(13)
+                        .when(showAvatars, (x) => x.child(this.renderAvatar(item.author, item.avatarUrl, gh, 26)))
+                        .child(div().font_semibold().text_color(gh.fgStrong).child(item.author))
+                        .child(div().px(8).py(1).rounded(12).bg(revBg).border_1().border_color(`${revColor}66`)
+                          .text_size(11).font_semibold().text_color(revColor)
+                          .child(item.state.replace(/_/g, " ").toLowerCase()))
+                        .child(div().text_color(gh.fgMuted).child(ago(item.at)))
+                    ))
+                    .when(!showReviewCard && threads.length > 0, (el) => el.child(
+                      h_flex().flex_none().px(4).gap(8).items_center().text_size(12.5).text_color(gh.fgMuted)
+                        .child(this.renderAvatar(item.author, item.avatarUrl, gh, 24))
+                        .child(div().font_semibold().text_color(gh.fgStrong).child(item.author))
+                        .child(div().child("reviewed"))
+                        .child(div().child(ago(item.at)))
+                    ))
+                    .when(threads.length > 0, (el) => el.child(
+                      v_flex().flex_none().w_full().pl(showAvatars ? 48 : 16).gap(10)
+                        .child(v_flex().flex_none().w_full().pl(14).border_l(2).border_color(gh.borderMuted).gap(10)
+                          .children(threads.map((th) => this.renderThreadCard(th, contentW - (showAvatars ? 64 : 32), gh, cx))))
+                    )));
               }
-              return v_flex().id(item.id).flex_none().w_full().max_w(980).rounded(10).border_1().border_color(t.border).bg(t.background).overflow_hidden()
-                .child(h_flex().px(14).py(8).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border).text_size(12)
-                  .child(div().font_semibold().text_color(t.foreground).child(item.author))
-                  .when(Boolean(item.badge), (b) => b.child(div().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child(item.badge)))
-                  .child(div().text_color(t.dim).child(ago(item.at)))
-                  .child(div().flex_1()))
-                .when(item.parsed.blocks.length > 0, (b) => b.child(
-                  v_flex().flex_none().p(14).gap(10).children(this.renderBlocks(item.parsed, contentW - 28, item.id, t, cx))
-                ));
-            })))
+              return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
+                .child(connector)
+                .child(this.renderCommentCard(item, contentW, gh, cx, showAvatars));
+            }))))
           // Files Changed tab
-          .when(this.tab === "files", (f) => f.child(this.renderFilesTab(t, cx))))))
+          .when(this.tab === "files", (f) => f.child(this.renderFilesTab(gh, cx))))))
       // Bottom compare status bar when 1st image has been Alt+Clicked
       .when(Boolean(picked), (el) => el.child(
         h_flex().id("ghv-compare-bar").h(44).flex_none().w_full().px(16).gap(10).items_center()
-          .bg(t.chrome).border_t(1).border_color(t.accent)
+          .bg(gh.surface).border_t(1).border_color(gh.accent)
           .when(Boolean(picked.relPath), (b) => b.child(
-            div().flex_none().w(36).h(26).rounded(4).overflow_hidden().border_1().border_color(t.accent).bg("#000000")
+            div().flex_none().w(36).h(26).rounded(4).overflow_hidden().border_1().border_color(gh.accent).bg("#000000")
               .child(image(picked.relPath).w(36).h(26).flex_none())
           ))
-          .child(div().flex_none().px(7).py(2).rounded(5).bg(t.accent)
-            .text_size(10.5).font_semibold().text_color(t.accent_foreground ?? "#ffffff")
+          .child(div().flex_none().px(7).py(2).rounded(5).bg(gh.accent)
+            .text_size(10.5).font_semibold().text_color(gh.accentFg)
             .child("1 / 2"))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground)
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(gh.fgStrong)
             .child(`${picked.label ? `"${picked.label}" selected — ` : ""}Click (or Alt+Click) a 2nd image to open side-by-side full screen`))
-          .child(headerBtn("ghv-cmp-solo", "Open solo", (cx) => {
+          .child(headerBtn("ghv-cmp-solo", "Open solo", (cx2) => {
             const p0 = ghCompare.pick;
             ghCompare.pick = null;
-            cx.notify();
+            cx2.notify();
             if (p0) this.openLightbox([p0]);
           }))
-          .child(headerBtn("ghv-cmp-cancel", "Cancel (Esc)", (cx) => {
+          .child(headerBtn("ghv-cmp-cancel", "Cancel (Esc)", (cx2) => {
             ghCompare.pick = null;
-            cx.notify();
+            cx2.notify();
           }))
       ));
   }
