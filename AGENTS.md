@@ -34,10 +34,10 @@ modules/                   every *.nix is a flake-parts module
 │   ├── drivers/           host-opt-in
 │   ├── home/              shell + desktop
 │   │   ├── cli/
-│   │   ├── hyprland/
 │   │   ├── noctalia/
 │   │   ├── terminal/
-│   │   └── tmux/
+│   │   ├── tmux/
+│   │   └── umbriel/
 │   └── desktop.nix        composes features
 ├── features/              named apps/tools
 └── hosts/<name>/          per-host config
@@ -48,7 +48,7 @@ Three layers:
 | Layer | Path | Deferred module | Meaning |
 |-------|------|-----------------|---------|
 | Machine commons | `modules/system/<x>/` (incl. much of `core/` and `home/` shell tools) → `flake.modules.nixos.base` | Always on for hosts that include `base` |
-| Desktop / CLI stack | `modules/system/` (incl. `home/hyprland`, `home/terminal`, …) → **named** module | Opt-in via `desktop`; OS/session or shell plumbing |
+| Desktop / CLI stack | `modules/system/` (incl. `home/umbriel`, `home/terminal`, …) → **named** module | Opt-in via `desktop`; OS/session or shell plumbing |
 | Apps / tools | `modules/features/<x>/` → **named** module | User-facing programs composed by `desktop` |
 
 Named modules under `system/` do **not** become `base` — path is for humans; composition is via `desktop`. Files under `core/` / `home/` may target `base` or named modules.
@@ -63,7 +63,7 @@ Named modules under `system/` do **not** become `base` — path is for humans; c
 ## How modules merge
 
 System commons under `modules/system/` contribute to `flake.modules.nixos.base`. Desktop
-stack and apps contribute to **named** deferred modules (`hyprland`, `gaming`, …).
+stack and apps contribute to **named** deferred modules (`umbriel`, `gaming`, …).
 `modules/system/desktop.nix` composes those names; hosts opt in by listing `base`,
 `desktop`, `nvidia`, etc. in `nixosSystem`.
 
@@ -140,13 +140,11 @@ Set per-machine values on the **host** deferred module via `options.host.*`
 (defined in `modules/system/host.nix` on `base`). Shared modules read
 `config.host` — never pass host values through `specialArgs`.
 
-- `host.monitors` — list of outputs (mode, position, primary, defaultWorkspace).
-  Consumed by Hyprland Lua and SDDM `xrandr` setup. Empty = auto layout / no SDDM override.
+- `host.monitors` — list of outputs (mode, position, primary, defaultWorkspace, workspaces).
+  Consumed by Umbriel and `noctalia-greeter` layout. Empty = auto layout.
 - `host.locale` / `host.timeZone` — i18n and timezone (defaults: `en_US.UTF-8`, `America/Sao_Paulo`).
-- `host.apps` — default `terminal`, `fileManager`, `browser`, `menu` for Hyprland binds.
-- `host.hyprland.fragments` — named Lua pieces assembled in fixed order into the wrapped config
-  (`monitors`, `look`, `input`, `binds`, `rules`).
-- `host.hyprland.extraLua` — shells (e.g. noctalia) append Lua after the fragments.
+- `host.apps` — default `terminal`, `fileManager`, `browser`, `menu` for compositor binds.
+- `host.umbriel.settings` — Umbriel `config.toml` attrset merged across modules (`binds`, `look`, `monitors`, and shell integrations like `noctalia`).
 
 ### App / shell config (Nix-native first + Hjem for `$HOME` files)
 
@@ -174,16 +172,16 @@ deferred NixOS module.
 
 ### Binary caches (Cachix)
 
-`modules/system/core/cachix.nix` sets `nix.settings` substituters (hyprland,
-nix-community, noctalia). The same keys live in `flake.nix` `nixConfig` so flake
+`modules/system/core/cachix.nix` sets `nix.settings` substituters (nix-community,
+noctalia). The same keys live in `flake.nix` `nixConfig` so flake
 evaluation can hit them too. Accept flake config on first rebuild if prompted.
 
-### Hyprland config
+### Umbriel config
 
-`modules/system/home/hyprland/` assembles `hyprland.lua` from `host.hyprland.fragments`
-(plus `extraLua`) via `pkgs.writeText` and wraps the Hyprland package with `--config`
-pointing at that store path. Do not copy configs into `~/.config/hypr` via activation
-scripts. Monitor layout and default apps come from `config.host`.
+`modules/system/home/umbriel/` merges `host.umbriel.settings` across modules
+(`monitors`, `look`, `binds`, and shell injections like `noctalia/umbriel.nix`) and
+writes `~/.config/umbriel/config.toml` via Umbriel's `hjem` module. Monitor layout
+and default apps come from `config.host`.
 
 ### Audio
 
@@ -204,7 +202,7 @@ is needed.
   `nixos/nix-configuration.nix`). Paths are free-form; only the feature they express matters.
 - **Put host-specific stacks in named modules** (`nvidia` under `system/drivers/`), not in
   `base`.
-- **Desktop plumbing lives under `system/`** (incl. `home/hyprland`, portals, keyring, fonts, …)
+- **Desktop plumbing lives under `system/`** (incl. `home/umbriel`, portals, keyring, fonts, …)
   even when the deferred module is named and composed by `desktop`. Apps stay under `features/`.
 - **Asset paths use `self`, never `../`.** Reference media as `"${self}/assets/..."` from the
   flake-parts module so moves under `modules/` cannot break paths.

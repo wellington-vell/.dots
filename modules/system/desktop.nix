@@ -6,7 +6,7 @@
   flake.modules.nixos.desktop = {
     imports = with config.flake.modules.nixos; [
       # Desktop / CLI stack (modules/system/)
-      hyprland
+      umbriel
       greeter
       portal
       keyring

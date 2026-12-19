@@ -18,6 +18,9 @@
   # No `follows`: overriding nixpkgs misses noctalia.cachix.org for Luciole.
   inputs.luciole.url = "github:noctalia-dev/luciole/cachix";
   inputs.noctalia-greeter.url = "github:noctalia-dev/noctalia-greeter/cachix";
+  # Umbriel compositor; `cachix` branch = last commit with binaries on
+  # noctalia.cachix.org. No `follows` (store paths must match the cache).
+  inputs.umbriel.url = "github:noctalia-dev/umbriel/cachix";
   inputs.identity = {
     url = "path:/home/well/.secrets";
     flake = false;
@@ -25,12 +28,10 @@
 
   nixConfig = {
     extra-substituters = [
-      "https://hyprland.cachix.org"
       "https://nix-community.cachix.org"
       "https://noctalia.cachix.org"
     ];
     extra-trusted-public-keys = [
-      "hyprland.cachix.org-1:a7pgxzMz7+chwVL3/pzj6jIBMioiJM7ypFP8PwtkuGc="
       "nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs="
       "noctalia.cachix.org-1:pCOR47nnMEo5thcxNDtzWpOxNFQsBRglJzxWPp3dkU4="
     ];

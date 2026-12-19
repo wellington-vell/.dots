@@ -2,15 +2,12 @@
   flake.modules.nixos.portal =
     { pkgs, ... }:
     {
-      # Browser / Electron screen sharing (Hyprland portal is pulled in by
-      # programs.hyprland; keep GTK portal for file/app choosers).
+      # Browser / Electron screen sharing (Umbriel's portal and
+      # umbriel-portals.conf are provided by programs.umbriel; keep GTK portal
+      # for fallback file/app choosers).
       xdg.portal = {
         enable = true;
         extraPortals = [ pkgs.xdg-desktop-portal-gtk ];
-        config.common.default = [
-          "hyprland"
-          "gtk"
-        ];
       };
     };
 }

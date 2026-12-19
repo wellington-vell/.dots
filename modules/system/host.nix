@@ -12,8 +12,7 @@
             type = lib.types.str;
             default = "preferred";
             description = ''
-              Resolution for Hyprland. "preferred" lets Hyprland pick the mode.
-              When not "preferred", Hyprland uses the same string as mode.
+              Resolution for Umbriel. "preferred" lets Umbriel pick the preferred mode.
             '';
           };
           position = lib.mkOption {
@@ -24,12 +23,12 @@
           scale = lib.mkOption {
             type = lib.types.str;
             default = "auto";
-            description = "Hyprland scale factor (e.g. auto, 1).";
+            description = "Output scale factor (e.g. auto, 1).";
           };
           primary = lib.mkOption {
             type = lib.types.bool;
             default = false;
-            description = "Mark as primary (Hyprland / greeter layout).";
+            description = "Mark as primary (Umbriel / greeter layout).";
           };
           defaultWorkspace = lib.mkOption {
             type = lib.types.nullOr lib.types.ints.positive;
@@ -49,7 +48,7 @@
         monitors = lib.mkOption {
           type = lib.types.listOf monitorType;
           default = [ ];
-          description = "Per-host monitor layout for Hyprland and the greeter. Empty = auto.";
+          description = "Per-host monitor layout for Umbriel and the greeter. Empty = auto.";
         };
 
         dotsPath = lib.mkOption {
@@ -73,22 +72,22 @@
           terminal = lib.mkOption {
             type = lib.types.str;
             default = "ghostty";
-            description = "Default terminal command for Hyprland binds.";
+            description = "Default terminal command for compositor binds.";
           };
           fileManager = lib.mkOption {
             type = lib.types.str;
             default = "luciole";
-            description = "Default file manager for Hyprland binds.";
+            description = "Default file manager for compositor binds.";
           };
           browser = lib.mkOption {
             type = lib.types.str;
             default = "firefox";
-            description = "Default browser for Hyprland binds.";
+            description = "Default browser for compositor binds.";
           };
           menu = lib.mkOption {
-            type = lib.types.str;
-            default = "hyprlauncher";
-            description = "Default app launcher for Hyprland binds.";
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Optional app launcher command for compositor binds.";
           };
         };
       };

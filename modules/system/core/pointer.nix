@@ -9,7 +9,6 @@
       cursorPackage = pkgs.bibata-cursors;
       theme = "Bibata-Modern-Classic";
       size = 20;
-      hyprctl = lib.getExe' pkgs.hyprland "hyprctl";
       gsettings = lib.getExe' pkgs.glib "gsettings";
 
       defaultIndexTheme = pkgs.writeText "cursor-default-index.theme" ''
@@ -35,7 +34,6 @@
       environment.sessionVariables = {
         XCURSOR_THEME = theme;
         XCURSOR_SIZE = toString size;
-        HYPRCURSOR_SIZE = toString size;
       };
 
       # Per-user default theme (first on XCURSOR_PATH).
@@ -56,16 +54,6 @@
           case "$uid" in
             *[!0-9]* | "") continue ;;
           esac
-
-          if [ -d "$runtime/hypr" ]; then
-            for instance in "$runtime"/hypr/*; do
-              [ -d "$instance" ] || continue
-              sig=''${instance##*/}
-              ${pkgs.util-linux}/bin/runuser -u "#$uid" -- \
-                env XDG_RUNTIME_DIR="$runtime" HYPRLAND_INSTANCE_SIGNATURE="$sig" \
-                ${hyprctl} setcursor "$theme" "$size" >/dev/null || true
-            done
-          fi
 
           if [ -S "$runtime/bus" ]; then
             ${pkgs.util-linux}/bin/runuser -u "#$uid" -- \

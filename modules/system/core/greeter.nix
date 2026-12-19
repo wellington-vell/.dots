@@ -18,11 +18,11 @@
     {
       imports = [ inputs.noctalia-greeter.nixosModules.default ];
 
-      # Wayland greetd session; Hyprland does not need an X11 display manager.
+      # Wayland greetd session; Umbriel does not need an X11 display manager.
       services.xserver.enable = false;
 
-      # Smooth greeter -> Hyprland handoff: keep tty1 blank while the greeter
-      # compositor exits and Hyprland takes over the display. Without this the
+      # Smooth greeter -> Umbriel handoff: keep tty1 blank while the greeter
+      # compositor exits and Umbriel takes over the display. Without this the
       # VT briefly shows kernel/systemd messages, greeter logs and a cursor.
       boot.consoleLogLevel = 3;
       boot.initrd.verbose = false;
@@ -52,7 +52,7 @@
         enable = true;
         passwordless-sync-users = lib.attrNames (lib.filterAttrs (_: u: u.isNormalUser) config.users.users);
         settings = {
-          session.default = "Hyprland";
+          session.default = "Umbriel";
           user.default = "well";
           appearance = {
             # Wallpaper comes from Noctalia's greeter sync (shell.nix auto_sync)

@@ -61,37 +61,14 @@
       ];
 
       # After templates rewrite theme files, nudge running apps to pick them up.
-      # Keep this fast: no full hyprctl reload, no duplicate Ghostty reload.
+      # Umbriel watches ~/.config/umbriel/noctalia.toml directly and Ghostty is
+      # reloaded by its builtin apply.sh; Neovim needs a SIGUSR1 nudge.
       noctaliaOnColorsChanged = pkgs.writeShellApplication {
         name = "noctalia-on-colors-changed";
-        runtimeInputs = [
-          pkgs.hyprland
-          pkgs.procps
-          pkgs.coreutils
-        ];
+        runtimeInputs = [ pkgs.procps ];
         text = ''
-          # Ensure hyprctl can reach the compositor when hooks inherit a thin env.
-          if [ -z "''${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
-            runtime="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-            for d in "$runtime"/hypr/*/; do
-              [ -d "$d" ] || continue
-              HYPRLAND_INSTANCE_SIGNATURE="$(basename "$d")"
-              export HYPRLAND_INSTANCE_SIGNATURE
-              break
-            done
-          fi
-
-          # Hyprland Lua mode rejects `keyword`; re-run noctalia.lua's apply_theme.
-          noctalia_lua="$HOME/.config/hypr/noctalia.lua"
-          if [ -f "$noctalia_lua" ]; then
-            hyprctl eval "local m = dofile([[$noctalia_lua]]); if type(m) == [[table]] and type(m.apply_theme) == [[function]] then m.apply_theme() end" \
-              >/dev/null 2>&1 || true
-          fi
-
           # LazyVim / neovim: community apply.sh also signals; nudge again after writes.
           pkill -SIGUSR1 -x nvim >/dev/null 2>&1 || true
-
-          # Ghostty reload is handled by the builtin ghostty apply.sh; do not duplicate.
         '';
       };
 
@@ -138,7 +115,7 @@
             "gtk3"
             "gtk4"
             "ghostty"
-            "hyprland"
+            "umbriel"
             "kcolorscheme"
             "qt"
             "starship"
@@ -152,8 +129,8 @@
           ];
         };
 
-        # Builtin ghostty apply.sh reloads the terminal; hyprland/neovim
-        # need the colors_changed hook below for live updates.
+        # Builtin ghostty apply.sh reloads the terminal and Umbriel watches
+        # noctalia.toml directly; neovim needs the colors_changed hook below.
         # Stable /etc path so rebuilds update the script without a Noctalia restart
         # (store-absolute paths stay frozen in the long-lived daemon env).
         hooks.colors_changed = [ "/etc/noctalia/on-colors-changed" ];
@@ -222,14 +199,7 @@
         ];
       };
 
-      # Minimal placeholders so first login before a template resolve is safe.
-      hyprNoctaliaSeed = pkgs.writeText "noctalia.lua" ''
-        -- Seeded until Noctalia's hyprland template overwrites this file.
-        return {
-          apply_theme = function() end,
-        }
-      '';
-
+      # Minimal placeholder so first login before a template resolve is safe.
       ghosttyThemeSeed = pkgs.writeText "ghostty-noctalia-theme" ''
         # Seeded until Noctalia's ghostty template overwrites this file.
         background = #1a1b26
@@ -316,7 +286,7 @@
       ];
 
       # Writable theme targets — Noctalia's apply hooks overwrite these at runtime.
-      # Do not manage gtk.css / qt colors / noctalia.lua via hjem.
+      # Do not manage gtk.css / qt colors / noctalia.toml via hjem.
       system.activationScripts.noctaliaTheming = lib.stringAfter [ "users" ] (
         lib.concatMapStrings (
           home:
@@ -324,18 +294,8 @@
             h = lib.escapeShellArg home;
           in
           ''
-            mkdir -p ${h}/.config/hypr \
-                     ${h}/.config/ghostty/themes \
+            mkdir -p ${h}/.config/ghostty/themes \
                      ${h}/.config/qt6ct/colors
-
-            # Store --config is authoritative; a leftover local hyprland.lua makes
-            # Noctalia's apply.sh prefer lua-mode patching of a dead file.
-            rm -f ${h}/.config/hypr/hyprland.lua
-
-            if [ ! -e ${h}/.config/hypr/noctalia.lua ]; then
-              cp ${hyprNoctaliaSeed} ${h}/.config/hypr/noctalia.lua
-              chmod u+w ${h}/.config/hypr/noctalia.lua
-            fi
 
             if [ ! -e ${h}/.config/ghostty/themes/noctalia ]; then
               cp ${ghosttyThemeSeed} ${h}/.config/ghostty/themes/noctalia
@@ -348,7 +308,6 @@
                    ${h}/.vscode/extensions/noctalia.noctaliatheme-*-universal
 
             chown -R --reference=${h} \
-              ${h}/.config/hypr \
               ${h}/.config/ghostty \
               ${h}/.config/qt6ct \
               2>/dev/null || true
@@ -358,9 +317,9 @@
 
       # Relaunch Noctalia when its package or config changed, so a rebuild applies
       # without a manual restart. Activation runs as root with a minimal PATH (no
-      # hyprctl/pkill), so use store paths, and borrow the Hyprland session from the
-      # running Noctalia's environment. Starting the new store path directly avoids
-      # resolving `noctalia` through a not-yet-switched /run/current-system.
+      # umbriel/pkill), so use store paths, and borrow the compositor session from
+      # the running Noctalia's environment. Starting the new store path directly
+      # avoids resolving `noctalia` through a not-yet-switched /run/current-system.
       system.activationScripts.noctaliaRelaunch = lib.stringAfter [ "noctaliaTheming" "users" ] ''
         stamp=/run/noctalia-generation
         want=${lib.escapeShellArg "${noctaliaWrapped} ${configHome}"}
@@ -371,7 +330,7 @@
             if [ -z "$user" ]; then
               user="$(stat -c %U "/proc/$pid" 2>/dev/null)" || user=""
               sessionEnv="$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null \
-                | grep -E '^(XDG_RUNTIME_DIR|HYPRLAND_INSTANCE_SIGNATURE|WAYLAND_DISPLAY)=')" || sessionEnv=""
+                | grep -E '^(XDG_RUNTIME_DIR|UMBRIEL_SOCKET|WAYLAND_DISPLAY)=')" || sessionEnv=""
             fi
             kill "$pid" 2>/dev/null || true
           done
@@ -381,11 +340,11 @@
           done
           ${pkgs.procps}/bin/pkill -9 -f '[.]noctalia-wrapped' || true
 
-          if [ -n "$user" ] && [ -n "$sessionEnv" ]; then
+          if [ -n "$user" ] && printf '%s\n' "$sessionEnv" | grep -q '^UMBRIEL_SOCKET='; then
             # shellcheck disable=SC2086
             runuser -u "$user" -- env $sessionEnv \
-              ${config.programs.hyprland.package}/bin/hyprctl dispatch \
-              'hl.dsp.exec_cmd("${noctaliaRelaunch}")' >/dev/null 2>&1 || true
+              ${config.programs.umbriel.package}/bin/umbriel msg spawn \
+              ${noctaliaRelaunch} >/dev/null 2>&1 || true
           fi
           echo "$want" >"$stamp"
         fi

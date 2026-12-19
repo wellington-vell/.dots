@@ -1,13 +1,12 @@
 [
   {
-    "section": "Hyprland",
+    "section": "Umbriel",
     "glyph": "layout-dashboard",
     "items": [
       { "keys": "SUPER + K", "label": "Show this helper", "details": "Toggles this keybinds panel (Noctalia plugin wellington-vell/keybinds)." },
       { "keys": "SUPER + Return", "label": "Terminal with tmux", "details": "Launches the host terminal (Ghostty) running a tmux session." },
       { "keys": "SUPER + SHIFT + Return", "label": "Open terminal (no tmux)", "details": "Launches the host terminal (Ghostty) directly without tmux (SUPER + ALT + Return also works)." },
       { "keys": "SUPER + Space", "label": "App launcher", "details": "Toggles the Noctalia launcher panel." },
-      { "keys": "SUPER + R", "label": "Run menu", "details": "Opens the host menu app (host.apps.menu)." },
       { "keys": "SUPER + E", "label": "File manager", "details": "Opens the host file manager." },
       { "keys": "SUPER + SHIFT + B", "label": "Open browser", "details": "Launches the host browser." },
       { "keys": "SUPER + SHIFT + N", "label": "Open Neovim", "details": "Opens LazyVim in a new terminal." },
@@ -20,8 +19,7 @@
       { "keys": "SUPER + ,", "label": "Settings / swap left", "details": "Dwindle layout: toggles Noctalia settings. Scrolling layout: swaps the column to the left." },
       { "keys": "ALT + Tab", "label": "Window switcher", "details": "Opens the Noctalia window switcher." },
       { "keys": "SUPER + T", "label": "Toggle floating", "details": "Toggles floating for the focused window." },
-      { "keys": "SUPER + O", "label": "Float and pin", "details": "Toggles floating and pins the window so it follows you across workspaces." },
-      { "keys": "SUPER + P", "label": "Pseudo tile", "details": "Toggles pseudotiling (keeps the window's own size inside its tile)." },
+      { "keys": "SUPER + O", "label": "Pin window", "details": "Pins the window so it follows you across workspaces." },
       { "keys": "SUPER + J", "label": "Toggle split", "details": "Flips the dwindle split direction." },
       { "keys": "SUPER + L", "label": "Switch layout", "details": "Toggles between the dwindle and scrolling layouts." },
       { "keys": "SUPER + F", "label": "Fullscreen", "details": "Real fullscreen for the focused window." },
@@ -39,7 +37,7 @@
       { "keys": "SHIFT + Print", "label": "Fullscreen screenshot", "details": "Captures the whole screen (hover to pick a monitor)." },
       { "keys": "SUPER + Print", "label": "Color picker", "details": "Runs hyprpicker and copies the picked color; press again to cancel." },
       { "keys": "SUPER + SHIFT + R", "label": "Toggle recording", "details": "Starts/stops the screen recorder; the saved toast can open the video or show it in its folder." },
-      { "keys": "SUPER + M", "label": "Exit Hyprland", "details": "Runs hyprshutdown if available, otherwise exits the compositor." }
+      { "keys": "SUPER + M", "label": "Exit Umbriel", "details": "Exits the Umbriel session (session-quit)." }
     ]
   },
   {
