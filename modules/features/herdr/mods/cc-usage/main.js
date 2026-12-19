@@ -22,8 +22,10 @@ function resets(at) {
   return `resets on ${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()]} ${time}`;
 }
 
-const DAY_MS = 24 * 60 * 60_000;
-const WEEK_MS = 7 * DAY_MS;
+const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
+const WEEK_HOURS = 7 * 24;
+const WEEK_MS = WEEK_HOURS * HOUR_MS;
 
 const isRemaining = (agentKey, w) => w?.mode === "remaining" || agentKey === "antigravity";
 const isWeekly = (w) => w?.window === "weekly" || /\bweekly\b/i.test(w?.label ?? "");
@@ -41,20 +43,21 @@ function windowUsed(agentKey, w) {
   return 0;
 }
 
-// For weekly windows with resetsAt, divide 100% across the 7 days of the quota cycle:
-// Day 1 => 14.3% budget, Day 2 => 28.6%, ..., Day 7 => 100%.
+// For weekly windows with resetsAt, divide 100% across the 168 hours of the quota cycle:
+// Hour 1 => 0.6% budget, Hour 2 => 1.2%, ..., Hour 168 => 100%.
 function weeklyPace(agentKey, w) {
   if (!isWeekly(w) || !w?.resetsAt) return null;
   const remainingMs = Math.max(0, w.resetsAt - Date.now());
   const elapsedMs = Math.max(0, WEEK_MS - remainingMs);
+  const hour = Math.max(1, Math.min(WEEK_HOURS, Math.floor(elapsedMs / HOUR_MS) + 1));
   const day = Math.max(1, Math.min(7, Math.floor(elapsedMs / DAY_MS) + 1));
-  const budgetUsed = (day / 7) * 100;
+  const budgetUsed = (hour / WEEK_HOURS) * 100;
   const used = windowUsed(agentKey, w);
   const mode = isRemaining(agentKey, w) ? "remaining" : "used";
   const over = used > budgetUsed || used >= 95;
   const warn = !over && used >= budgetUsed * 0.85;
   const markerPct = mode === "remaining" ? 100 - budgetUsed : budgetUsed;
-  return { day, budgetUsed, used, mode, over, warn, markerPct };
+  return { hour, day, budgetUsed, used, mode, over, warn, markerPct };
 }
 
 const isHiddenWindow = (agentKey, w) =>
@@ -117,8 +120,8 @@ export default class Usage extends View {
         const color = pace.over ? t.blocked : pace.warn ? t.working : t.done;
         const alert = pace.over || pace.warn;
         const tip = mode === "remaining"
-          ? `Day ${pace.day}/7 · daily target: ≥${Math.round(100 - pace.budgetUsed)}% remaining (${Math.round(pct)}% remaining)`
-          : `Day ${pace.day}/7 · daily target: ≤${Math.round(pace.budgetUsed)}% used (${Math.round(pct)}% used)`;
+          ? `Hour ${pace.hour}/${WEEK_HOURS} (Day ${pace.day}/7) · hourly target: ≥${Math.round(100 - pace.budgetUsed)}% remaining (${Math.round(pct)}% remaining)`
+          : `Hour ${pace.hour}/${WEEK_HOURS} (Day ${pace.day}/7) · hourly target: ≤${Math.round(pace.budgetUsed)}% used (${Math.round(pct)}% used)`;
         return { pct, mode, color, alert, pace, tip };
       }
       const color = mode === "remaining"
@@ -158,9 +161,9 @@ export default class Usage extends View {
 
     const bar = (agentKey, w, key) => {
       const st = statusFor(agentKey, w);
-      const showMarker = Boolean(st.pace && st.pace.day < 7);
+      const showMarker = Boolean(st.pace && st.pace.hour < WEEK_HOURS);
       const resetLine = w.resetsAt
-        ? (st.pace ? `${resets(w.resetsAt)} · d${st.pace.day}/7 (${st.mode === "remaining" ? `≥${Math.round(100 - st.pace.budgetUsed)}%` : `≤${Math.round(st.pace.budgetUsed)}%`})` : resets(w.resetsAt))
+        ? (st.pace ? `${resets(w.resetsAt)} · h${st.pace.hour}/${WEEK_HOURS} (${st.mode === "remaining" ? `≥${Math.round(100 - st.pace.budgetUsed)}%` : `≤${Math.round(st.pace.budgetUsed)}%`})` : resets(w.resetsAt))
         : "";
       return v_flex().id(key).h(w.resetsAt ? ROW : ROW_SHORT).flex_none().justify_center().gap(4)
         .when(Boolean(st.tip), (el) => el.tooltip(st.tip))

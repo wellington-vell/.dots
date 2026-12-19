@@ -1,9 +1,9 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, nextCommand } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
 
 // Side panels: cc-rail draws their buttons and sends clicks here.
-const PANELS = ["inbox", "github", "linear", "files", "changes"];
+const PANELS = ["inbox", "github", "linear", "files", "search", "changes"];
 const GAP = 3, MORE = 44;
 // When tabs don't fit, the ones that need you leave the bar last: then finished, working, idle.
 const KEEP = { blocked: 0, done: 1, working: 2 };
@@ -26,7 +26,17 @@ function issueOf(tabId, issues, allPanes) {
 function togglePanel(id) {
   const root = layout(), panel = find(root, "panel"), body = find(root, "panel-body");
   if (panel && !panel.hidden && body?.active === id) run("layout.hide", { id: "panel" });
-  else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
+  else {
+    run("layout.select", { stack: "panel-body", child: id });
+    run("layout.show", { id: "panel" });
+    if (id === "search") setShared("cc.search.focus", Date.now());
+  }
+}
+
+function openSearchPanel() {
+  run("layout.select", { stack: "panel-body", child: "search" });
+  run("layout.show", { id: "panel" });
+  setShared("cc.search.focus", Date.now());
 }
 
 export default class Tabs extends View {
@@ -38,7 +48,9 @@ export default class Tabs extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (PANELS.includes(c)) togglePanel(c);
+        if (c === "search-open") openSearchPanel();
+        else if (c === "quick-open") openOverlay({ mod: "quick-open", kind: "dialog", width: 580, height: 420 });
+        else if (PANELS.includes(c)) togglePanel(c);
         cx.notify();
       }
     });

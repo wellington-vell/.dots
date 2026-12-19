@@ -192,6 +192,13 @@
                           }
                         },
                         {
+                          "id": "search",
+                          "type": "block",
+                          "content": {
+                            "mod": "search-material"
+                          }
+                        },
+                        {
                           "id": "changes",
                           "type": "block",
                           "content": {

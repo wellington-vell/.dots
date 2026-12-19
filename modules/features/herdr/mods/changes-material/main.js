@@ -3,7 +3,14 @@
 // and opening diffs/commits in new Herdr tabs via viewer-material.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, HoverCard } from "gpui-base";
-import { spaces, panes, focused, exec, watchFolder, theme, window, props, run } from "herdr";
+import { spaces, panes, focused, exec, watchFolder, theme, window, props, run, shared, setShared } from "herdr";
+
+function publishChanges(contextKey, root, count) {
+  const prev = shared("cc.changes");
+  if (prev?.key !== contextKey || prev?.count !== count) {
+    setShared("cc.changes", { key: contextKey, root, count });
+  }
+}
 import { isLightTheme, fileIcon } from "./icons.js";
 
 const spaceCwd = globalThis[Symbol.for("herdr.spaceCwd.v1")] ??= new Map();
@@ -399,6 +406,7 @@ export default class Changes extends View {
         if (top.code !== 0) {
           this.root = null; this.branch = null; this.upstream = null; this.headHash = null; this.staged = []; this.unstaged = [];
           this.error = "Not a git repository";
+          publishChanges(context.key, null, 0);
           return;
         }
         const root = top.stdout.trim();
@@ -435,6 +443,7 @@ export default class Changes extends View {
         this.unstaged = unstaged.slice(0, 1000);
         this.limited = staged.length > 1000 || unstaged.length > 1000;
         this.error = null;
+        publishChanges(context.key, root, staged.length + unstaged.length);
 
         for (const sec of ["graph", "branches", "remotes", "stashes"]) {
           if (!this.collapsed[sec]) await this.loadSection(sec, context);
@@ -526,6 +535,19 @@ export default class Changes extends View {
       cx.notify();
     });
     cx.notify();
+  }
+
+  openFileTab(f) {
+    if (!this.root || !f?.path) return;
+    const space = spaces().find((s) => s.active);
+    const name = f.path.split("/").pop();
+    const tabKey = `${space?.id ?? ""}:file:${this.root}:${f.path}`;
+    openViewerTab(name, tabKey, {
+      kind: "file",
+      root: this.root,
+      path: f.path,
+      on: this.on,
+    });
   }
 
   openDiffTab(f) {
@@ -658,22 +680,45 @@ export default class Changes extends View {
         .child(div().flex_none().max_w(200).truncate().text_size(12.5).text_color(f.status === "D" ? t.dim : t.foreground).child(String(name ?? "")))
         .when(Boolean(dir), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(dir))))
       .when(isHovered, (el) => el.child(
-        div()
-          .id(`act-${rowKey}`)
-          .size(18)
-          .flex()
+        h_flex()
+          .flex_none()
+          .gap(2)
           .items_center()
-          .justify_center()
-          .rounded(4)
-          .hover((s) => s.bg(t.raised))
-          .tooltip(f.staged ? "Unstage changes" : "Stage changes")
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => {
-            cx.stop_propagation();
-            if (f.staged) this.unstageFile(f.path, cx);
-            else this.stageFile(f.path, cx);
-          })
-          .child(svg(`mods/workspace-chrome/${f.staged ? "minus" : "plus"}.svg`).size(11).text_color(t.muted))
+          .when(f.status !== "D", (g) => g.child(
+            div()
+              .id(`open-${rowKey}`)
+              .size(18)
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(4)
+              .hover((s) => s.bg(t.raised))
+              .tooltip("Open file")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.openFileTab(f);
+              })
+              .child(svg("mods/workspace-chrome/file-text.svg").size(12).text_color(t.muted))
+          ))
+          .child(
+            div()
+              .id(`act-${rowKey}`)
+              .size(18)
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(4)
+              .hover((s) => s.bg(t.raised))
+              .tooltip(f.staged ? "Unstage changes" : "Stage changes")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                if (f.staged) this.unstageFile(f.path, cx);
+                else this.stageFile(f.path, cx);
+              })
+              .child(svg(`mods/workspace-chrome/${f.staged ? "minus" : "plus"}.svg`).size(11).text_color(t.muted))
+          )
       ))
       .child(div().w(14).flex_none().text_right().text_size(11).font_semibold().text_color(statusColor(f.status, t)).child(String(f.status ?? "")));
   }

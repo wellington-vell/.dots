@@ -66,6 +66,7 @@
               lib.makeBinPath [
                 herdrCore
                 pkgs.bat
+                pkgs.ripgrep
               ]
             } \
             --set-default HERDR_APP_NO_UPDATE 1 \
@@ -118,6 +119,8 @@
         "files-material"
         "changes-material"
         "viewer-material"
+        "search-material"
+        "quick-open"
       ];
 
       materialIconFiles = lib.listToAttrs (
@@ -144,6 +147,10 @@
             // (copyTree "herdr-app/mods" ./mods)
             // materialIconFiles
             // {
+              "herdr-app/keys.json" = {
+                source = ./keys.json;
+                type = "copy";
+              };
               "herdr-app/material-icons".source = "${materialIconsExt}/icons";
             };
         }

@@ -395,6 +395,16 @@
                           }
                         },
                         {
+                          "id": "search",
+                          "type": "block",
+                          "content": {
+                            "mod": "search-material",
+                            "props": {
+                              "bare": true
+                            }
+                          }
+                        },
+                        {
                           "id": "changes",
                           "type": "block",
                           "content": {
