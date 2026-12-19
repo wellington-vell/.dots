@@ -7,7 +7,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, exec, theme, settings, props, checking, openOverlay, nextCommand } from "herdr";
+import { spaces, panes, exec, theme, settings, props, checking, openOverlay, nextCommand, setShared } from "herdr";
 import { parseRichBody, fetchMedia, fetchAvatar, prepareVideoClip } from "./media.js";
 import { renderMarkdownBlocks, renderInlineText, prewarmBlocks, estimateBlocksHeight } from "./markdown.js";
 import { highlightCode, highlightKey, getCachedHighlight } from "./highlight.js";
@@ -32,6 +32,11 @@ const ICON = {
   discussion: "mods/cc-gh-view/icons/comment-discussion.svg",
   fileDiff: "mods/cc-gh-view/icons/file-diff.svg",
   external: "mods/cc-gh-view/icons/link-external.svg",
+  commit: "mods/cc-gh-view/icons/git-commit.svg",
+  repoPush: "mods/cc-gh-view/icons/repo-push.svg",
+  alert: "mods/cc-gh-view/icons/alert.svg",
+  x: "mods/cc-gh-view/icons/x.svg",
+  chevronDown: "mods/cc-gh-view/icons/chevron-down.svg",
 };
 
 const REACTION_MAP = [
@@ -92,9 +97,54 @@ function formatRoleBadge(association, isAuthor) {
 
 const openUrl = (url) => url && exec("xdg-open", [url]);
 
-const PR_THREADS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
+const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function formatCommitDate(isoOrMs) {
+  const ms = typeof isoOrMs === "number" ? isoOrMs : Date.parse(isoOrMs || "");
+  if (!ms) return "Unknown date";
+  const d = new Date(ms);
+  return `${MONTHS_SHORT[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
+}
+
+const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
   repository(owner:$owner, name:$name) {
+    mergeCommitAllowed
+    squashMergeAllowed
+    rebaseMergeAllowed
+    deleteBranchOnMerge
+    viewerPermission
     pullRequest(number:$num) {
+      mergeable
+      mergeStateStatus
+      canBeRebased
+      viewerCanUpdateBranch
+      headRefOid
+      isCrossRepository
+      merged
+      mergedAt
+      mergedBy { login avatarUrl }
+      commits(first: 100) {
+        totalCount
+        nodes {
+          commit {
+            oid
+            abbreviatedOid
+            messageHeadline
+            messageBody
+            committedDate
+            commitUrl
+            statusCheckRollup { state }
+            authors(first: 5) {
+              nodes {
+                name
+                email
+                user { login avatarUrl }
+                avatarUrl
+              }
+            }
+          }
+        }
+      }
       reviewThreads(first:100) {
         nodes {
           id isResolved isOutdated startLine line
@@ -102,6 +152,18 @@ const PR_THREADS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
           comments(first:1) { nodes { databaseId } }
         }
       }
+    }
+  }
+}`;
+
+const PR_MERGE_STATE_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$num) {
+      mergeable
+      mergeStateStatus
+      canBeRebased
+      viewerCanUpdateBranch
+      headRefOid
     }
   }
 }`;
@@ -166,13 +228,28 @@ export default class GhView extends View {
     this.lightbox = null;
     this.handle = cx.focus_handle();
     this.convScroll = ScrollHandle.new();
+    this.commitsScroll = ScrollHandle.new();
     this.filesScroll = ScrollHandle.new();
     this.width = 960;
-    this.tab = "conversation"; // "conversation" | "files"
+    this.tab = "conversation"; // "conversation" | "commits" | "files"
     this.loading = false;
     this.error = null;
     this.issue = null;
     this.pr = null;
+    this.prMeta = null;
+    this.repoMergeMeta = null;
+    this.commits = [];
+    this.commitsTotalCount = 0;
+    this.expandedCommits = new Set();
+    this.mergeMethod = "merge";
+    this.showMergeMenu = false;
+    this.mergeConfirming = false;
+    this.mergeDeleteBranch = false;
+    this.mergeAdminBypass = false;
+    this.merging = false;
+    this.updatingBranch = false;
+    this.markingReady = false;
+    this.mergeError = null;
     this.bodyParsed = { blocks: [], mediaList: [], htmlLinks: new Map() };
     this.timeline = [];
     this.media = new Map();       // url -> { status: "loading"|"ready"|"error", data?, error? }
@@ -228,6 +305,7 @@ export default class GhView extends View {
 
   close() {
     this.convScroll?.release();
+    this.commitsScroll?.release();
     this.filesScroll?.release();
   }
 
@@ -341,6 +419,9 @@ export default class GhView extends View {
     if (!p?.repoName || !p?.number) return;
     this.loading = true;
     this.error = null;
+    this.mergeConfirming = false;
+    this.showMergeMenu = false;
+    this.mergeError = null;
     const seq = (this.seq = (this.seq ?? 0) + 1);
     const [owner, repo] = p.repoName.split("/");
     const isPr = p.kind === "pr";
@@ -348,13 +429,13 @@ export default class GhView extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const [tokenRes, issueRes, commentsRes, prRes, reviewsRes, reviewCommentsRes, threadsRes] = await Promise.all([
+        const [tokenRes, issueRes, commentsRes, prRes, reviewsRes, reviewCommentsRes, detailsRes] = await Promise.all([
           gh(["auth", "token"]).catch(() => null),
           gh(["api", `repos/${owner}/${repo}/issues/${p.number}`, "-H", "Accept: application/vnd.github.full+json"]),
           gh(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/issues/${p.number}/comments?per_page=100`, "-H", "Accept: application/vnd.github.full+json"]).catch(() => null),
           isPr
             ? gh(["pr", "view", String(p.number), "--repo", p.repoName, "--json",
-                "state,isDraft,headRefName,baseRefName,additions,deletions,changedFiles,mergeable,reviewDecision,statusCheckRollup,files,commits"]).catch(() => null)
+                "state,isDraft,headRefName,baseRefName,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,files,commits,mergedAt,mergedBy"]).catch(() => null)
             : Promise.resolve(null),
           isPr
             ? gh(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${p.number}/reviews?per_page=100`, "-H", "Accept: application/vnd.github.full+json"]).catch(() => null)
@@ -363,7 +444,7 @@ export default class GhView extends View {
             ? gh(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${p.number}/comments?per_page=100`, "-H", "Accept: application/vnd.github.full+json"]).catch(() => null)
             : Promise.resolve(null),
           isPr
-            ? gh(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${repo}`, "-F", `num=${p.number}`, "-f", `query=${PR_THREADS_QUERY}`]).catch(() => null)
+            ? gh(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${repo}`, "-F", `num=${p.number}`, "-f", `query=${PR_DETAILS_QUERY}`]).catch(() => null)
             : Promise.resolve(null),
         ]);
         if (this.seq !== seq) return;
@@ -376,27 +457,118 @@ export default class GhView extends View {
         const restReviews = reviewsRes?.code === 0 ? JSON.parse(reviewsRes.stdout || "[]").flat() : [];
         const reviewComments = reviewCommentsRes?.code === 0 ? JSON.parse(reviewCommentsRes.stdout || "[]").flat() : [];
         const threadMeta = new Map();
-        if (threadsRes?.code === 0) {
+        let repoMergeMeta = null;
+        let prMeta = null;
+        let commits = [];
+        let commitsTotalCount = 0;
+
+        if (detailsRes?.code === 0) {
           try {
-            const nodes = JSON.parse(threadsRes.stdout || "{}")?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
-            for (const n of nodes) {
-              const rootDbId = n?.comments?.nodes?.[0]?.databaseId;
-              if (rootDbId) {
-                threadMeta.set(rootDbId, {
-                  isResolved: Boolean(n.isResolved),
-                  isOutdated: Boolean(n.isOutdated),
-                  resolvedBy: n.resolvedBy?.login ?? "",
-                  startLine: n.startLine ?? null,
-                  line: n.line ?? null,
+            const repoNode = JSON.parse(detailsRes.stdout || "{}")?.data?.repository;
+            const prNode = repoNode?.pullRequest;
+            if (repoNode) {
+              repoMergeMeta = {
+                mergeCommitAllowed: repoNode.mergeCommitAllowed !== false,
+                squashMergeAllowed: Boolean(repoNode.squashMergeAllowed),
+                rebaseMergeAllowed: Boolean(repoNode.rebaseMergeAllowed),
+                deleteBranchOnMerge: Boolean(repoNode.deleteBranchOnMerge),
+                viewerPermission: String(repoNode.viewerPermission || "").toUpperCase(),
+              };
+            }
+            if (prNode) {
+              prMeta = {
+                mergeable: String(prNode.mergeable || pr?.mergeable || "UNKNOWN").toUpperCase(),
+                mergeStateStatus: String(prNode.mergeStateStatus || pr?.mergeStateStatus || "UNKNOWN").toUpperCase(),
+                canBeRebased: Boolean(prNode.canBeRebased),
+                viewerCanUpdateBranch: Boolean(prNode.viewerCanUpdateBranch),
+                headRefOid: prNode.headRefOid || "",
+                isCrossRepository: Boolean(prNode.isCrossRepository),
+                merged: Boolean(prNode.merged),
+                mergedAt: prNode.mergedAt || pr?.mergedAt || null,
+                mergedBy: prNode.mergedBy || pr?.mergedBy || null,
+              };
+              const cConn = prNode.commits;
+              commitsTotalCount = Number(cConn?.totalCount || 0);
+              for (const n of cConn?.nodes ?? []) {
+                const cm = n?.commit;
+                if (!cm?.oid) continue;
+                const authors = (cm.authors?.nodes ?? []).map((a) => ({
+                  login: a?.user?.login || "",
+                  name: a?.name || a?.user?.login || "unknown",
+                  avatarUrl: a?.user?.avatarUrl || a?.avatarUrl || "",
+                }));
+                commits.push({
+                  oid: cm.oid,
+                  shortOid: cm.abbreviatedOid || cm.oid.slice(0, 7),
+                  headline: cm.messageHeadline || "(no commit message)",
+                  body: String(cm.messageBody || "").trim(),
+                  at: Date.parse(cm.committedDate || "") || 0,
+                  committedDate: cm.committedDate || "",
+                  url: cm.commitUrl || `https://github.com/${p.repoName}/commit/${cm.oid}`,
+                  statusState: cm.statusCheckRollup?.state ? String(cm.statusCheckRollup.state).toUpperCase() : null,
+                  authors,
                 });
+              }
+              const nodes = prNode.reviewThreads?.nodes ?? [];
+              for (const n of nodes) {
+                const rootDbId = n?.comments?.nodes?.[0]?.databaseId;
+                if (rootDbId) {
+                  threadMeta.set(rootDbId, {
+                    isResolved: Boolean(n.isResolved),
+                    isOutdated: Boolean(n.isOutdated),
+                    resolvedBy: n.resolvedBy?.login ?? "",
+                    startLine: n.startLine ?? null,
+                    line: n.line ?? null,
+                  });
+                }
               }
             }
           } catch {}
         }
 
+        // Fall back to `gh pr view` commits / mergeability if GraphQL was unavailable
+        if (isPr && !prMeta && pr) {
+          prMeta = {
+            mergeable: String(pr.mergeable || "UNKNOWN").toUpperCase(),
+            mergeStateStatus: String(pr.mergeStateStatus || "UNKNOWN").toUpperCase(),
+            canBeRebased: false,
+            viewerCanUpdateBranch: false,
+            headRefOid: pr.commits?.length ? pr.commits[pr.commits.length - 1].oid || "" : "",
+            isCrossRepository: false,
+            merged: String(pr.state || "").toUpperCase() === "MERGED",
+            mergedAt: pr.mergedAt || null,
+            mergedBy: pr.mergedBy || null,
+          };
+        }
+        if (isPr && !commits.length && Array.isArray(pr?.commits) && pr.commits.length) {
+          commits = pr.commits.map((cm) => ({
+            oid: cm.oid || "",
+            shortOid: (cm.oid || "").slice(0, 7),
+            headline: cm.messageHeadline || "(no commit message)",
+            body: String(cm.messageBody || "").trim(),
+            at: Date.parse(cm.committedDate || cm.authoredDate || "") || 0,
+            committedDate: cm.committedDate || cm.authoredDate || "",
+            url: cm.oid ? `https://github.com/${p.repoName}/commit/${cm.oid}` : "",
+            statusState: null,
+            authors: (cm.authors ?? []).map((a) => ({
+              login: a?.login || "",
+              name: a?.name || a?.login || "unknown",
+              avatarUrl: "",
+            })),
+          }));
+          commitsTotalCount = commits.length;
+        }
+        if (!commitsTotalCount) commitsTotalCount = commits.length;
+
         const issueAuthor = issue.user?.login ?? "";
         const avatarUrls = new Set();
         if (issue.user?.avatar_url) avatarUrls.add(issue.user.avatar_url);
+        if (prMeta?.mergedBy?.avatarUrl) avatarUrls.add(prMeta.mergedBy.avatarUrl);
+        for (const cm of commits) {
+          for (const a of cm.authors ?? []) {
+            if (a.avatarUrl) avatarUrls.add(a.avatarUrl);
+          }
+        }
 
         const bodyParsed = parseRichBody(issue.body || "", issue.body_html || "", p.repoName);
         const allMedia = new Map();
@@ -529,12 +701,49 @@ export default class GhView extends View {
           if (!matchedReviewIds.has(revId)) orphanThreads.push(...list);
         }
         for (const th of orphanThreads) timeline.push(th);
+        for (const cm of commits) {
+          timeline.push({
+            id: `cm-${cm.oid}`,
+            kind: "commit",
+            commit: cm,
+            at: cm.at,
+          });
+        }
         timeline.sort((a, b) => a.at - b.at);
+
+        // Collapse consecutive commits in the timeline into GitHub-style commit groups.
+        const groupedTimeline = [];
+        for (const item of timeline) {
+          if (item.kind === "commit") {
+            const prev = groupedTimeline[groupedTimeline.length - 1];
+            if (prev && prev.kind === "commit_group") {
+              prev.commits.push(item.commit);
+              prev.at = Math.max(prev.at, item.at);
+            } else {
+              groupedTimeline.push({
+                id: `cg-${item.commit.oid}`,
+                kind: "commit_group",
+                commits: [item.commit],
+                at: item.at,
+              });
+            }
+          } else {
+            groupedTimeline.push(item);
+          }
+        }
 
         this.issue = issue;
         this.pr = pr;
+        this.prMeta = prMeta;
+        this.repoMergeMeta = repoMergeMeta;
+        this.commits = commits;
+        this.commitsTotalCount = commitsTotalCount;
+        const allowedMethods = this.getAllowedMergeMethods();
+        if (allowedMethods.length && !allowedMethods.some((m) => m.id === this.mergeMethod)) {
+          this.mergeMethod = allowedMethods[0].id;
+        }
         this.bodyParsed = bodyParsed;
-        this.timeline = timeline;
+        this.timeline = groupedTimeline;
         this.collapsedThreads = collapsedThreads;
 
         // Prewarm inline token caches outside render() so render() never parses markdown.
@@ -576,7 +785,8 @@ export default class GhView extends View {
         });
         prewarmBlocks(bodyParsed.blocks, ctxFor(bodyParsed));
         collectCode(bodyParsed.blocks);
-        for (const item of timeline) {
+        for (const item of groupedTimeline) {
+          if (item.kind === "commit_group") continue;
           await yieldTick();
           if (this.seq !== seq) return;
           if (item.parsed) {
@@ -603,6 +813,12 @@ export default class GhView extends View {
 
         this.loading = false;
         cx.notify();
+
+        // If GitHub hasn't finished computing mergeability yet, poll briefly in background.
+        const prStateUpper = String(pr?.state || (issue.state || "open")).toUpperCase();
+        if (isPr && prStateUpper === "OPEN" && prMeta?.mergeable === "UNKNOWN") {
+          this.pollMergeability(seq, owner, repo, p.number, cx);
+        }
 
         // Render Mermaid diagrams asynchronously in background.
         if (mermaidQueue.length) {
@@ -669,6 +885,182 @@ export default class GhView extends View {
           cx.notify();
         }
       }
+    });
+  }
+
+  pollMergeability(seq, owner, repo, number, cx) {
+    cx.spawn(async (cx) => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await new Promise((r) => cx.timer.after(2500, () => r()));
+        if (this.seq !== seq) return;
+        if (this.prMeta?.mergeable && this.prMeta.mergeable !== "UNKNOWN") return;
+        const res = await exec("gh", [
+          "api", "graphql",
+          "-f", `owner=${owner}`,
+          "-f", `name=${repo}`,
+          "-F", `num=${number}`,
+          "-f", `query=${PR_MERGE_STATE_QUERY}`,
+        ], { timeout: 15_000 }).catch(() => null);
+        if (this.seq !== seq) return;
+        if (res?.code === 0) {
+          try {
+            const prNode = JSON.parse(res.stdout || "{}")?.data?.repository?.pullRequest;
+            if (prNode) {
+              this.prMeta = {
+                ...(this.prMeta ?? {}),
+                mergeable: String(prNode.mergeable || "UNKNOWN").toUpperCase(),
+                mergeStateStatus: String(prNode.mergeStateStatus || "UNKNOWN").toUpperCase(),
+                canBeRebased: Boolean(prNode.canBeRebased),
+                viewerCanUpdateBranch: Boolean(prNode.viewerCanUpdateBranch),
+                headRefOid: prNode.headRefOid || this.prMeta?.headRefOid || "",
+              };
+              if (this.pr) {
+                this.pr.mergeable = this.prMeta.mergeable;
+                this.pr.mergeStateStatus = this.prMeta.mergeStateStatus;
+              }
+              cx.notify();
+              if (this.prMeta.mergeable !== "UNKNOWN") return;
+            }
+          } catch {}
+        }
+      }
+    });
+  }
+
+  getAllowedMergeMethods() {
+    const meta = this.repoMergeMeta;
+    const all = [
+      {
+        id: "merge",
+        flag: "--merge",
+        label: "Merge pull request",
+        confirmLabel: "Confirm merge",
+        shortDesc: "Create a merge commit",
+        desc: "All commits from this branch will be added to the base branch via a merge commit.",
+        allowed: meta ? Boolean(meta.mergeCommitAllowed) : true,
+      },
+      {
+        id: "squash",
+        flag: "--squash",
+        label: "Squash and merge",
+        confirmLabel: "Confirm squash and merge",
+        shortDesc: "Squash and merge",
+        desc: "The commits from this branch will be combined into one commit in the base branch.",
+        allowed: meta ? Boolean(meta.squashMergeAllowed) : true,
+      },
+      {
+        id: "rebase",
+        flag: "--rebase",
+        label: "Rebase and merge",
+        confirmLabel: "Confirm rebase and merge",
+        shortDesc: "Rebase and merge",
+        desc: "The commits from this branch will be rebased and added to the base branch.",
+        allowed: meta ? Boolean(meta.rebaseMergeAllowed) : true,
+      },
+    ];
+    const allowed = all.filter((m) => m.allowed);
+    return allowed.length ? allowed : [all[0]];
+  }
+
+  mergePr(cx) {
+    if (this.merging || !this.p?.repoName || !this.p?.number) return;
+    const allowed = this.getAllowedMergeMethods();
+    const method = allowed.find((m) => m.id === this.mergeMethod) ?? allowed[0];
+    if (!method) return;
+
+    this.merging = true;
+    this.mergeError = null;
+    this.showMergeMenu = false;
+    cx.notify();
+
+    const seq = this.seq;
+    const num = String(this.p.number);
+    const repoName = this.p.repoName;
+    const headRef = this.pr?.headRefName || "";
+    const headOid = this.prMeta?.headRefOid || "";
+    const shouldDeleteRemote = Boolean(
+      this.mergeDeleteBranch &&
+      !this.repoMergeMeta?.deleteBranchOnMerge &&
+      !this.prMeta?.isCrossRepository &&
+      headRef
+    );
+    const args = ["pr", "merge", num, "--repo", repoName, method.flag];
+    if (this.mergeAdminBypass) args.push("--admin");
+    if (headOid) args.push("--match-head-commit", headOid);
+
+    cx.spawn(async (cx) => {
+      // Run from /tmp so `gh pr merge` never modifies or checks out branches in the local repo.
+      const res = await exec("gh", args, { cwd: "/tmp", timeout: 30_000 })
+        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      if (!res || res.code !== 0) {
+        const msg = (res?.stderr || res?.stdout || "Failed to merge pull request").trim().split("\n")[0];
+        this.merging = false;
+        this.mergeError = msg.slice(0, 220);
+        cx.notify();
+        return;
+      }
+      if (shouldDeleteRemote) {
+        const [owner, repo] = repoName.split("/");
+        const encodedRef = headRef.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+        await exec("gh", ["api", "-X", "DELETE", `repos/${owner}/${repo}/git/refs/heads/${encodedRef}`], {
+          cwd: "/tmp",
+          timeout: 15_000,
+        }).catch(() => null);
+      }
+      if (this.seq !== seq) return;
+      this.merging = false;
+      this.mergeConfirming = false;
+      this.mergeAdminBypass = false;
+      this.mergeDeleteBranch = false;
+      setShared("cc.github.request", Date.now());
+      this.load(cx);
+    });
+  }
+
+  markReadyForReview(cx) {
+    if (this.markingReady || !this.p?.repoName || !this.p?.number) return;
+    this.markingReady = true;
+    this.mergeError = null;
+    cx.notify();
+    const seq = this.seq;
+    cx.spawn(async (cx) => {
+      const res = await exec("gh", ["pr", "ready", String(this.p.number), "--repo", this.p.repoName], {
+        cwd: "/tmp",
+        timeout: 20_000,
+      }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.markingReady = false;
+      if (!res || res.code !== 0) {
+        this.mergeError = (res?.stderr || "Couldn't mark PR ready for review").trim().split("\n")[0].slice(0, 200);
+        cx.notify();
+        return;
+      }
+      setShared("cc.github.request", Date.now());
+      this.load(cx);
+    });
+  }
+
+  updatePrBranch(cx) {
+    if (this.updatingBranch || !this.p?.repoName || !this.p?.number) return;
+    this.updatingBranch = true;
+    this.mergeError = null;
+    cx.notify();
+    const seq = this.seq;
+    cx.spawn(async (cx) => {
+      const res = await exec("gh", ["pr", "update-branch", String(this.p.number), "--repo", this.p.repoName], {
+        cwd: "/tmp",
+        timeout: 30_000,
+      }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.updatingBranch = false;
+      if (!res || res.code !== 0) {
+        this.mergeError = (res?.stderr || "Couldn't update branch").trim().split("\n")[0].slice(0, 200);
+        cx.notify();
+        return;
+      }
+      setShared("cc.github.request", Date.now());
+      this.load(cx);
     });
   }
 
@@ -1350,6 +1742,533 @@ export default class GhView extends View {
       ));
   }
 
+  renderCommitStatusIcon(statusState, gh) {
+    if (!statusState) return null;
+    const s = String(statusState).toUpperCase();
+    if (s === "SUCCESS") return div().flex_none().text_size(12).font_bold().text_color(gh.addFg).tooltip("Checks passed").child("✓");
+    if (s === "FAILURE" || s === "ERROR") return div().flex_none().text_size(12).font_bold().text_color(gh.delFg).tooltip("Checks failed").child("✗");
+    if (s === "PENDING" || s === "EXPECTED") return div().flex_none().text_size(11).text_color(gh.warnFg).tooltip("Checks pending").child("●");
+    return null;
+  }
+
+  renderCommitAvatars(authors, gh, size = 18) {
+    const list = (authors ?? []).slice(0, 3);
+    if (!list.length) return null;
+    return h_flex().flex_none().gap(3).items_center()
+      .children(list.map((a) => this.renderAvatar(a.login || a.name, a.avatarUrl, gh, size)));
+  }
+
+  renderCommitGroup(group, showAvatars, gh, mono, cx) {
+    const commits = group.commits ?? [];
+    if (!commits.length) return div();
+    const authorNames = [];
+    const seenAuthors = new Set();
+    for (const cm of commits) {
+      const a0 = cm.authors?.[0];
+      const name = a0?.login || a0?.name || "unknown";
+      if (!seenAuthors.has(name)) {
+        seenAuthors.add(name);
+        authorNames.push(name);
+      }
+    }
+    const primaryAuthor = authorNames[0] || "unknown";
+    const othersSuffix = authorNames.length > 1 ? " and others" : "";
+    const countLabel = `${commits.length} commit${commits.length === 1 ? "" : "s"}`;
+    const railPad = showAvatars ? 64 : 24;
+    const iconColPad = showAvatars ? 51 : 11;
+    const commitIconPad = showAvatars ? 57 : 17;
+
+    return v_flex().id(group.id).flex_none().w_full()
+      // Header row aligned with vertical timeline rail
+      .child(h_flex().w_full().pl(iconColPad).pr(4).py(4).gap(10).items_center()
+        .child(div().flex_none().size(28).rounded(14).bg(gh.raised).border_1().border_color(gh.borderMuted)
+          .flex().items_center().justify_center()
+          .child(svg(ICON.repoPush).size(14).text_color(gh.fgMuted)))
+        .child(h_flex().flex_1().min_w(0).gap(5).items_center().flex_wrap().text_size(13).text_color(gh.fgMuted)
+          .child(div().font_semibold().text_color(gh.fgStrong).child(primaryAuthor))
+          .when(Boolean(othersSuffix), (el) => el.child(div().child(othersSuffix)))
+          .child(div().child(`added ${countLabel}`))
+          .when(Boolean(group.at), (el) => el.child(div().child(ago(group.at))))))
+      // Commit rows
+      .children(commits.map((cm, ci) => {
+        const copyId = `cm-cp-${cm.oid}`;
+        const isCopied = this.copiedKey === copyId;
+        const isExpanded = this.expandedCommits.has(cm.oid);
+        const statusEl = this.renderCommitStatusIcon(cm.statusState, gh);
+        const avatarsEl = this.renderCommitAvatars(cm.authors, gh, 18);
+        return v_flex().id(`${group.id}-c${ci}`).flex_none().w_full()
+          .child(div().flex_none().w_full().pl(railPad).h(6).child(div().w(2).h_full().bg(gh.borderMuted)))
+          .child(h_flex().w_full().pl(commitIconPad).pr(4).py(3).gap(10).items_center()
+            .child(div().flex_none().w(16).flex().items_center().justify_center()
+              .child(svg(ICON.commit).size(15).text_color(gh.fgMuted)))
+            .when(Boolean(avatarsEl), (el) => el.child(avatarsEl))
+            .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+              .child(div().id(`${group.id}-msg-${ci}`).min_w(0).truncate()
+                .font_family(mono).text_size(12.5).text_color(gh.fgMuted)
+                .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
+                .tooltip(cm.headline)
+                .on_click(() => openUrl(cm.url))
+                .child(cm.headline))
+              .when(Boolean(cm.body), (el) => el.child(
+                div().id(`${group.id}-more-${ci}`).flex_none().px(5).py(0.5).rounded(4)
+                  .bg(gh.raised).border_1().border_color(gh.borderMuted)
+                  .text_size(10.5).font_semibold().text_color(gh.fgMuted)
+                  .cursor_pointer().hover((s) => s.bg(gh.hover).text_color(gh.fgStrong))
+                  .tooltip(isExpanded ? "Hide commit details" : "Show commit details")
+                  .on_click((_e, cx2) => {
+                    if (this.expandedCommits.has(cm.oid)) this.expandedCommits.delete(cm.oid);
+                    else this.expandedCommits.add(cm.oid);
+                    cx2.notify();
+                  })
+                  .child("…")
+              )))
+            .child(h_flex().flex_none().gap(6).items_center()
+              .when(Boolean(statusEl), (el) => el.child(statusEl))
+              .child(div().id(copyId).size(22).rounded(5).flex().items_center().justify_center()
+                .cursor_pointer().hover((s) => s.bg(gh.hover))
+                .tooltip(isCopied ? "SHA copied!" : `Copy full SHA: ${cm.oid}`)
+                .on_click((_e, cx2) => this.copyWithFeedback(copyId, cm.oid, cx2))
+                .child(svg(isCopied ? ICON.check : ICON.copy).size(12).text_color(isCopied ? gh.openIcon : gh.fgMuted)))
+              .child(div().id(`${group.id}-sha-${ci}`).flex_none().font_family(mono).text_size(12).text_color(gh.fgMuted)
+                .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
+                .tooltip(`Open commit ${cm.shortOid} on GitHub`)
+                .on_click(() => openUrl(cm.url))
+                .child(cm.shortOid))))
+          .when(isExpanded && Boolean(cm.body), (el) => el.child(
+            div().w_full().pl(showAvatars ? 84 : 44).pr(4).pt(4).pb(2)
+              .child(div().w_full().px(12).py(8).rounded(6).bg(gh.surface).border_1().border_color(gh.borderMuted)
+                .font_family(mono).text_size(12).line_height(1.45).text_color(gh.fgMuted)
+                .child(cm.body))
+          ));
+      }));
+  }
+
+  renderCommitsTab(gh, cx) {
+    const commits = this.commits ?? [];
+    const mono = settings().font_family ?? "JetBrains Mono";
+    if (!commits.length) return div().p(24).text_color(gh.fgMuted).child("No commits");
+
+    // Group commits by date preserving chronological order
+    const dayGroups = [];
+    for (const cm of commits) {
+      const label = formatCommitDate(cm.committedDate || cm.at);
+      const prev = dayGroups[dayGroups.length - 1];
+      if (prev && prev.label === label) prev.commits.push(cm);
+      else dayGroups.push({ label, commits: [cm] });
+    }
+
+    return v_flex().flex_none().w_full().max_w(1012).gap(16)
+      .when(this.commitsTotalCount > commits.length, (el) => el.child(
+        div().px(12).py(8).rounded(6).bg(gh.surface).border_1().border_color(gh.borderMuted)
+          .text_size(12).text_color(gh.fgMuted)
+          .child(`Showing first ${commits.length} of ${this.commitsTotalCount} commits (open in browser to view all).`)
+      ))
+      .children(dayGroups.map((dg, gi) =>
+        v_flex().id(`cmday-${gi}`).flex_none().w_full().gap(8)
+          .child(h_flex().gap(8).items_center().text_size(13).text_color(gh.fgMuted)
+            .child(svg(ICON.commit).size(15).text_color(gh.fgMuted))
+            .child(div().font_medium().child(`Commits on ${dg.label}`)))
+          .child(v_flex().flex_none().w_full().rounded(6).border_1().border_color(gh.border).bg(gh.canvas).overflow_hidden()
+            .children(dg.commits.map((cm, ci) => {
+              const copyId = `cmtab-cp-${cm.oid}`;
+              const isCopied = this.copiedKey === copyId;
+              const isExpanded = this.expandedCommits.has(`tab:${cm.oid}`);
+              const statusEl = this.renderCommitStatusIcon(cm.statusState, gh);
+              const avatarsEl = this.renderCommitAvatars(cm.authors, gh, 20);
+              const authorLabel = (cm.authors ?? []).map((a) => a.login || a.name).filter(Boolean).join(", ") || "unknown";
+              return v_flex().id(`cmtab-${gi}-${ci}`).flex_none().w_full().px(16).py(12).gap(6)
+                .when(ci > 0, (el) => el.border_t(1).border_color(gh.borderMuted))
+                .hover((s) => s.bg(`${gh.surface}80`))
+                .child(h_flex().w_full().gap(10).items_center()
+                  .child(v_flex().flex_1().min_w(0).gap(4)
+                    .child(h_flex().w_full().gap(8).items_center()
+                      .child(div().id(`cmtab-hl-${gi}-${ci}`).min_w(0).truncate()
+                        .text_size(13.5).font_semibold().text_color(gh.fgStrong)
+                        .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
+                        .on_click(() => openUrl(cm.url))
+                        .child(cm.headline))
+                      .when(Boolean(cm.body), (el) => el.child(
+                        div().id(`cmtab-more-${gi}-${ci}`).flex_none().px(6).py(1).rounded(4)
+                          .bg(gh.raised).border_1().border_color(gh.borderMuted)
+                          .text_size(10.5).font_semibold().text_color(gh.fgMuted)
+                          .cursor_pointer().hover((s) => s.bg(gh.hover).text_color(gh.fgStrong))
+                          .on_click((_e, cx2) => {
+                            const k = `tab:${cm.oid}`;
+                            if (this.expandedCommits.has(k)) this.expandedCommits.delete(k);
+                            else this.expandedCommits.add(k);
+                            cx2.notify();
+                          })
+                          .child("…")
+                      )))
+                    .child(h_flex().gap(6).items_center().text_size(12).text_color(gh.fgMuted)
+                      .when(Boolean(avatarsEl), (el) => el.child(avatarsEl))
+                      .child(div().font_semibold().text_color(gh.fg).child(authorLabel))
+                      .when(Boolean(cm.at), (el) => el.child(div().child(`committed ${ago(cm.at)}`)))))
+                  .child(h_flex().flex_none().gap(6).items_center()
+                    .when(Boolean(statusEl), (el) => el.child(statusEl))
+                    .child(h_flex().flex_none().rounded(6).border_1().border_color(gh.border).bg(gh.raised).overflow_hidden()
+                      .child(div().id(copyId).px(7).h(26).flex().items_center().justify_center()
+                        .cursor_pointer().hover((s) => s.bg(gh.hover))
+                        .tooltip(isCopied ? "SHA copied!" : `Copy full SHA: ${cm.oid}`)
+                        .on_click((_e, cx2) => this.copyWithFeedback(copyId, cm.oid, cx2))
+                        .child(svg(isCopied ? ICON.check : ICON.copy).size(12).text_color(isCopied ? gh.openIcon : gh.fgMuted)))
+                      .child(div().id(`cmtab-sha-${gi}-${ci}`).px(8).h(26).flex().items_center().justify_center()
+                        .border_l(1).border_color(gh.border)
+                        .font_family(mono).text_size(12).text_color(gh.link)
+                        .cursor_pointer().hover((s) => s.bg(gh.hover))
+                        .on_click(() => openUrl(cm.url))
+                        .child(cm.shortOid)))))
+                .when(isExpanded && Boolean(cm.body), (el) => el.child(
+                  div().mt(4).px(12).py(8).rounded(6).bg(gh.surface).border_1().border_color(gh.borderMuted)
+                    .font_family(mono).text_size(12).line_height(1.45).text_color(gh.fgMuted)
+                    .child(cm.body)
+                ));
+            })))
+      ));
+  }
+
+  renderMergeBox(gh, mono, showAvatars, checks, failedChecks, pendingChecks, cx) {
+    if (!this.pr) return null;
+    const state = String(this.pr.state || (this.issue?.state || "open")).toUpperCase();
+    const isDraft = Boolean(this.pr.isDraft);
+    const baseRef = this.pr.baseRefName || "main";
+    const headRef = this.pr.headRefName || "";
+    const mergeable = String(this.prMeta?.mergeable || this.pr.mergeable || "UNKNOWN").toUpperCase();
+    const mergeStateStatus = String(this.prMeta?.mergeStateStatus || this.pr.mergeStateStatus || "UNKNOWN").toUpperCase();
+    const reviewDecision = String(this.pr.reviewDecision || "").toUpperCase();
+    const viewerPermission = String(this.repoMergeMeta?.viewerPermission || "").toUpperCase();
+    const hasWriteAccess = !viewerPermission || !["READ", "NONE"].includes(viewerPermission);
+    const isAdmin = viewerPermission === "ADMIN";
+    const hasConflicts = mergeable === "CONFLICTING" || mergeStateStatus === "DIRTY";
+    const isUnknown = mergeable === "UNKNOWN" && !hasConflicts;
+    const isBehind = mergeStateStatus === "BEHIND";
+    const isBlocked = mergeStateStatus === "BLOCKED";
+    const isUnstable = mergeStateStatus === "UNSTABLE";
+    const isReadyClean = state === "OPEN" && !isDraft && mergeable === "MERGEABLE" && !hasConflicts && !isBlocked && failedChecks.length === 0 && reviewDecision !== "CHANGES_REQUESTED";
+
+    const allowedMethods = this.getAllowedMergeMethods();
+    const activeMethod = allowedMethods.find((m) => m.id === this.mergeMethod) ?? allowedMethods[0];
+    const canMerge = state === "OPEN" && !isDraft && !hasConflicts && !isUnknown && hasWriteAccess && (!isBlocked || this.mergeAdminBypass);
+
+    const gutterBg = state === "MERGED" ? gh.mergedBg
+      : state === "CLOSED" ? gh.closedBg
+      : isDraft ? gh.draftBg
+      : hasConflicts ? gh.closedBg
+      : isReadyClean ? gh.openBg
+      : gh.raised;
+    const gutterIcon = state === "CLOSED" ? ICON.prClosed
+      : isDraft ? ICON.prDraft
+      : hasConflicts ? ICON.alert
+      : ICON.prMerged;
+    const gutterIconFg = (state === "MERGED" || state === "CLOSED" || isDraft || hasConflicts || isReadyClean) ? "#ffffff" : gh.fgMuted;
+
+    const cardBorder = state === "MERGED" ? gh.mergedBg
+      : state === "CLOSED" ? gh.border
+      : hasConflicts ? gh.delFg
+      : isReadyClean ? gh.openBg
+      : gh.border;
+
+    const statusBadge = (bg, iconPath, iconColor, borderColor = null) =>
+      div().flex_none().size(28).rounded(14).bg(bg)
+        .when(Boolean(borderColor), (el) => el.border_1().border_color(borderColor))
+        .flex().items_center().justify_center()
+        .child(svg(iconPath).size(15).text_color(iconColor));
+
+    const rows = [];
+
+    // 1. Review decision row (OPEN PRs when branch protection / reviews apply)
+    if (state === "OPEN" && reviewDecision) {
+      const rv = reviewDecision === "APPROVED"
+        ? { bg: gh.openBg, icon: ICON.check, fg: "#ffffff", title: "Changes approved", sub: "Reviewers approved these changes." }
+        : reviewDecision === "CHANGES_REQUESTED"
+          ? { bg: gh.closedBg, icon: ICON.x, fg: "#ffffff", title: "Changes requested", sub: "Reviewers requested changes before merging." }
+          : { bg: gh.raised, icon: ICON.alert, fg: gh.warnFg, border: gh.border, title: "Review required", sub: "At least 1 approving review is required by reviewers with write access." };
+      rows.push(
+        h_flex().id("ghv-mb-review").w_full().px(16).py(12).gap(12).items_center()
+          .child(statusBadge(rv.bg, rv.icon, rv.fg, rv.border))
+          .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child(rv.title))
+            .child(div().text_size(12.5).text_color(gh.fgMuted).child(rv.sub)))
+      );
+    }
+
+    // 2. CI checks row (expandable, integrated into merge box like GitHub)
+    if (checks.length > 0) {
+      const chkTitle = failedChecks.length
+        ? `${failedChecks.length} of ${checks.length} checks failed`
+        : pendingChecks.length
+          ? `${pendingChecks.length} of ${checks.length} checks in progress`
+          : `All ${checks.length} checks have passed`;
+      const chkSub = failedChecks.length
+        ? `${failedChecks.length} failing, ${checks.length - failedChecks.length - pendingChecks.length} successful`
+        : pendingChecks.length
+          ? `${pendingChecks.length} pending, ${checks.length - failedChecks.length - pendingChecks.length} successful`
+          : `${checks.length} successful check${checks.length === 1 ? "" : "s"}`;
+      rows.push(
+        v_flex().id("ghv-mb-checks").w_full()
+          .child(h_flex().id("ghv-checks-toggle").w_full().px(16).py(12).gap(12).items_center()
+            .cursor_pointer().hover((s) => s.bg(gh.surface))
+            .on_click((_e, cx2) => { this.showChecks = !this.showChecks; cx2.notify(); })
+            .child(failedChecks.length
+              ? statusBadge(gh.closedBg, ICON.x, "#ffffff")
+              : pendingChecks.length
+                ? div().flex_none().size(28).rounded(14).bg(gh.warnBg).border_1().border_color(`${gh.warnFg}66`)
+                    .flex().items_center().justify_center()
+                    .child(div().size(10).rounded(5).bg(gh.warnFg))
+                : statusBadge(gh.openBg, ICON.check, "#ffffff"))
+            .child(v_flex().flex_1().min_w(0).gap(2)
+              .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child(chkTitle))
+              .child(div().text_size(12.5).text_color(gh.fgMuted).child(chkSub)))
+            .child(div().flex_none().text_size(12).font_medium().text_color(gh.link)
+              .child(this.showChecks ? "Hide all checks" : "Show all checks")))
+          .when(this.showChecks, (list) => list.child(
+            v_flex().w_full().border_t(1).border_color(gh.borderSubtle).bg(gh.surface).children(
+              checks.map((c, ci) => {
+                const res = (c.conclusion || c.state || "").toUpperCase();
+                const bad = ["FAILURE", "CANCELLED", "TIMED_OUT", "ERROR"].includes(res);
+                const pend = (c.__typename === "CheckRun" && (c.status || "").toUpperCase() !== "COMPLETED") || res === "PENDING";
+                const url = c.detailsUrl || c.targetUrl;
+                return h_flex().id(`chk-${ci}`).px(16).py(8).gap(10).items_center().text_size(12.5)
+                  .when(ci > 0, (x) => x.border_t(1).border_color(gh.borderSubtle))
+                  .when(Boolean(url), (u) => u.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => openUrl(url)))
+                  .child(div().w(14).font_bold().text_color(bad ? gh.delFg : pend ? gh.warnFg : gh.addFg).child(bad ? "✗" : pend ? "●" : "✓"))
+                  .child(div().flex_1().min_w(0).truncate().text_color(gh.fgStrong).child(c.name || c.context || "check"))
+                  .child(div().text_size(11.5).text_color(gh.fgMuted).child((c.conclusion || c.status || c.state || "").toLowerCase()));
+              })
+            )
+          ))
+      );
+    }
+
+    // 3. Draft notice row
+    if (state === "OPEN" && isDraft) {
+      rows.push(
+        h_flex().id("ghv-mb-draft").w_full().px(16).py(12).gap(12).items_center()
+          .child(statusBadge(gh.draftBg, ICON.prDraft, "#ffffff"))
+          .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("This pull request is still a work in progress"))
+            .child(div().text_size(12.5).text_color(gh.fgMuted).child("Draft pull requests cannot be merged.")))
+          .when(hasWriteAccess, (el) => el.child(
+            div().id("ghv-mb-ready").flex_none().px(12).py(6).rounded(6)
+              .bg(gh.raised).border_1().border_color(gh.border)
+              .text_size(12.5).font_semibold().text_color(gh.fg)
+              .when(!this.markingReady, (b) => b.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click((_e, cx2) => this.markReadyForReview(cx2)))
+              .when(this.markingReady, (b) => b.opacity(0.6))
+              .child(this.markingReady ? "Updating…" : "Ready for review")
+          ))
+      );
+    }
+
+    // 4. Mergeability / Conflicts status row (OPEN) or Merged/Closed status row
+    if (state === "OPEN") {
+      if (hasConflicts) {
+        rows.push(
+          h_flex().id("ghv-mb-conflict").w_full().px(16).py(12).gap(12).items_center()
+            .child(statusBadge(gh.closedBg, ICON.x, "#ffffff"))
+            .child(v_flex().flex_1().min_w(0).gap(2)
+              .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("This branch has conflicts that must be resolved"))
+              .child(div().text_size(12.5).text_color(gh.fgMuted).child(`Resolve conflicts before merging into ${baseRef}.`)))
+        );
+      } else if (isUnknown) {
+        rows.push(
+          h_flex().id("ghv-mb-checking").w_full().px(16).py(12).gap(12).items_center()
+            .child(div().flex_none().size(28).rounded(14).bg(gh.warnBg).border_1().border_color(`${gh.warnFg}66`)
+              .flex().items_center().justify_center()
+              .child(div().size(10).rounded(5).bg(gh.warnFg)))
+            .child(v_flex().flex_1().min_w(0).gap(2)
+              .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("Checking for ability to merge automatically…"))
+              .child(div().text_size(12.5).text_color(gh.fgMuted).child("Hang in there while we check the branch's status.")))
+        );
+      } else {
+        const sub = isBehind
+          ? `This branch is out-of-date with ${baseRef}.`
+          : isBlocked
+            ? "Merging is blocked by branch protection rules."
+            : isUnstable
+              ? "Merging can be performed automatically, though some checks did not succeed."
+              : "Merging can be performed automatically.";
+        rows.push(
+          h_flex().id("ghv-mb-clean").w_full().px(16).py(12).gap(12).items_center()
+            .child(statusBadge(gh.openBg, ICON.check, "#ffffff"))
+            .child(v_flex().flex_1().min_w(0).gap(2)
+              .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("No conflicts with base branch"))
+              .child(div().text_size(12.5).text_color(gh.fgMuted).child(sub)))
+            .when(isBehind && Boolean(this.prMeta?.viewerCanUpdateBranch), (el) => el.child(
+              div().id("ghv-mb-update").flex_none().px(12).py(6).rounded(6)
+                .bg(gh.raised).border_1().border_color(gh.border)
+                .text_size(12.5).font_semibold().text_color(gh.fg)
+                .when(!this.updatingBranch, (b) => b.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click((_e, cx2) => this.updatePrBranch(cx2)))
+                .when(this.updatingBranch, (b) => b.opacity(0.6))
+                .child(this.updatingBranch ? "Updating…" : "Update branch")
+            ))
+        );
+      }
+    } else if (state === "MERGED") {
+      const mergedBy = this.prMeta?.mergedBy?.login || this.pr?.mergedBy?.login || "";
+      const mergedAt = this.prMeta?.mergedAt || this.pr?.mergedAt || "";
+      rows.push(
+        h_flex().id("ghv-mb-merged").w_full().px(16).py(14).gap(12).items_center()
+          .child(statusBadge(gh.mergedBg, ICON.prMerged, "#ffffff"))
+          .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("Pull request successfully merged and closed"))
+            .child(div().text_size(12.5).text_color(gh.fgMuted).child(
+              `Merged${mergedBy ? ` by ${mergedBy}` : ""}${mergedAt ? ` ${ago(mergedAt)}` : ""} into ${baseRef}.`
+            )))
+      );
+    } else if (state === "CLOSED") {
+      rows.push(
+        h_flex().id("ghv-mb-closed").w_full().px(16).py(14).gap(12).items_center()
+          .child(statusBadge(gh.closedBg, ICON.prClosed, "#ffffff"))
+          .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("Closed with unmerged commits"))
+            .child(div().text_size(12.5).text_color(gh.fgMuted).child("This pull request is closed.")))
+      );
+    }
+
+    // 5. Merge action footer (for OPEN PRs)
+    if (state === "OPEN") {
+      const disabledReason = isDraft ? "Mark as ready for review to merge."
+        : hasConflicts ? "Resolve conflicts to enable merging."
+        : isUnknown ? "Waiting for mergeability check…"
+        : !hasWriteAccess ? "Only those with write access can merge pull requests."
+        : isBlocked && !this.mergeAdminBypass ? "Merging is blocked by repository rules."
+        : "You can also merge this with the command line.";
+
+      const canDeleteRemote = Boolean(headRef && !this.repoMergeMeta?.deleteBranchOnMerge && !this.prMeta?.isCrossRepository);
+
+      rows.push(
+        v_flex().id("ghv-mb-actions").w_full().px(16).py(14).gap(10).bg(gh.surface)
+          // Admin bypass option when branch protections block normal merge
+          .when(isBlocked && isAdmin && !isDraft && !hasConflicts, (el) => el.child(
+            h_flex().id("ghv-mb-admin").gap(8).items_center().cursor_pointer()
+              .on_click((_e, cx2) => { this.mergeAdminBypass = !this.mergeAdminBypass; cx2.notify(); })
+              .child(div().flex_none().size(15).rounded(3).border_1()
+                .border_color(this.mergeAdminBypass ? gh.accent : gh.border)
+                .bg(this.mergeAdminBypass ? gh.accent : gh.canvas)
+                .flex().items_center().justify_center()
+                .when(this.mergeAdminBypass, (c) => c.child(svg(ICON.check).size(11).text_color("#ffffff"))))
+              .child(div().text_size(12).text_color(gh.fgMuted).child("Merge without waiting for requirements to be met (bypass branch protections)"))
+          ))
+          // Standard merge button bar
+          .when(!this.mergeConfirming, (el) => el.child(
+            v_flex().w_full().gap(8)
+              .child(h_flex().w_full().gap(12).items_center().flex_wrap()
+                .child(h_flex().flex_none().rounded(6).overflow_hidden()
+                  .border_1().border_color(canMerge ? gh.openBg : gh.border)
+                  .child(div().id("ghv-merge-btn").px(14).h(32).flex().items_center().justify_center()
+                    .bg(canMerge ? gh.openBg : gh.raised)
+                    .text_size(13).font_semibold().text_color(canMerge ? "#ffffff" : gh.fgSubtle)
+                    .when(canMerge, (b) => b.cursor_pointer().hover((s) => s.opacity(0.9))
+                      .on_click((_e, cx2) => {
+                        this.mergeConfirming = true;
+                        this.showMergeMenu = false;
+                        this.mergeError = null;
+                        cx2.notify();
+                      }))
+                    .when(!canMerge, (b) => b.tooltip(disabledReason))
+                    .child(activeMethod.label))
+                  .when(allowedMethods.length > 1, (sp) => sp.child(
+                    div().id("ghv-merge-dd").w(28).h(32).flex().items_center().justify_center()
+                      .border_l(1).border_color(canMerge ? "#ffffff33" : gh.border)
+                      .bg(canMerge ? gh.openBg : gh.raised)
+                      .when(canMerge, (b) => b.cursor_pointer().hover((s) => s.opacity(0.9))
+                        .on_click((_e, cx2) => { this.showMergeMenu = !this.showMergeMenu; cx2.notify(); }))
+                      .child(svg(ICON.chevronDown).size(14).text_color(canMerge ? "#ffffff" : gh.fgSubtle))
+                  )))
+                .child(div().flex_1().min_w(0).text_size(12.5).text_color(gh.fgMuted).child(disabledReason)))
+              // Inline merge strategy selector when dropdown is open
+              .when(this.showMergeMenu && allowedMethods.length > 1, (menu) => menu.child(
+                v_flex().id("ghv-merge-menu").w_full().max_w(420).rounded(6).border_1().border_color(gh.border).bg(gh.canvas).overflow_hidden()
+                  .children(allowedMethods.map((m, mi) => {
+                    const selected = m.id === activeMethod.id;
+                    return h_flex().id(`ghv-mm-${m.id}`).w_full().px(12).py(9).gap(10).items_start()
+                      .when(mi > 0, (x) => x.border_t(1).border_color(gh.borderSubtle))
+                      .cursor_pointer().hover((s) => s.bg(gh.hover))
+                      .on_click((_e, cx2) => {
+                        this.mergeMethod = m.id;
+                        this.showMergeMenu = false;
+                        cx2.notify();
+                      })
+                      .child(div().flex_none().w(14).pt(2)
+                        .when(selected, (c) => c.child(svg(ICON.check).size(13).text_color(gh.fgStrong))))
+                      .child(v_flex().flex_1().min_w(0).gap(2)
+                        .child(div().text_size(12.5).font_semibold().text_color(gh.fgStrong).child(m.shortDesc))
+                        .child(div().text_size(11.5).text_color(gh.fgMuted).child(m.desc)));
+                  }))
+              ))
+          ))
+          // Inline confirmation panel (matches GitHub 2-step merge flow)
+          .when(this.mergeConfirming, (el) => el.child(
+            v_flex().id("ghv-merge-confirm").w_full().p(12).gap(10).rounded(6).bg(gh.canvas).border_1().border_color(gh.border)
+              .child(v_flex().gap(2)
+                .child(h_flex().gap(6).items_center().flex_wrap().text_size(13).font_semibold().text_color(gh.fgStrong)
+                  .child(div().child(`${activeMethod.confirmLabel} #${this.p?.number ?? ""}`))
+                  .child(div().text_color(gh.fgMuted).font_normal().child("into"))
+                  .child(div().px(6).py(1).rounded(5).bg(gh.branchBg).font_family(mono).text_size(11.5).text_color(gh.branchFg).child(baseRef)))
+                .child(div().text_size(12).text_color(gh.fgMuted).child(activeMethod.desc)))
+              .when(canDeleteRemote, (del) => del.child(
+                h_flex().id("ghv-mb-delbr").gap(8).items_center().cursor_pointer()
+                  .on_click((_e, cx2) => { this.mergeDeleteBranch = !this.mergeDeleteBranch; cx2.notify(); })
+                  .child(div().flex_none().size(15).rounded(3).border_1()
+                    .border_color(this.mergeDeleteBranch ? gh.accent : gh.border)
+                    .bg(this.mergeDeleteBranch ? gh.accent : gh.canvas)
+                    .flex().items_center().justify_center()
+                    .when(this.mergeDeleteBranch, (c) => c.child(svg(ICON.check).size(11).text_color("#ffffff"))))
+                  .child(div().text_size(12).text_color(gh.fgMuted).child(`Delete branch ${headRef} after merging`))
+              ))
+              .when(Boolean(this.repoMergeMeta?.deleteBranchOnMerge), (note) => note.child(
+                div().text_size(11.5).text_color(gh.fgMuted).child("Head branch will be deleted automatically by repository settings.")
+              ))
+              .child(h_flex().gap(8).items_center()
+                .child(div().id("ghv-merge-go").px(14).h(32).rounded(6).flex().items_center().justify_center()
+                  .bg(gh.openBg).border_1().border_color(gh.openBg)
+                  .text_size(13).font_semibold().text_color("#ffffff")
+                  .when(!this.merging, (b) => b.cursor_pointer().hover((s) => s.opacity(0.9)).on_click((_e, cx2) => this.mergePr(cx2)))
+                  .when(this.merging, (b) => b.opacity(0.65))
+                  .child(this.merging ? "Merging…" : activeMethod.confirmLabel))
+                .child(div().id("ghv-merge-cancel").px(12).h(32).rounded(6).flex().items_center().justify_center()
+                  .bg(gh.raised).border_1().border_color(gh.border)
+                  .text_size(13).font_medium().text_color(gh.fg)
+                  .when(!this.merging, (b) => b.cursor_pointer().hover((s) => s.bg(gh.hover))
+                    .on_click((_e, cx2) => { this.mergeConfirming = false; this.mergeError = null; cx2.notify(); }))
+                  .when(this.merging, (b) => b.opacity(0.5))
+                  .child("Cancel")))
+          ))
+          // Error banner if merge / ready / update fails
+          .when(Boolean(this.mergeError), (el) => el.child(
+            h_flex().id("ghv-merge-err").w_full().px(12).py(8).gap(8).items_center().rounded(6)
+              .bg(gh.delBg).border_1().border_color(gh.delFg)
+              .child(div().flex_1().min_w(0).text_size(12).text_color(gh.delFg).child(this.mergeError))
+              .child(div().id("ghv-merge-err-x").px(6).py(2).rounded(4).text_size(11.5).text_color(gh.delFg).cursor_pointer()
+                .on_click((_e, cx2) => { this.mergeError = null; cx2.notify(); }).child("✕"))
+          ))
+      );
+    }
+
+    const card = v_flex().id("ghv-merge-box").flex_1().min_w(0).rounded(6)
+      .border_1().border_color(cardBorder).bg(gh.canvas).overflow_hidden()
+      .children(rows.map((row, ri) =>
+        div().w_full().when(ri > 0, (el) => el.border_t(1).border_color(gh.borderMuted)).child(row)
+      ));
+
+    const connector = div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(20)
+      .child(div().w(2).h_full().bg(gh.borderMuted));
+
+    if (!showAvatars) {
+      return v_flex().id("ghv-merge-wrap").flex_none().w_full()
+        .child(connector)
+        .child(card);
+    }
+    return v_flex().id("ghv-merge-wrap").flex_none().w_full()
+      .child(connector)
+      .child(h_flex().w_full().gap(14).items_start()
+        .child(div().flex_none().size(34).rounded(6).bg(gutterBg)
+          .when(gutterBg === gh.raised, (el) => el.border_1().border_color(gh.border))
+          .flex().items_center().justify_center()
+          .child(svg(gutterIcon).size(17).text_color(gutterIconFg)))
+        .child(card));
+  }
+
   renderFilesTab(gh, cx) {
     const files = this.pr?.files ?? [];
     if (!files.length) return div().p(24).text_color(gh.fgMuted).child("No changed files");
@@ -1420,9 +2339,10 @@ export default class GhView extends View {
     const failedChecks = checks.filter((c) => ["FAILURE", "CANCELLED", "TIMED_OUT", "ERROR"].includes((c.conclusion || c.state || "").toUpperCase()));
     const pendingChecks = checks.filter((c) => (c.__typename === "CheckRun" && (c.status || "").toUpperCase() !== "COMPLETED") || (c.state || "").toUpperCase() === "PENDING");
     const passedChecks = checks.length - failedChecks.length - pendingChecks.length;
-    const commitCount = Array.isArray(this.pr?.commits) ? this.pr.commits.length : 0;
+    const commitCount = this.commitsTotalCount || (Array.isArray(this.pr?.commits) ? this.pr.commits.length : 0);
 
     const convCount = this.timeline.reduce((n, item) => {
+      if (item.kind === "commit_group") return n;
       if (item.kind === "review") return n + (item.parsed.blocks.length > 0 ? 1 : 0) + (item.threads ?? []).reduce((s, th) => s + th.comments.length, 0);
       if (item.kind === "thread") return n + item.comments.length;
       return n + 1;
@@ -1472,10 +2392,17 @@ export default class GhView extends View {
     return v_flex().id("gh-view").size_full().min_h(0).overflow_hidden().bg(gh.canvas).text_color(gh.fg).text_size(14)
       .track_focus(this.handle)
       .on_key_down((ev, cx) => {
-        if (ev.key === "escape" && ghCompare.pick) {
-          ghCompare.pick = null;
-          cx.stop_propagation();
-          cx.notify();
+        if (ev.key === "escape") {
+          if (ghCompare.pick) {
+            ghCompare.pick = null;
+            cx.stop_propagation();
+            cx.notify();
+          } else if (this.showMergeMenu || this.mergeConfirming) {
+            this.showMergeMenu = false;
+            this.mergeConfirming = false;
+            cx.stop_propagation();
+            cx.notify();
+          }
         }
       })
       .on_size_change(({ width }, cx) => {
@@ -1501,7 +2428,7 @@ export default class GhView extends View {
               .when(checks.length > 0, (el) => el.child(
                 h_flex().id("ghv-hdr-chk").flex_none().gap(4).items_center().cursor_pointer()
                   .text_color(failedChecks.length ? gh.delFg : pendingChecks.length ? gh.warnFg : gh.fgMuted)
-                  .on_click((_e, cx2) => { this.showChecks = !this.showChecks; cx2.notify(); })
+                  .on_click((_e, cx2) => { this.tab = "conversation"; this.showChecks = !this.showChecks; cx2.notify(); })
                   .child(div().child(failedChecks.length ? "✗" : pendingChecks.length ? "●" : "✓"))
                   .child(div().child(`${passedChecks}/${checks.length}`))
               ).child(div().text_color(gh.border).child("|")))
@@ -1537,6 +2464,7 @@ export default class GhView extends View {
         .child(h_flex().w_full().px(18).gap(6).items_center().bg(gh.surface).border_t(1).border_color(gh.borderSubtle)
           .when(isPr && Boolean(this.pr), (el) => el
             .child(navTab("conversation", ICON.discussion, "Conversation", convCount))
+            .child(navTab("commits", ICON.commit, "Commits", commitCount))
             .child(navTab("files", ICON.fileDiff, "Files changed", this.pr.changedFiles ?? this.pr.files?.length ?? 0)))
           .when(!isPr || !this.pr, (el) => el
             .child(div().py(8).text_size(12.5).text_color(gh.fgMuted).child(String(p.repoName ?? ""))))
@@ -1550,9 +2478,9 @@ export default class GhView extends View {
       // Main Scrollable Body
       // -----------------------------------------------------------------------
       .child(div().flex_1().min_h(0).w_full().overflow_hidden().child(
-        v_flex().id(this.tab === "files" ? "gh-view-scroll-files" : "gh-view-scroll-conv")
+        v_flex().id(this.tab === "files" ? "gh-view-scroll-files" : this.tab === "commits" ? "gh-view-scroll-commits" : "gh-view-scroll-conv")
           .size_full().overflow_y_scrollbar()
-          .track_scroll(this.tab === "files" ? this.filesScroll : this.convScroll)
+          .track_scroll(this.tab === "files" ? this.filesScroll : this.tab === "commits" ? this.commitsScroll : this.convScroll)
           .px(24).py(20).gap(16).items_center()
         .when(this.loading && !this.issue, (el) => el.child(div().p(24).text_color(gh.fgMuted).child("Loading from GitHub…")))
         .when(Boolean(this.error), (el) => el.child(
@@ -1596,39 +2524,15 @@ export default class GhView extends View {
                 } : null,
               }, contentW, gh, cx, showAvatars)
             ))
-            // PR CI checks summary card
-            .when(checks.length > 0, (ck) => ck.child(
-              v_flex().flex_none().w_full()
-                .child(div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(16).child(div().w(2).h_full().bg(gh.borderMuted)))
-                .child(v_flex().flex_none().w_full().rounded(6).border_1().border_color(gh.border).bg(gh.canvas).overflow_hidden()
-                  .child(h_flex().id("ghv-checks-toggle").px(16).py(10).gap(10).items_center().bg(gh.surface).cursor_pointer().hover((s) => s.bg(gh.hover))
-                    .on_click((_e, cx2) => { this.showChecks = !this.showChecks; cx2.notify(); })
-                    .child(div().size(10).rounded(5).bg(failedChecks.length ? gh.delFg : pendingChecks.length ? gh.warnFg : gh.addFg))
-                    .child(div().flex_1().text_size(13).font_semibold().text_color(gh.fgStrong).child(
-                      failedChecks.length ? `${failedChecks.length} of ${checks.length} checks failed`
-                        : pendingChecks.length ? `${pendingChecks.length} of ${checks.length} checks running`
-                        : `All ${checks.length} checks have passed`
-                    ))
-                    .child(div().text_size(12).text_color(gh.link).child(this.showChecks ? "Hide all checks" : "Show all checks")))
-                  .when(this.showChecks, (list) => list.child(v_flex().border_t(1).border_color(gh.border).children(
-                    checks.map((c, ci) => {
-                      const res = (c.conclusion || c.state || "").toUpperCase();
-                      const bad = ["FAILURE", "CANCELLED", "TIMED_OUT", "ERROR"].includes(res);
-                      const pend = (c.__typename === "CheckRun" && (c.status || "").toUpperCase() !== "COMPLETED") || res === "PENDING";
-                      const url = c.detailsUrl || c.targetUrl;
-                      return h_flex().id(`chk-${ci}`).px(16).py(8).gap(10).items_center().text_size(12.5)
-                        .when(ci > 0, (x) => x.border_t(1).border_color(gh.borderSubtle))
-                        .when(Boolean(url), (u) => u.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => openUrl(url)))
-                        .child(div().w(14).font_bold().text_color(bad ? gh.delFg : pend ? gh.warnFg : gh.addFg).child(bad ? "✗" : pend ? "●" : "✓"))
-                        .child(div().flex_1().min_w(0).truncate().text_color(gh.fgStrong).child(c.name || c.context || "check"))
-                        .child(div().text_size(11.5).text_color(gh.fgMuted).child((c.conclusion || c.status || c.state || "").toLowerCase()));
-                    })
-                  ))))
-            ))
-            // Comments, Reviews, and nested Review Threads timeline
+            // Commits, Comments, Reviews, and nested Review Threads timeline
             .children(this.timeline.map((item) => {
               const connector = div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(20)
                 .child(div().w(2).h_full().bg(gh.borderMuted));
+              if (item.kind === "commit_group") {
+                return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
+                  .child(connector)
+                  .child(this.renderCommitGroup(item, showAvatars, gh, mono, cx));
+              }
               if (item.kind === "thread") {
                 return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
                   .child(connector)
@@ -1715,7 +2619,13 @@ export default class GhView extends View {
                     setBody: (nextBody, nextParsed) => { item.rawBody = nextBody; item.parsed = nextParsed; },
                   } : null,
                 }, contentW, gh, cx, showAvatars));
-            }))))
+            }))
+            // PR Mergeability, Conflicts, CI Checks, and Merge Action Box
+            .when(isPr && Boolean(this.pr), (el) => el.child(
+              this.renderMergeBox(gh, mono, showAvatars, checks, failedChecks, pendingChecks, cx)
+            ))))
+          // Commits tab
+          .when(this.tab === "commits", (cm) => cm.child(this.renderCommitsTab(gh, cx)))
           // Files Changed tab
           .when(this.tab === "files", (f) => f.child(this.renderFilesTab(gh, cx))))))
       // Subtle transient error banner if a task checkbox API mutation fails
