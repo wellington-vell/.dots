@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, keys } from "herdr";
+import { spaces, panes, focused, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, keys } from "herdr";
 
 const KEY_LABEL = { escape: "Esc", enter: "Enter", space: "Space", tab: "Tab", backspace: "Backspace", up: "↑", down: "↓", left: "←", right: "→" };
 function formatKey(spec) {
@@ -61,6 +61,8 @@ export default class Tabs extends View {
       for (;;) {
         const c = await nextCommand();
         if (c === "search-open") this.openPanel("search", cx);
+        else if (c === "github-search") { this.openPanel("github", cx); setShared("cc.github.focus", Date.now()); }
+        else if (c === "terminal-focus") this.focusTerminal();
         else if (c === "quick-open") openOverlay({ mod: "quick-open", kind: "dialog", width: 580, height: 420 });
         else if (c === "panel-close") this.closePanel(cx);
         else if (c === "panel-toggle") this.toggleRightPanel(cx);
@@ -76,6 +78,32 @@ export default class Tabs extends View {
 
   railWidth() {
     return window()?.platform === "macos" ? 76 : 44;
+  }
+
+  focusTerminal() {
+    const space = spaces().find((s) => s.active);
+    if (!space) return;
+    const allPanes = panes();
+    const activeTab = space.tabs?.find((t) => t.active);
+    const f = focused();
+
+    if (activeTab) {
+      const focusedInTab = f?.pane && allPanes.find((p) => p.pane === f.pane && p.tab === activeTab.id && p.terminal);
+      const termInTab = focusedInTab ?? allPanes.find((p) => p.tab === activeTab.id && p.terminal);
+      if (termInTab) {
+        run("pane.focus", { pane: termInTab.pane });
+        return;
+      }
+    }
+
+    for (const tab of space.tabs ?? []) {
+      const termPane = allPanes.find((p) => p.tab === tab.id && p.terminal);
+      if (termPane) {
+        run("tab.select", { id: tab.id });
+        run("pane.focus", { pane: termPane.pane });
+        return;
+      }
+    }
   }
 
   savedPanelWidth() {

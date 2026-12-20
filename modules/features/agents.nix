@@ -4,8 +4,38 @@
 }:
 {
   flake.modules.nixos.agents =
-    { pkgs, lib, ... }:
+    {
+      pkgs,
+      config,
+      lib,
+      ...
+    }:
     let
+      jsonFormat = pkgs.formats.json { };
+      normalUsers = lib.filter (u: u.isNormalUser) (lib.attrValues config.users.users);
+
+      claudeKeybindings = jsonFormat.generate "claude-keybindings.json" {
+        "$schema" = "https://www.schemastore.org/claude-code-keybindings.json";
+        bindings = [
+          {
+            context = "Chat";
+            bindings = {
+              f5 = "voice:pushToTalk";
+            };
+          }
+        ];
+      };
+
+      # Merged into writable ~/.claude/settings.json on activation so Claude Code
+      # can still mutate runtime keys (model, plugins, theme, ...) freely.
+      claudeSettingsPatch = jsonFormat.generate "claude-settings-patch.json" {
+        voice = {
+          enabled = true;
+          mode = "tap";
+        };
+        voiceEnabled = true;
+      };
+
       unstable = import inputs.nixpkgs-unstable {
         inherit (pkgs.stdenv.hostPlatform) system;
         config.allowUnfreePredicate =
@@ -69,5 +99,29 @@
         claudeCode
         antigravityCli
       ];
+
+      hjem.extraModules = [
+        {
+          files.".claude/keybindings.json".source = claudeKeybindings;
+        }
+      ];
+
+      system.activationScripts.claudeSettings = lib.stringAfter [ "users" ] ''
+        ${lib.concatMapStringsSep "\n" (u: ''
+          dir=${lib.escapeShellArg "${u.home}/.claude"}
+          target="$dir/settings.json"
+          mkdir -p "$dir"
+          chown --reference=${lib.escapeShellArg u.home} "$dir"
+          tmp="$target.tmp.$$"
+          if [ -s "$target" ] && ${pkgs.jq}/bin/jq -s '.[0] * .[1]' "$target" ${claudeSettingsPatch} >"$tmp" 2>/dev/null; then
+            mv "$tmp" "$target"
+          else
+            rm -f "$tmp"
+            cp ${claudeSettingsPatch} "$target"
+          fi
+          chown --reference=${lib.escapeShellArg u.home} "$target"
+          chmod 644 "$target"
+        '') normalUsers}
+      '';
     };
 }

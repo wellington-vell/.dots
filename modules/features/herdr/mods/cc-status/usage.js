@@ -119,7 +119,7 @@ async function cursorToken() {
   }
   const r = await exec("secret-tool", ["lookup", "service", "cursor-credentials", "account", "cursor-user"], { timeout: 10_000 }).catch(() => null);
   const t = r?.code === 0 ? extract((r.stdout || "").trim()) : null;
-  if (!t) throw new Error("Cursor login not found; run agent login");
+  if (!t) throw new Error("Grok login not found; run grok login");
   return t;
 }
 
@@ -130,7 +130,7 @@ export async function cursorUsage() {
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "Connect-Protocol-Version": "1", "User-Agent": "herdr-command-center" },
     body: "{}",
   });
-  if (res.status === 401 || res.status === 403) throw new Error("Cursor login has expired; run agent login");
+  if (res.status === 401 || res.status === 403) throw new Error("Grok login has expired; run grok login");
   if (!res.ok) throw new Error(`usage endpoint answered ${res.status}`);
   const u = await res.json();
   const plan = u.planUsage ?? {};
@@ -140,7 +140,7 @@ export async function cursorUsage() {
   const windows = [["Included", included], ["Auto", pct(plan.autoPercentUsed)], ["API", pct(plan.apiPercentUsed)]]
     .filter(([, used]) => used !== null)
     .map(([label, used]) => ({ label, used, resetsAt }));
-  if (!windows.length) throw new Error("Cursor plan usage is unavailable");
+  if (!windows.length) throw new Error("Grok plan usage is unavailable");
   return windows;
 }
 

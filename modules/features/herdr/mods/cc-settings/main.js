@@ -59,9 +59,9 @@ export default class Settings extends View {
         .child(card("lin", "Linear", "Open issues across all Linear teams via linear CLI. Free.", d.linear.enabled, () => { d.linear.enabled = !d.linear.enabled; }, [
           row("Check every", every("linear", [5, 10, 15, 30])),
         ]))
-        .child(card("use", "Usage bars", "Plan limits at the foot of the sidebar (Claude via ~/.claude/.credentials.json, Cursor via the CLI login, Antigravity via agy usage).", undefined, null, [
+        .child(card("use", "Usage bars", "Plan limits at the foot of the sidebar (Claude via ~/.claude/.credentials.json, Grok via the CLI login, Antigravity via agy usage).", undefined, null, [
           row("Claude Code", toggle("use-claude", d.usage.claude, () => { d.usage.claude = !d.usage.claude; })),
-          row("Cursor", toggle("use-cursor", d.usage.cursor, () => { d.usage.cursor = !d.usage.cursor; })),
+          row("Grok", toggle("use-cursor", d.usage.cursor, () => { d.usage.cursor = !d.usage.cursor; })),
           row("Antigravity", toggle("use-agy", d.usage.antigravity, () => { d.usage.antigravity = !d.usage.antigravity; })),
         ])))
       .child(h_flex().flex_none().px(20).py(12).gap(8).items_center().border_t(1).border_color(t.border)

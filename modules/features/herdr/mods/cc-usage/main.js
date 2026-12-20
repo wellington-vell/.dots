@@ -3,11 +3,11 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { shared, setShared, theme, run, layout } from "herdr";
+import { shared, setShared, theme, run, layout, props, openOverlay, closeOverlay } from "herdr";
 
 const AGENTS = [
   { key: "claude", name: "Claude", short: "Claude", icon: "icons/claude.svg", tint: false },
-  { key: "cursor", name: "Cursor", short: "Cursor", icon: "icons/cursor.svg", tint: true },
+  { key: "cursor", name: "Grok", short: "Grok", icon: "icons/grok.svg", tint: true },
   { key: "antigravity", name: "Antigravity", short: "Agy", icon: "icons/antigravity.svg", tint: false },
 ];
 const HEADER = 32, SYS_H = 30, PROV_HEAD = 22, ROW = 46, ROW_SHORT = 28, GAP = 8, BAR_GAP = 6, PAD_B = 10;
@@ -106,6 +106,9 @@ function summaryInfo(agentKey, entry) {
 
 export default class Usage extends View {
   init(_props, cx) {
+    this.isPicker = Boolean(props()?.picker);
+    this.handle = cx.focus_handle();
+    this.optimistic = {};
     this.height = 0;
     this.resizeSeq = 0;
     this.wasCollapsed = null;
@@ -113,7 +116,47 @@ export default class Usage extends View {
     try { saved = JSON.parse(localStorage.getItem("cc-usage.ui") || "{}"); } catch {}
     this.open = saved.open !== false;
     this.collapsed = saved.collapsed && typeof saved.collapsed === "object" ? saved.collapsed : {};
-    cx.timer.every(60_000, (cx) => cx.notify());
+    if (!this.isPicker) cx.timer.every(60_000, (cx) => cx.notify());
+  }
+
+  toggleUsageSetting(key, cx) {
+    const cur = shared("cc.settings")?.usage ?? { claude: true, cursor: true, antigravity: true };
+    const currentVal = key in this.optimistic ? this.optimistic[key] : cur[key] !== false;
+    const nextVal = !currentVal;
+    this.optimistic[key] = nextVal;
+    const nextUsage = { ...cur, ...this.optimistic };
+    setShared("cc.settings.update", { patch: { usage: nextUsage }, at: Date.now() });
+    cx.notify();
+  }
+
+  renderPicker(t) {
+    const settingsUsage = shared("cc.settings")?.usage ?? { claude: true, cursor: true, antigravity: true };
+    const providerIcon = (a, size = 14) => a.tint
+      ? svg(a.icon).size(size).flex_none().text_color(t.foreground)
+      : image(a.icon).size(size).flex_none();
+    const toggle = (on) => h_flex().w(30).h(17).p(2).rounded(9).flex_none()
+      .bg(on ? t.accent : t.raised)
+      .border_1().border_color(on ? t.accent : t.input)
+      .justify_start().when(on, (el) => el.justify_end())
+      .child(div().size(11).rounded(6).bg(on ? t.accent_foreground : t.muted));
+
+    return v_flex().id("cc-usage-picker").track_focus(this.handle)
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(props()?.overlay); cx.stop_propagation(); } })
+      .size_full().p(10).gap(4).bg(t.popover ?? t.chrome).text_color(t.foreground).text_size(12.5)
+      .child(h_flex().px(6).pb(4).items_center().justify_between()
+        .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Usage meters"))
+        .child(div().text_size(10).text_color(t.dim).child("Esc")))
+      .children(AGENTS.map((a) => {
+        const liveOn = settingsUsage[a.key] !== false;
+        if (a.key in this.optimistic && this.optimistic[a.key] === liveOn) delete this.optimistic[a.key];
+        const on = a.key in this.optimistic ? this.optimistic[a.key] : liveOn;
+        return h_flex().id(`upick-${a.key}`).h(32).px(8).gap(9).items_center().rounded(7).cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.toggleUsageSetting(a.key, cx))
+          .child(providerIcon(a, 14))
+          .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(a.name))
+          .child(toggle(on));
+      }));
   }
 
   saveUi() {
@@ -136,10 +179,12 @@ export default class Usage extends View {
 
   render(cx) {
     const t = theme();
+    if (this.isPicker) return this.renderPicker(t);
     const collapsed = narrow();
     const data = shared("cc.usage") ?? {};
     const sys = shared("cc.system");
-    const shown = AGENTS.filter((a) => visibleWindows(a.key, data[a.key]).length || data[a.key]?.error);
+    const usageCfg = shared("cc.settings")?.usage ?? { claude: true, cursor: true, antigravity: true };
+    const shown = AGENTS.filter((a) => usageCfg[a.key] !== false && (visibleWindows(a.key, data[a.key]).length || data[a.key]?.error));
     const sysLevel = (hot, warm) => (hot ? t.blocked : warm ? t.working : t.muted);
     const cpuColor = sys ? sysLevel(sys.cpu >= 90, sys.cpu >= 70) : t.muted;
     const ramColor = sys ? sysLevel(sys.pressure >= 4, sys.pressure >= 2) : t.muted;
@@ -191,8 +236,8 @@ export default class Usage extends View {
       ? totalRailItems * RAIL_ROW + Math.max(0, totalRailItems - 1) * RAIL_GAP + railSepH + RAIL_PAD + 1
       : 0;
     const sysExpH = sys ? SYS_H + 1 : 0;
-    const usageExpH = shown.length ? (this.open ? HEADER + openBodyH + 4 : HEADER + 2) : 0;
-    const targetHeight = (sys || shown.length) ? (collapsed ? railHeight : sysExpH + usageExpH) : 0;
+    const usageExpH = (this.open && shown.length) ? HEADER + openBodyH + 4 : HEADER + 2;
+    const targetHeight = collapsed ? railHeight : sysExpH + usageExpH;
     const modeChanged = this.wasCollapsed !== null && this.wasCollapsed !== collapsed;
     this.wasCollapsed = collapsed;
     if (targetHeight !== this.height) {
@@ -210,7 +255,7 @@ export default class Usage extends View {
       }
     }
 
-    if (!sys && !shown.length) return div().id("cc-usage").size_full().bg(t.chrome);
+    if (collapsed && !sys && !shown.length) return div().id("cc-usage").size_full().bg(t.chrome);
 
     const providerIcon = (a, size = 13) => a.tint
       ? svg(a.icon).size(size).flex_none().text_color(t.foreground)
@@ -292,14 +337,14 @@ export default class Usage extends View {
             .child(image("mods/cc-usage/ram.svg").size(15).flex_none())
             .child(div().text_size(11.5).font_medium().text_color(ramColor).child(`${sys.ram}%`)))
       ))
-      .when(shown.length > 0, (el) => el.child(
+      .child(
         v_flex().w_full().border_t(1).border_color(t.border).bg(t.chrome)
           // Expandable section header
           .child(h_flex().id("usage-toggle").h(HEADER).flex_none().px(12).gap(6).items_center().cursor_pointer()
             .hover((s) => s.bg(t.hover))
-            .tooltip(this.open ? "Collapse usage limits" : "Expand usage limits")
-            .on_click((_e, cx) => this.toggleAll(cx))
-            .child(svg(`mods/workspace-chrome/chevron-${this.open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
+            .tooltip(shown.length ? (this.open ? "Collapse usage limits" : "Expand usage limits") : "All usage meters hidden — click the gear to enable")
+            .on_click((_e, cx) => { if (shown.length) this.toggleAll(cx); else openOverlay({ mod: "cc-usage", kind: "popup", width: 224, height: 152, props: { picker: true } }); })
+            .child(svg(`mods/workspace-chrome/chevron-${this.open && shown.length ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
             .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Usage"))
             .child(div().flex_1())
             .when(!this.open && summary.length > 0, (el) => el.child(
@@ -310,16 +355,27 @@ export default class Usage extends View {
                   .child(div().font_medium().text_color(err ? (errSoft ? t.working : t.blocked) : st?.alert ? st.color : t.muted).child(err ? "!" : `${info.pct}%`));
               }))
             ))
-            .when(this.open, (el) => el.child(
+            .when(this.open && shown.length > 0, (el) => el.child(
               div().id("usage-refresh").size(20).flex().items_center().justify_center().rounded(4)
-                .text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
+                .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
                 .tooltip("Refresh usage limits")
                 .on_mouse_down("left", stop)
                 .on_click((_e, cx) => { cx.stop_propagation(); setShared("cc.usage.request", Date.now()); })
-                .child("↻")
+                .child(svg("mods/cc-usage/refresh.svg").size(12))
+            ))
+            .when(this.open || shown.length === 0, (el) => el.child(
+              div().id("usage-settings").size(20).flex().items_center().justify_center().rounded(4)
+                .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
+                .tooltip("Toggle usage meters")
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  openOverlay({ mod: "cc-usage", kind: "popup", width: 224, height: 152, props: { picker: true } });
+                })
+                .child(svg("mods/workspace-chrome/settings.svg").size(12))
             )))
           // Smoothly animated outer usage body
-          .child(
+          .when(shown.length > 0, (el) => el.child(
             div().id("usage-body").w_full().flex_none().overflow_hidden()
               .h(this.open ? openBodyH : 0)
               .opacity(this.open ? 1 : 0)
@@ -357,7 +413,7 @@ export default class Usage extends View {
                     ));
                 }))
               )
-          )
-      ));
+          ))
+      );
   }
 }

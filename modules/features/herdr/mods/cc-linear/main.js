@@ -4,7 +4,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, panes, shared, setShared, theme, run } from "herdr";
+import { spaces, panes, shared, setShared, theme, run, props, openOverlay, closeOverlay } from "herdr";
 
 const linearTabs = globalThis[Symbol.for("herdr.linearTabs.v1")] ??= new Map();
 
@@ -63,6 +63,11 @@ export function linkOf(issue, allPanes, allSpaces) {
 
 export default class Linear extends View {
   init(_props, cx) {
+    this.isPicker = Boolean(props()?.picker);
+    this.handle = cx.focus_handle();
+    this.optimistic = {};
+    if (this.isPicker) return;
+
     try {
       const saved = localStorage.getItem("folded");
       if (saved !== null) this.folded = new Set(JSON.parse(saved));
@@ -73,6 +78,49 @@ export default class Linear extends View {
     const l = shared("cc.linear") ?? {};
     if (shared("cc.settings")?.linear?.enabled !== false && (!l.at || l.notConnected) && !l.running && Date.now() - (l.failedAt ?? 0) > 5 * 60_000)
       setShared("cc.linear.request", Date.now());
+  }
+
+  patchLinearSettings(changes, cx) {
+    const cur = shared("cc.settings")?.linear ?? { enabled: true, everyMin: 10 };
+    Object.assign(this.optimistic, changes);
+    setShared("cc.settings.update", { patch: { linear: { ...cur, ...this.optimistic } }, at: Date.now() });
+    cx.notify();
+  }
+
+  renderPicker(t) {
+    const live = shared("cc.settings")?.linear ?? { enabled: true, everyMin: 10 };
+    for (const k of Object.keys(this.optimistic)) {
+      if (this.optimistic[k] === live[k]) delete this.optimistic[k];
+    }
+    const cfg = { ...live, ...this.optimistic };
+    const toggle = (on) => h_flex().w(30).h(17).p(2).rounded(9).flex_none()
+      .bg(on ? t.accent : t.raised)
+      .border_1().border_color(on ? t.accent : t.input)
+      .justify_start().when(on, (el) => el.justify_end())
+      .child(div().size(11).rounded(6).bg(on ? t.accent_foreground : t.muted));
+    const seg = (id, options, value, pick) => h_flex().p(2).gap(2).rounded(7).bg(t.background).border_1().border_color(t.border)
+      .children(options.map((o) =>
+        div().id(`${id}-${o.id}`).flex_1().py(4).px(6).text_center().rounded(5).text_size(11.5).cursor_pointer()
+          .bg(value === o.id ? t.selected : t.background).text_color(value === o.id ? t.foreground : t.muted)
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => pick(o.id, cx)).child(o.label),
+      ));
+
+    return v_flex().id("cc-lin-picker").track_focus(this.handle)
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(props()?.overlay); cx.stop_propagation(); } })
+      .size_full().p(12).gap(10).bg(t.popover ?? t.chrome).text_color(t.foreground).text_size(12)
+      .child(h_flex().items_center().justify_between()
+        .child(div().text_size(12).font_semibold().child("Linear settings"))
+        .child(div().text_size(10).text_color(t.dim).child("Esc")))
+      .child(h_flex().id("linset-enabled").h(30).px(8).gap(8).items_center().rounded(7).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.patchLinearSettings({ enabled: !cfg.enabled }, cx))
+        .child(div().flex_1().text_color(cfg.enabled ? t.foreground : t.muted).child("Sync Linear"))
+        .child(toggle(Boolean(cfg.enabled))))
+      .when(Boolean(cfg.enabled), (el) => el
+        .child(v_flex().gap(4)
+          .child(div().px(2).text_size(11).text_color(t.dim).child("Check every"))
+          .child(seg("linset-every", [5, 10, 15, 30].map((m) => ({ id: m, label: `${m}m` })), cfg.everyMin, (v, cx) => this.patchLinearSettings({ everyMin: v }, cx)))));
   }
 
   notice(t, data) {
@@ -96,6 +144,7 @@ export default class Linear extends View {
 
   render() {
     const t = theme();
+    if (this.isPicker) return this.renderPicker(t);
     const data = shared("cc.linear") ?? {};
     const prs = shared("cc.github")?.prs ?? [];
     const allPanes = panes(), allSpaces = spaces();
@@ -176,7 +225,16 @@ export default class Linear extends View {
           .child(div().text_size(11).text_color(t.dim).child(issues.length ? String(issues.length) : ""))
           .child(div().flex_1())
           .child(div().id("cc-linear-refresh").text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
-            .on_click(() => refresh()).child(sync ? `${sync} · refresh` : "refresh")))
+            .on_click(() => refresh()).child(sync ? `${sync} · refresh` : "refresh"))
+          .child(div().id("cc-linear-settings").size(20).flex_none().flex().items_center().justify_center().rounded(4).cursor_pointer()
+            .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .tooltip("Linear settings")
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              openOverlay({ mod: "cc-linear", kind: "popup", width: 252, height: 152, props: { picker: true } });
+            })
+            .child(svg("mods/workspace-chrome/settings.svg").size(12))))
         .when(teamNames.length > 1, (el) => el.child(h_flex().gap(4).flex_wrap()
           .children(teamNames.map((name) => chip(name, name, allIssues.filter((i) => i.team === name).length))))))
       .when(Boolean(notice), (el) => el.child(notice))

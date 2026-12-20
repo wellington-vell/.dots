@@ -1,40 +1,43 @@
-// GitHub PRs and Issues panel for the active space's repository, with GitHub-style filter input,
-// context-aware auto-suggest (qualifiers, labels, users, milestones, branches), and full cursor pagination.
+// GitHub PRs and Issues panel for the active space's repository.
+// Instant local filtering + live debounced GitHub GraphQL search, quick filter chips,
+// clickable labels, floating qualifier auto-suggest, and full cursor pagination.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, shared, setShared, theme, run, exec, knownAgents, checking } from "herdr";
+import { spaces, panes, focused, shared, setShared, theme, run, exec, knownAgents, checking, props, openOverlay, closeOverlay } from "herdr";
 import {
-  DEFAULT_QUERY,
+  TRANSIENT_ERROR,
   GH_META_QUERY,
   GH_PR_PAGE_QUERY,
   GH_ISSUE_PAGE_QUERY,
   GH_SEARCH_QUERY,
+  countChecks,
   normalizeQuery,
-  isDefaultOpenQuery,
+  isDefaultView,
   buildSearchQuery,
+  parseFilterQuery,
+  matchesLocal,
+  toggleLabelInQuery,
+  shouldAutoSuggest,
   getSuggestions,
   applySuggestion,
 } from "./filter.js";
 
 const spaceCwd = globalThis[Symbol.for("herdr.spaceCwd.v1")] ??= new Map();
 const ghTabs = globalThis[Symbol.for("herdr.ghTabs.v1")] ??= new Map();
-const FAILED = new Set(["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "ERROR", "STARTUP_FAILURE"]);
+const SEARCH_TTL_MS = 3 * 60_000;
+const DEBOUNCE_MS = 320;
 
-function ciState(rollup) {
-  if (!rollup?.length) return { ci: "none", failed: [] };
-  const failed = [];
-  let pending = false;
-  for (const c of rollup) {
-    const result = (c.conclusion || c.state || "").toUpperCase();
-    if (FAILED.has(result)) failed.push({ name: c.name || c.context || "check", url: c.detailsUrl || c.targetUrl || null });
-    else if ((c.__typename === "CheckRun" && (c.status || "").toUpperCase() !== "COMPLETED") || result === "PENDING" || result === "EXPECTED") pending = true;
+async function execGh(args, cwd, timeout = 25_000) {
+  let res = await exec("gh", args, { cwd, timeout });
+  if (res.code !== 0 && TRANSIENT_ERROR.test(res.stderr || res.stdout || "")) {
+    res = await exec("gh", args, { cwd, timeout });
   }
-  return { ci: failed.length ? "fail" : pending ? "pending" : "pass", failed };
+  return res;
 }
 
 function mapPrNode(p, space, entry) {
-  const rollup = p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
+  const contexts = p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts ?? null;
   return {
     kind: "pr",
     space: space?.id ?? "", spaceName: space?.name ?? "", repo: entry.repo, repoName: entry.name,
@@ -43,11 +46,13 @@ function mapPrNode(p, space, entry) {
     draft: Boolean(p.isDraft),
     branch: p.headRefName ?? "", base: p.baseRefName ?? "",
     author: p.author?.login ?? "",
+    assignees: (p.assignees?.nodes ?? []).map((u) => u?.login).filter(Boolean),
+    reviewRequests: (p.reviewRequests?.nodes ?? []).map((r) => r?.requestedReviewer?.login).filter(Boolean),
     labels: (p.labels?.nodes ?? []).map((l) => ({ name: l.name, color: l.color ?? "" })),
     additions: Number(p.additions) || 0, deletions: Number(p.deletions) || 0,
     updatedAt: p.updatedAt ? Date.parse(p.updatedAt) : 0,
     review: p.reviewDecision ?? "",
-    ...ciState(rollup),
+    ...countChecks(contexts),
   };
 }
 
@@ -58,6 +63,7 @@ function mapIssueNode(i, space, entry) {
     number: i.number, title: i.title, url: i.url,
     state: String(i.state || "OPEN").toUpperCase(),
     author: i.author?.login ?? "",
+    assignees: (i.assignees?.nodes ?? []).map((u) => u?.login).filter(Boolean),
     labels: (i.labels?.nodes ?? []).map((l) => ({ name: l.name, color: l.color ?? "" })),
     comments: Number(i.comments?.totalCount) || 0,
     updatedAt: i.updatedAt ? Date.parse(i.updatedAt) : 0,
@@ -126,11 +132,15 @@ const openUrl = (url) => url && exec("xdg-open", [url]);
 
 export default class GitHub extends View {
   init(_props, cx) {
+    this.isPicker = Boolean(props()?.picker);
+    this.handle = cx.focus_handle();
+    this.optimistic = {};
+    if (this.isPicker) return;
+
     const savedTab = localStorage.getItem("filter");
     this.tab = savedTab === "issues" ? "issues" : "prs";
     this.claude = ["claude"];
     this.lastAsked = 0;
-    this.handle = cx.focus_handle();
     this.scroll = ScrollHandle.new();
     // Per-repo pagination & search cache keyed by entry.repo
     this.cache = new Map();
@@ -138,56 +148,82 @@ export default class GitHub extends View {
     this.meta = new Map();
     this.metaLoading = new Set();
 
-    // Per-tab filter queries (trailing space lets auto-suggest show qualifiers immediately on focus)
-    this.draft = { prs: `${DEFAULT_QUERY} `, issues: `${DEFAULT_QUERY} ` };
-    this.applied = { prs: DEFAULT_QUERY, issues: DEFAULT_QUERY };
+    // Per-tab search query (input starts clean/empty!)
+    this.query = { prs: "", issues: "" };
 
     this.inputFocused = false;
     this.suggestOpen = false;
+    this.suggestForce = false;
     this.suggestIdx = 0;
     this.suggestPicked = false;
+    this.debounceSeq = 0;
+    this.cursorIdx = -1;
+    this.lastShownItems = [];
+    this.showTop = false;
+    this.scrollCheckPending = false;
+    this.lastFocusTs = shared("cc.github.focus") ?? 0;
     this._lastEntry = null;
     this._lastSpace = null;
     this._lastState = null;
-    this._lastSug = { tok: null, items: [] };
+    this._lastRepo = null;
+    this._lastSug = { tok: null, kind: "none", items: [] };
+    this._scheduledEnsureKey = "";
 
     this.input = InputState.new({
-      value: this.draft[this.tab],
-      placeholder: "Filter (e.g. is:open author:@me label:bug)…",
+      value: "",
+      placeholder: "Search #123, title, branch, label:…",
     });
     this.input.on("focus", (_e, cx) => {
       this.inputFocused = true;
-      this.suggestOpen = true;
+      this.cursorIdx = -1;
+      const cur = this.query[this.tab] ?? "";
+      this.suggestOpen = shouldAutoSuggest(cur, this.cursorPos(cur));
+      this.suggestForce = false;
       this.suggestIdx = 0;
       this.suggestPicked = false;
       cx.notify();
     });
     this.input.on("blur", (_e, cx) => {
       this.inputFocused = false;
-      cx.timer.after(140, (cx) => {
+      cx.timer.after(120, (cx) => {
         if (!this.inputFocused) {
           this.suggestOpen = false;
+          this.suggestForce = false;
           this.suggestPicked = false;
           cx.notify();
         }
       });
     });
     this.input.on("change", (_e, cx) => {
-      this.draft[this.tab] = this.input.value();
-      this.suggestOpen = true;
+      const val = this.input.value();
+      this.query[this.tab] = val;
+      this.suggestForce = false;
+      this.suggestOpen = shouldAutoSuggest(val, this.cursorPos(val));
       this.suggestIdx = 0;
       this.suggestPicked = false;
+      this.cursorIdx = -1;
+      this.scroll.scroll_to_item(0);
+      this.scheduleRemoteSearch(cx);
       cx.notify();
     });
     this.input.on("submit", (_e, cx) => {
       const sug = this.computeSuggestions();
-      if (this.suggestOpen && this.suggestPicked && sug.items[this.suggestIdx]) {
-        this.acceptSuggestion(sug.tok, sug.items[this.suggestIdx], false, cx);
+      const picked = this.suggestOpen && sug.items[this.suggestIdx];
+      if (picked && (this.suggestPicked || sug.kind === "key")) {
+        this.acceptSuggestion(sug.tok, picked, picked.complete, cx);
+        return;
+      }
+      if (!this.suggestOpen && this.cursorIdx >= 0 && this.lastShownItems[this.cursorIdx]) {
+        const item = this.lastShownItems[this.cursorIdx];
+        openGhTab(item.kind ?? (this.tab === "prs" ? "pr" : "issue"), item);
         return;
       }
       this.suggestOpen = false;
+      this.suggestForce = false;
       this.suggestPicked = false;
-      this.applyFilter(cx);
+      this.debounceSeq++;
+      this.triggerRemoteSearch(1, cx, { force: true });
+      cx.notify();
     });
 
     if (checking()) return;
@@ -196,6 +232,40 @@ export default class GitHub extends View {
       const found = (await knownAgents().catch(() => [])).find((a) => a.key === "claude");
       if (found?.run?.length) this.claude = found.run;
     });
+  }
+
+  close() {
+    try { this.input?.release(); } catch {}
+    try { this.scroll?.release(); } catch {}
+  }
+
+  focusSearch(cx) {
+    const apply = () => {
+      const val = this.input.value();
+      try {
+        this.input.focus();
+        if (val) this.input.set_selected_range({ start: 0, end: val.length });
+      } catch {}
+    };
+    apply();
+    cx.timer.after(50, () => apply());
+    this.inputFocused = true;
+    cx.notify();
+  }
+
+  placeholderFor(tab) {
+    return tab === "prs"
+      ? "Search PRs (#123, title, branch, label:…)"
+      : "Search issues (#123, title, author:…, label:…)";
+  }
+
+  cursorPos(text) {
+    let cursor = text.length;
+    try {
+      const sel = this.input.selected_range();
+      if (sel && Number.isFinite(sel.end)) cursor = sel.end;
+    } catch {}
+    return cursor;
   }
 
   effectiveMeta(entry) {
@@ -233,12 +303,12 @@ export default class GitHub extends View {
     this.metaLoading.add(slug);
     cx.spawn(async (cx) => {
       try {
-        const res = await exec("gh", [
+        const res = await execGh([
           "api", "graphql",
           "-f", `owner=${owner}`,
           "-f", `name=${name}`,
           "-f", `query=${GH_META_QUERY}`,
-        ], { cwd: entry.repo, timeout: 20_000 });
+        ], entry.repo, 20_000);
         if (res.code === 0) {
           const data = JSON.parse(res.stdout || "{}")?.data;
           const r = data?.repository;
@@ -260,61 +330,96 @@ export default class GitHub extends View {
   }
 
   computeSuggestions() {
-    const text = this.draft[this.tab] ?? "";
-    let cursor = text.length;
-    try {
-      const sel = this.input.selected_range();
-      if (sel && Number.isFinite(sel.end)) cursor = sel.end;
-    } catch {}
-    return getSuggestions(text, cursor, this.tab, this.effectiveMeta(this._lastEntry));
+    const text = this.query[this.tab] ?? "";
+    const cursor = this.cursorPos(text);
+    return getSuggestions(text, cursor, this.tab, this.effectiveMeta(this._lastEntry), this.suggestForce);
   }
 
   acceptSuggestion(tok, item, autoRun, cx) {
     if (!tok || !item) return;
-    const cur = this.draft[this.tab] ?? "";
+    const cur = this.query[this.tab] ?? "";
     const { text, cursor } = applySuggestion(cur, tok, item);
-    this.draft[this.tab] = text;
+    this.query[this.tab] = text;
     this.input.set_value(text);
     try { this.input.set_selected_range({ start: cursor, end: cursor }); } catch {}
     this.input.focus();
     this.inputFocused = true;
     this.suggestIdx = 0;
     this.suggestPicked = false;
-    this.suggestOpen = !autoRun || !item.complete;
-    if (autoRun && item.complete) {
-      this.applyFilter(cx);
-    } else {
-      cx.notify();
+    this.suggestForce = false;
+    // If accepting a key (`label:`), immediately show its value suggestions!
+    this.suggestOpen = !item.complete;
+    this.scroll.scroll_to_item(0);
+    if (item.complete) {
+      this.debounceSeq++;
+      if (autoRun) this.triggerRemoteSearch(1, cx);
+      else this.scheduleRemoteSearch(cx);
     }
+    cx.notify();
+  }
+
+  toggleQualifierMenu(cx) {
+    if (this.suggestOpen && this.suggestForce) {
+      this.suggestOpen = false;
+      this.suggestForce = false;
+      this.suggestPicked = false;
+      cx.notify();
+      return;
+    }
+    this.input.focus();
+    this.inputFocused = true;
+    this.suggestForce = true;
+    this.suggestOpen = true;
+    this.suggestIdx = 0;
+    this.suggestPicked = false;
+    cx.notify();
   }
 
   switchTab(nextTab, cx) {
     if (nextTab === this.tab) return;
-    this.draft[this.tab] = this.input.value();
+    this.query[this.tab] = this.input.value();
     this.tab = nextTab;
     localStorage.setItem("filter", nextTab);
-    const val = this.draft[nextTab];
+    const val = this.query[nextTab] ?? "";
     this.input.set_value(val);
     try { this.input.set_selected_range({ start: val.length, end: val.length }); } catch {}
     this.suggestOpen = false;
+    this.suggestForce = false;
     this.suggestIdx = 0;
     this.suggestPicked = false;
+    this.cursorIdx = -1;
     this.scroll.scroll_to_item(0);
-    // If the destination tab has an active non-default search not yet fetched for the current repo, trigger it.
-    if (!isDefaultOpenQuery(this.applied[nextTab]) && this._lastEntry && this._lastState) {
-      this.ensureSearchLoaded(this._lastEntry, this._lastState, this._lastSpace, cx);
+    this.showTop = false;
+    if (!isDefaultView(val)) {
+      this.triggerRemoteSearch(1, cx);
     }
     cx.notify();
   }
 
-  resetFilter(cx) {
-    this.draft[this.tab] = `${DEFAULT_QUERY} `;
-    this.applied[this.tab] = DEFAULT_QUERY;
-    this.input.set_value(this.draft[this.tab]);
-    try { this.input.set_selected_range({ start: this.draft[this.tab].length, end: this.draft[this.tab].length }); } catch {}
+  toggleLabelFilter(labelName, cx) {
+    const next = toggleLabelInQuery(this.query[this.tab], labelName);
+    this.query[this.tab] = next;
+    this.input.set_value(next);
     this.suggestOpen = false;
+    this.suggestForce = false;
+    this.cursorIdx = -1;
+    this.scroll.scroll_to_item(0);
+    this.debounceSeq++;
+    if (!isDefaultView(next)) {
+      this.triggerRemoteSearch(1, cx);
+    }
+    cx.notify();
+  }
+
+  clearSearchText(cx) {
+    this.query[this.tab] = "";
+    this.input.set_value("");
+    this.suggestOpen = false;
+    this.suggestForce = false;
     this.suggestIdx = 0;
     this.suggestPicked = false;
+    this.cursorIdx = -1;
+    this.debounceSeq++;
     if (this._lastState) {
       this._lastState.page[this.tab] = 1;
       this._lastState.error = null;
@@ -323,22 +428,35 @@ export default class GitHub extends View {
     cx.notify();
   }
 
-  applyFilter(cx) {
-    const q = normalizeQuery(this.input.value());
-    this.applied[this.tab] = q;
-    this.draft[this.tab] = q ? `${q} ` : "";
-    if (this._lastState) {
-      this._lastState.error = null;
-      this._lastState.page[this.tab] = 1;
-    }
-    this.scroll.scroll_to_item(0);
-    if (!isDefaultOpenQuery(q) && this._lastEntry && this._lastState) {
-      this.fetchSearchPage(1, q, this._lastEntry, this._lastState, this._lastSpace, cx);
-    } else {
-      cx.notify();
-    }
+  resetAllFilters(cx) {
+    this.clearSearchText(cx);
   }
 
+  scheduleRemoteSearch(cx) {
+    const seq = ++this.debounceSeq;
+    const tab = this.tab;
+    const q = normalizeQuery(this.query[tab]);
+    if (isDefaultView(q)) return;
+    // Wait for a value if the user just typed a bare qualifier like `label:` or `author:`.
+    if (/(?:^|\s)-?[a-z-]+:$/i.test(q)) return;
+    cx.timer.after(DEBOUNCE_MS, (cx) => {
+      if (this.debounceSeq !== seq || this.tab !== tab) return;
+      this.triggerRemoteSearch(1, cx);
+    });
+  }
+
+  triggerRemoteSearch(targetPage, cx, opts = {}) {
+    const entry = this._lastEntry;
+    const state = this._lastState;
+    const space = this._lastSpace;
+    if (!entry?.name || !state || checking()) return;
+    const tab = this.tab;
+    const q = this.query[tab];
+    if (isDefaultView(q)) return;
+    this.fetchSearchPage(targetPage, tab, q, entry, state, space, cx, opts);
+  }
+
+  // Updates page 1 in place on background syncs without wiping search cache or current page.
   getRepoState(entry, syncAt) {
     if (!entry?.repo) return null;
     const key = entry.repo;
@@ -349,7 +467,7 @@ export default class GitHub extends View {
     const prTotal = Number.isFinite(Number(entry.prTotal)) ? Number(entry.prTotal) : prList.length;
     const issTotal = Number.isFinite(Number(entry.issueTotal)) ? Number(entry.issueTotal) : issList.length;
 
-    if (!prev || prev.syncAt !== syncAt) {
+    if (!prev) {
       const state = {
         syncAt,
         pageSize,
@@ -366,7 +484,7 @@ export default class GitHub extends View {
           hasMore: Boolean(entry.issuePageInfo?.hasNextPage),
           total: issTotal,
         },
-        // Map<searchKey, { pages, cursors, hasMore, total, page, loadingPage, error }>
+        // Map<searchKey, { pages, cursors, hasMore, total, page, loadingPage, error, fetchedAt, seq }>
         searches: new Map(),
         loadingPage: null,
         error: null,
@@ -374,50 +492,106 @@ export default class GitHub extends View {
       this.cache.set(key, state);
       return state;
     }
+
+    if (prev.syncAt !== syncAt) {
+      prev.syncAt = syncAt;
+      prev.pageSize = pageSize;
+      prev.pr.pages[0] = prList;
+      prev.pr.cursors[1] = entry.prPageInfo?.endCursor ?? null;
+      prev.pr.total = prTotal;
+      if (prev.page.prs === 1) {
+        prev.pr.pages.length = 1;
+        prev.pr.cursors.length = 2;
+        prev.pr.hasMore = Boolean(entry.prPageInfo?.hasNextPage);
+      }
+      prev.issue.pages[0] = issList;
+      prev.issue.cursors[1] = entry.issuePageInfo?.endCursor ?? null;
+      prev.issue.total = issTotal;
+      if (prev.page.issues === 1) {
+        prev.issue.pages.length = 1;
+        prev.issue.cursors.length = 2;
+        prev.issue.hasMore = Boolean(entry.issuePageInfo?.hasNextPage);
+      }
+    }
     return prev;
   }
 
-  ensureSearchLoaded(entry, state, space, cx) {
-    const q = this.applied[this.tab];
-    if (isDefaultOpenQuery(q) || !entry?.name) return;
-    const fullQ = buildSearchQuery(entry.name, this.tab, q);
-    const sKey = `${this.tab}:${fullQ}`;
-    if (!state.searches.has(sKey)) {
-      this.fetchSearchPage(1, q, entry, state, space, cx);
+  // Pool of locally known items for instant 0ms client-side filtering while typing or waiting on GitHub.
+  localMatches(tab, rawQuery, state, entry) {
+    if (!state) return [];
+    const seen = new Map();
+    const bucket = tab === "prs" ? state.pr : state.issue;
+    for (const page of bucket.pages) {
+      for (const item of page) {
+        if (item?.number != null && !seen.has(item.number)) seen.set(item.number, item);
+      }
     }
+    // Also include previously fetched search items for this tab (e.g. closed/merged items already cached).
+    const prefix = `${tab}:`;
+    for (const [k, sb] of state.searches) {
+      if (!k.startsWith(prefix)) continue;
+      for (const page of sb.pages) {
+        for (const item of page) {
+          if (item?.number != null && !seen.has(item.number)) seen.set(item.number, item);
+        }
+      }
+    }
+    const parsed = parseFilterQuery(rawQuery);
+    const viewer = this.effectiveMeta(entry).viewer;
+    const matched = [];
+    for (const item of seen.values()) {
+      if (matchesLocal(item, tab, parsed, { viewer })) matched.push(item);
+    }
+    matched.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || (b.number || 0) - (a.number || 0));
+    return matched;
   }
 
-  fetchSearchPage(targetPage, rawQuery, entry, state, space, cx) {
+  fetchSearchPage(targetPage, tab, rawQuery, entry, state, space, cx, opts = {}) {
     if (!entry?.name || !state) return;
-    const tab = this.tab;
     const fullQ = buildSearchQuery(entry.name, tab, rawQuery);
     const sKey = `${tab}:${fullQ}`;
     let bucket = state.searches.get(sKey);
-    if (!bucket) {
-      bucket = { pages: [], cursors: [null], hasMore: true, total: 0, page: 1, loadingPage: null, error: null };
-      state.searches.set(sKey, bucket);
-    }
-    if (bucket.loadingPage !== null) return;
-    const page = Math.max(1, targetPage);
+    const stale = Boolean(bucket && bucket.fetchedAt && Date.now() - bucket.fetchedAt > SEARCH_TTL_MS);
 
-    if (page <= bucket.pages.length) {
+    if (!bucket) {
+      bucket = {
+        pages: [], cursors: [null], hasMore: true, total: 0, page: 1,
+        loadingPage: null, error: null, fetchedAt: 0, seq: 0,
+      };
+      state.searches.set(sKey, bucket);
+    } else if ((opts.force || stale) && targetPage === 1 && bucket.loadingPage === null) {
+      // Stale-while-revalidate: keep existing pages visible while refetching page 1 cleanly!
+      bucket.cursors = [null];
+      bucket.hasMore = true;
+    }
+
+    const page = Math.max(1, targetPage);
+    const refreshingPage1 = Boolean((opts.force || stale) && page === 1 && bucket.pages.length > 0);
+
+    if (bucket.loadingPage !== null) return;
+    if (!refreshingPage1 && page <= bucket.pages.length) {
       bucket.page = page;
       bucket.error = null;
       this.scroll.scroll_to_item(0);
       cx.notify();
       return;
     }
-    if (!bucket.hasMore) return;
+    if (!refreshingPage1 && !bucket.hasMore) return;
 
+    const seq = ++bucket.seq;
     bucket.loadingPage = page;
     bucket.error = null;
-    const syncAt = state.syncAt;
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        while (state.syncAt === syncAt && bucket.pages.length < page && bucket.hasMore) {
-          const after = bucket.cursors[bucket.pages.length];
+        const nextPages = refreshingPage1 ? [] : [...bucket.pages];
+        const nextCursors = refreshingPage1 ? [null] : [...bucket.cursors];
+        let hasMore = refreshingPage1 ? true : bucket.hasMore;
+        let total = bucket.total;
+
+        while (bucket.seq === seq && nextPages.length < page && hasMore) {
+          const after = nextCursors[nextPages.length];
           const args = [
             "api", "graphql",
             "-f", `q=${fullQ}`,
@@ -425,27 +599,35 @@ export default class GitHub extends View {
             "-f", `query=${GH_SEARCH_QUERY}`,
           ];
           if (after) args.push("-f", `after=${after}`);
-          const res = await exec("gh", args, { cwd: entry.repo, timeout: 25_000 });
+          const res = await execGh(args, entry.repo, 25_000);
           if (res.code !== 0) throw new Error((res.stderr || "gh search failed").trim().split("\n")[0]);
           const parsed = JSON.parse(res.stdout || "{}");
           const s = parsed?.data?.search;
           if (!s) throw new Error(parsed?.errors?.[0]?.message || "Empty search response");
 
           const items = (s.nodes ?? []).filter(Boolean).map((n) =>
-            n.__typename === "PullRequest" ? mapPrNode(n, space, entry) : mapIssueNode(n, space, entry)
+            n.__typename === "PullRequest" ? mapPrNode(n, space, entry) : mapIssueNode(n, space, entry),
           );
-          bucket.pages.push(items);
-          bucket.cursors[bucket.pages.length] = s.pageInfo?.endCursor ?? null;
-          bucket.hasMore = Boolean(s.pageInfo?.hasNextPage);
-          bucket.total = Number(s.issueCount) || 0;
+          nextPages.push(items);
+          nextCursors[nextPages.length] = s.pageInfo?.endCursor ?? null;
+          hasMore = Boolean(s.pageInfo?.hasNextPage);
+          total = Number(s.issueCount) || 0;
         }
-        if (state.syncAt !== syncAt) return;
+        if (bucket.seq !== seq) return;
+        bucket.pages = nextPages;
+        bucket.cursors = nextCursors;
+        bucket.hasMore = hasMore;
+        bucket.total = total;
+        bucket.fetchedAt = Date.now();
         bucket.page = Math.min(page, Math.max(1, bucket.pages.length));
-        this.scroll.scroll_to_item(0);
+        bucket.error = null;
+        if (!refreshingPage1) this.scroll.scroll_to_item(0);
       } catch (e) {
-        if (state.syncAt === syncAt) bucket.error = String(e?.message ?? e).slice(0, 140);
+        if (bucket.seq === seq) {
+          bucket.error = String(e?.message ?? e).slice(0, 140);
+        }
       } finally {
-        if (state.syncAt === syncAt) {
+        if (bucket.seq === seq) {
           bucket.loadingPage = null;
           cx.notify();
         }
@@ -460,14 +642,14 @@ export default class GitHub extends View {
     if (!cursor || !entry.name) return false;
     const [owner, name] = entry.name.split("/");
     const query = kind === "pr" ? GH_PR_PAGE_QUERY : GH_ISSUE_PAGE_QUERY;
-    const res = await exec("gh", [
+    const res = await execGh([
       "api", "graphql",
       "-f", `owner=${owner}`,
       "-f", `name=${name}`,
       "-F", `first=${state.pageSize}`,
       "-f", `after=${cursor}`,
       "-f", `query=${query}`,
-    ], { cwd: entry.repo, timeout: 25_000 });
+    ], entry.repo, 25_000);
     if (res.code !== 0) throw new Error((res.stderr || "gh api graphql failed").trim().split("\n")[0]);
     const parsed = JSON.parse(res.stdout || "{}");
     const conn = kind === "pr" ? parsed?.data?.repository?.pullRequests : parsed?.data?.repository?.issues;
@@ -486,20 +668,21 @@ export default class GitHub extends View {
 
   goToPage(targetPage, entry, state, space, cx) {
     if (!state) return;
-    const appliedQ = this.applied[this.tab];
-    if (!isDefaultOpenQuery(appliedQ)) {
-      this.fetchSearchPage(targetPage, appliedQ, entry, state, space, cx);
+    const tab = this.tab;
+    if (!isDefaultView(this.query[tab])) {
+      this.fetchSearchPage(targetPage, tab, this.query[tab], entry, state, space, cx);
       return;
     }
 
     if (state.loadingPage !== null) return;
-    const kind = this.tab === "prs" ? "pr" : "issue";
+    const kind = tab === "prs" ? "pr" : "issue";
     const bucket = state[kind];
     const page = Math.max(1, targetPage);
 
     if (page <= bucket.pages.length) {
-      state.page[this.tab] = page;
+      state.page[tab] = page;
       state.error = null;
+      this.cursorIdx = -1;
       this.scroll.scroll_to_item(0);
       cx.notify();
       return;
@@ -518,7 +701,8 @@ export default class GitHub extends View {
           if (!ok) break;
         }
         if (state.syncAt !== syncAt) return;
-        state.page[this.tab] = Math.min(page, Math.max(1, bucket.pages.length));
+        state.page[tab] = Math.min(page, Math.max(1, bucket.pages.length));
+        this.cursorIdx = -1;
         this.scroll.scroll_to_item(0);
       } catch (e) {
         if (state.syncAt === syncAt) state.error = String(e?.message ?? e).slice(0, 120);
@@ -531,13 +715,90 @@ export default class GitHub extends View {
     });
   }
 
+  manualRefresh(cx) {
+    if (this._lastState) {
+      this._lastState.searches.clear();
+    }
+    setShared("cc.github.request", Date.now());
+    if (!isDefaultView(this.query[this.tab])) {
+      this.triggerRemoteSearch(1, cx, { force: true });
+    }
+    cx.notify();
+  }
+
+  scheduleScrollCheck(cx) {
+    if (this.scrollCheckPending) return;
+    this.scrollCheckPending = true;
+    cx.timer.after(80, (cx) => {
+      this.scrollCheckPending = false;
+      const next = (this.scroll?.offset?.()?.y ?? 0) > 220;
+      if (next !== this.showTop) {
+        this.showTop = next;
+        cx.notify();
+      }
+    });
+  }
+
   fixCi(p) {
-    const failed = p.failed?.[0];
-    run("tab.new", { space: p.space, name: `fix CI #${p.number}`, folder: p.repo, argv: this.claude, task: `/fix-ci ${failed?.url ?? p.url}` });
+    const failedUrl = p.failed?.[0]?.url ?? (p.url ? `${p.url}/checks` : "");
+    run("tab.new", { space: p.space, name: `fix CI #${p.number}`, folder: p.repo, argv: this.claude, task: `/fix-ci ${failedUrl}` });
+  }
+
+  patchGithubSettings(changes, cx) {
+    const cur = shared("cc.settings")?.github ?? { enabled: true, everyMin: 5, reviews: "direct" };
+    Object.assign(this.optimistic, changes);
+    setShared("cc.settings.update", { patch: { github: { ...cur, ...this.optimistic } }, at: Date.now() });
+    cx.notify();
+  }
+
+  renderPicker(t) {
+    const live = shared("cc.settings")?.github ?? { enabled: true, everyMin: 5, reviews: "direct" };
+    for (const k of Object.keys(this.optimistic)) {
+      if (this.optimistic[k] === live[k]) delete this.optimistic[k];
+    }
+    const cfg = { ...live, ...this.optimistic };
+    const toggle = (on) => h_flex().w(30).h(17).p(2).rounded(9).flex_none()
+      .bg(on ? t.accent : t.raised)
+      .border_1().border_color(on ? t.accent : t.input)
+      .justify_start().when(on, (el) => el.justify_end())
+      .child(div().size(11).rounded(6).bg(on ? t.accent_foreground : t.muted));
+    const seg = (id, options, value, pick) => h_flex().p(2).gap(2).rounded(7).bg(t.background).border_1().border_color(t.border)
+      .children(options.map((o) =>
+        div().id(`${id}-${o.id}`).flex_1().py(4).px(6).text_center().rounded(5).text_size(11.5).cursor_pointer()
+          .bg(value === o.id ? t.selected : t.background).text_color(value === o.id ? t.foreground : t.muted)
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => pick(o.id, cx)).child(o.label),
+      ));
+
+    return v_flex().id("cc-gh-picker").track_focus(this.handle)
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(props()?.overlay); cx.stop_propagation(); } })
+      .size_full().p(12).gap(10).bg(t.popover ?? t.chrome).text_color(t.foreground).text_size(12)
+      .child(h_flex().items_center().justify_between()
+        .child(div().text_size(12).font_semibold().child("GitHub settings"))
+        .child(div().text_size(10).text_color(t.dim).child("Esc")))
+      .child(h_flex().id("ghset-enabled").h(30).px(8).gap(8).items_center().rounded(7).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.patchGithubSettings({ enabled: !cfg.enabled }, cx))
+        .child(div().flex_1().text_color(cfg.enabled ? t.foreground : t.muted).child("Sync GitHub"))
+        .child(toggle(Boolean(cfg.enabled))))
+      .when(Boolean(cfg.enabled), (el) => el
+        .child(v_flex().gap(4)
+          .child(div().px(2).text_size(11).text_color(t.dim).child("Check every"))
+          .child(seg("ghset-every", [3, 5, 10].map((m) => ({ id: m, label: `${m} min` })), cfg.everyMin, (v, cx) => this.patchGithubSettings({ everyMin: v }, cx))))
+        .child(v_flex().gap(4)
+          .child(div().px(2).text_size(11).text_color(t.dim).child("Review requests"))
+          .child(seg("ghset-rev", [{ id: "direct", label: "Asked of me" }, { id: "all", label: "Incl. teams" }], cfg.reviews, (v, cx) => this.patchGithubSettings({ reviews: v }, cx)))));
   }
 
   render(cx) {
     const t = theme();
+    if (this.isPicker) return this.renderPicker(t);
+
+    const focusTs = shared("cc.github.focus");
+    if (typeof focusTs === "number" && focusTs !== this.lastFocusTs) {
+      this.lastFocusTs = focusTs;
+      cx.timer.after(0, (cx2) => this.focusSearch(cx2));
+    }
     const space = spaces().find((s) => s.active);
     const gh = shared("cc.github") ?? {};
     const entry = repoForSpace(gh, space);
@@ -547,49 +808,96 @@ export default class GitHub extends View {
     this._lastState = state;
     if (entry) this.ensureMeta(entry, cx);
 
+    const tab = this.tab;
+    const rawQuery = this.query[tab] ?? "";
+    const isFiltered = !isDefaultView(rawQuery);
+
     const pageSize = state?.pageSize ?? 30;
     const prTotal = state?.pr.total ?? 0;
     const issTotal = state?.issue.total ?? 0;
-    const appliedQ = this.applied[this.tab];
-    const isFiltered = !isDefaultOpenQuery(appliedQ);
 
-    if (isFiltered && entry && state) {
-      const sKey = `${this.tab}:${buildSearchQuery(entry.name, this.tab, appliedQ)}`;
-      if (!state.searches.has(sKey) && !checking()) {
-        this.fetchSearchPage(1, appliedQ, entry, state, space, cx);
+    const repoChanged = (entry?.repo ?? null) !== this._lastRepo;
+    this._lastRepo = entry?.repo ?? null;
+
+    // Schedule an async remote search only when switching to another repo or when a cached search is stale.
+    // While typing, scheduleRemoteSearch() handles the 320ms debounce so we don't fire on every keystroke.
+    // Never call fetchSearchPage / cx.notify() synchronously inside render()!
+    let sb = null;
+    let searchKey = "";
+    if (isFiltered && entry?.name && state) {
+      searchKey = `${tab}:${buildSearchQuery(entry.name, tab, rawQuery)}`;
+      sb = state.searches.get(searchKey) ?? null;
+      const stale = Boolean(sb && sb.fetchedAt && Date.now() - sb.fetchedAt > SEARCH_TTL_MS);
+      const ensureId = `${entry.repo}|${searchKey}|${stale ? "stale" : "fresh"}`;
+      if (((repoChanged && !sb) || stale) && !checking() && this._scheduledEnsureKey !== ensureId) {
+        this._scheduledEnsureKey = ensureId;
+        const capTab = tab, capQ = rawQuery;
+        cx.timer.after(0, (cx2) => {
+          if (this._lastEntry?.repo === entry.repo && this.tab === capTab && this.query[capTab] === capQ) {
+            this.fetchSearchPage(1, capTab, capQ, entry, state, space, cx2);
+          }
+        });
       }
+    } else {
+      this._scheduledEnsureKey = "";
     }
 
     let items = [];
-    let activeTotal = this.tab === "prs" ? prTotal : issTotal;
+    let activeTotal = tab === "prs" ? prTotal : issTotal;
     let totalPages = Math.max(1, Math.ceil(activeTotal / pageSize));
     let curPage = 1;
     let loadingPage = state?.loadingPage ?? null;
     let pageError = state?.error ?? null;
     let hasMoreNext = false;
+    let isLocalPreview = false;
+    let remoteSearching = false;
+    let pendingDebounce = false;
 
     if (entry && state) {
       if (isFiltered) {
-        const sKey = `${this.tab}:${buildSearchQuery(entry.name, this.tab, appliedQ)}`;
-        const sb = state.searches.get(sKey);
-        activeTotal = sb?.total ?? 0;
-        totalPages = Math.max(1, Math.ceil(activeTotal / pageSize));
-        curPage = Math.min(sb?.page ?? 1, totalPages);
-        items = sb?.pages[curPage - 1] ?? [];
-        loadingPage = sb?.loadingPage ?? null;
+        const hasRemote = Boolean(sb && sb.pages.length > 0);
+        remoteSearching = Boolean(sb && sb.loadingPage !== null);
+        pendingDebounce = Boolean(!sb && !/(?:^|\s)-?[a-z-]+:$/i.test(normalizeQuery(rawQuery)));
         pageError = sb?.error ?? null;
-        hasMoreNext = Boolean(sb && (curPage < sb.pages.length || sb.hasMore));
+
+        if (hasRemote) {
+          activeTotal = sb.total;
+          totalPages = Math.max(1, Math.ceil(activeTotal / pageSize));
+          curPage = Math.min(sb.page ?? 1, totalPages);
+          items = sb.pages[curPage - 1] ?? [];
+          loadingPage = sb.loadingPage;
+          hasMoreNext = curPage < sb.pages.length || sb.hasMore;
+        } else {
+          // Instant 0ms local matches while GitHub responds!
+          isLocalPreview = true;
+          items = this.localMatches(tab, rawQuery, state, entry);
+          activeTotal = items.length;
+          totalPages = 1;
+          curPage = 1;
+          loadingPage = sb?.loadingPage ?? null;
+          hasMoreNext = false;
+        }
       } else {
-        const bucket = this.tab === "prs" ? state.pr : state.issue;
+        const bucket = tab === "prs" ? state.pr : state.issue;
         activeTotal = bucket.total;
         totalPages = Math.max(1, Math.ceil(activeTotal / pageSize));
-        curPage = Math.min(state.page[this.tab] ?? 1, totalPages);
+        curPage = Math.min(state.page[tab] ?? 1, totalPages);
         items = bucket.pages[curPage - 1] ?? [];
         hasMoreNext = curPage < bucket.pages.length || bucket.hasMore;
       }
     }
 
-    const sug = this.inputFocused && this.suggestOpen ? this.computeSuggestions() : { tok: null, items: [] };
+    this.lastShownItems = items;
+    if (this.cursorIdx >= items.length) this.cursorIdx = items.length - 1;
+
+    // Active labels from query so matching label pills highlight on rows.
+    const activeLabels = new Set(
+      parseFilterQuery(rawQuery).qualifiers
+        .filter((q) => !q.neg && q.key === "label" && q.val)
+        .map((q) => q.lower),
+    );
+
+    const sug = this.inputFocused && this.suggestOpen ? this.computeSuggestions() : { tok: null, kind: "none", items: [] };
     this._lastSug = sug;
     if (this.suggestIdx >= sug.items.length) this.suggestIdx = 0;
 
@@ -602,7 +910,7 @@ export default class GitHub extends View {
     const stop = (_e, cx) => cx.stop_propagation();
 
     const tabChip = (id, label, count) => {
-      const on = this.tab === id;
+      const on = tab === id;
       return h_flex().id(`gf-${id}`).h(24).px(9).gap(5).items_center().rounded(12).text_size(11.5).border_1().cursor_pointer()
         .border_color(on ? t.input : t.border).bg(on ? t.selected : t.background).text_color(on ? t.foreground : t.muted)
         .hover((s) => s.bg(t.hover))
@@ -624,23 +932,37 @@ export default class GitHub extends View {
 
     const labelPill = (l, key) => {
       const hex = l.color && /^[0-9a-f]{6}$/i.test(l.color) ? `#${l.color}` : null;
-      return div().id(key).px(6).py(1).rounded(8).text_size(10).font_medium()
-        .bg(hex ? `${hex}26` : t.raised)
-        .border_1().border_color(hex ? `${hex}66` : t.border)
+      const active = activeLabels.has(String(l.name || "").toLowerCase());
+      return div().id(key).px(6).py(1).rounded(8).text_size(10).font_medium().cursor_pointer()
+        .bg(hex ? `${hex}${active ? "44" : "26"}` : (active ? t.selected : t.raised))
+        .border_1().border_color(active ? (hex ?? t.accent) : (hex ? `${hex}66` : t.border))
         .text_color(hex ?? t.muted)
+        .tooltip(active ? `Remove label:${l.name}` : `Filter by label:${l.name}`)
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => { cx.stop_propagation(); this.toggleLabelFilter(l.name, cx); })
         .child(l.name);
     };
 
-    const prRow = (p) => {
+    const ciText = (p) => {
+      const c = p.checks;
+      if (p.ci === "fail") return c?.fail ? `✗ ${c.fail}` : "✗ CI";
+      if (p.ci === "pending") return c?.pending ? `⋯ ${c.pending}` : "⋯ CI";
+      if (p.ci === "pass") return c?.pass ? `✓ ${c.pass}` : "✓ CI";
+      return "";
+    };
+
+    const prRow = (p, idx) => {
       const ciTone = p.ci === "fail" ? t.blocked : p.ci === "pass" ? t.done : p.ci === "pending" ? t.working : null;
-      const ciGlyph = p.ci === "fail" ? "✗ CI" : p.ci === "pass" ? "✓ CI" : p.ci === "pending" ? "⋯ CI" : "";
+      const ciGlyph = ciText(p);
       const reviewLabel = p.review === "APPROVED" ? "approved" : p.review === "CHANGES_REQUESTED" ? "changes req" : "";
       const st = String(p.state || "OPEN").toUpperCase();
       const badge = st === "MERGED" ? ["MERGED", t.ansi5 ?? t.accent]
         : st === "CLOSED" ? ["CLOSED", t.blocked]
         : p.draft ? ["DRAFT", t.dim]
         : ["PR", t.accent];
-      return v_flex().id(`gh-pr-${p.number}`).flex_none().w_full().px(14).py(9).gap(4).border_b(1).border_color(t.border).cursor_pointer()
+      const selected = idx === this.cursorIdx;
+      return v_flex().id(`gh-pr-${p.number}`).relative().flex_none().w_full().px(14).py(9).gap(4).border_b(1).border_color(t.border).cursor_pointer()
+        .when(selected, (el) => el.bg(t.selected).child(div().absolute().left(0).top(0).bottom(0).w(2).bg(t.accent)))
         .hover((s) => s.bg(t.hover)).on_click(() => openGhTab("pr", p))
         .child(h_flex().gap(6).items_center()
           .child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(9.5).font_semibold()
@@ -657,16 +979,18 @@ export default class GitHub extends View {
           .when(Boolean(ciGlyph), (el) => el.child(div().flex_none().text_color(ciTone).child(ciGlyph)))
           .when(Boolean(reviewLabel), (el) => el.child(div().flex_none().text_color(p.review === "APPROVED" ? t.done : t.working).child(reviewLabel))))
         .when((p.labels ?? []).length > 0, (el) => el.child(h_flex().gap(4).flex_wrap().children(
-          p.labels.slice(0, 4).map((l, i) => labelPill(l, `gh-prl-${p.number}-${i}`))
+          p.labels.slice(0, 5).map((l, i) => labelPill(l, `gh-prl-${p.number}-${i}`)),
         )))
         .when(p.ci === "fail" && st === "OPEN", (el) => el.child(h_flex().pt(2).gap(6)
           .child(button(`gh-fix-${p.number}`, "Fix CI", true, () => this.fixCi(p)))
-          .child(button(`gh-log-${p.number}`, "Logs", false, () => openUrl(p.failed?.[0]?.url ?? p.url)))));
+          .child(button(`gh-log-${p.number}`, "Logs", false, () => openUrl(p.failed?.[0]?.url ?? `${p.url}/checks`)))));
     };
 
-    const issueRow = (i) => {
+    const issueRow = (i, idx) => {
       const closed = String(i.state || "OPEN").toUpperCase() === "CLOSED";
-      return v_flex().id(`gh-iss-${i.number}`).flex_none().w_full().px(14).py(9).gap(4).border_b(1).border_color(t.border).cursor_pointer()
+      const selected = idx === this.cursorIdx;
+      return v_flex().id(`gh-iss-${i.number}`).relative().flex_none().w_full().px(14).py(9).gap(4).border_b(1).border_color(t.border).cursor_pointer()
+        .when(selected, (el) => el.bg(t.selected).child(div().absolute().left(0).top(0).bottom(0).w(2).bg(t.accent)))
         .hover((s) => s.bg(t.hover)).on_click(() => openGhTab("issue", i))
         .child(h_flex().gap(6).items_center()
           .child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(9.5).font_semibold()
@@ -678,17 +1002,18 @@ export default class GitHub extends View {
           .when(Boolean(i.author), (el) => el.child(div().flex_none().child(i.author)))
           .when(i.comments > 0, (el) => el.child(div().flex_none().text_color(t.dim).child(`${i.comments} comment${i.comments === 1 ? "" : "s"}`))))
         .when((i.labels ?? []).length > 0, (el) => el.child(h_flex().gap(4).flex_wrap().children(
-          i.labels.slice(0, 4).map((l, idx) => labelPill(l, `gh-isl-${i.number}-${idx}`))
+          i.labels.slice(0, 5).map((l, idxL) => labelPill(l, `gh-isl-${i.number}-${idxL}`)),
         )));
     };
 
-    const rows = items.map((item) => ((item.kind ?? (this.tab === "prs" ? "pr" : "issue")) === "pr" ? prRow(item) : issueRow(item)));
+    const rows = items.map((item, idx) => ((item.kind ?? (tab === "prs" ? "pr" : "issue")) === "pr" ? prRow(item, idx) : issueRow(item, idx)));
 
     const sync = gh.running ? "checking…" : gh.at ? ago(gh.at) : "";
-    const refresh = () => setShared("cc.github.request", Date.now());
     const repoLabel = entry?.name ?? space?.name ?? "";
 
-    const emptyText = loadingPage !== null
+    const searchingAny = remoteSearching || pendingDebounce;
+
+    const emptyText = searchingAny && isLocalPreview
       ? "Searching GitHub…"
       : gh.running && !entry
         ? "Loading GitHub issues & PRs…"
@@ -697,8 +1022,8 @@ export default class GitHub extends View {
           : entry.error
             ? entry.error
             : isFiltered
-              ? `No ${this.tab === "prs" ? "PRs" : "issues"} match "${appliedQ}"`
-              : this.tab === "prs"
+              ? `No ${tab === "prs" ? "PRs" : "issues"} match your filter`
+              : tab === "prs"
                 ? `No open PRs in ${entry.name}`
                 : `No open issues in ${entry.name}`;
 
@@ -707,85 +1032,190 @@ export default class GitHub extends View {
       : "";
     const canPrev = curPage > 1 && loadingPage === null;
     const canNext = curPage < totalPages && hasMoreNext && loadingPage === null;
-    const showPager = Boolean(entry && state && (totalPages > 1 || loadingPage !== null));
-    const draftDiffers = normalizeQuery(this.draft[this.tab]) !== DEFAULT_QUERY || isFiltered;
+    // Only show pagination bar when there are actually multiple pages (never flash a disabled bar on 1-page searches!)
+    const showPager = Boolean(entry && state && !isLocalPreview && (totalPages > 1 || (loadingPage !== null && loadingPage > 1)));
+
+    const resultBadge = !isFiltered ? ""
+      : isLocalPreview && searchingAny
+        ? (items.length > 0 ? `${items.length} local · syncing…` : "searching…")
+        : isLocalPreview
+          ? `${items.length} local`
+          : remoteSearching
+            ? `${activeTotal} · updating…`
+            : `${activeTotal} found`;
+
+    const showSuggest = this.inputFocused && this.suggestOpen && sug.items.length > 0;
 
     return v_flex().id("cc-github").size_full().min_h(0).overflow_hidden().bg(t.chrome).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
       .on_key_down((ev, cx) => {
-        if (!this.inputFocused) return;
-        const k = ev.key;
-        const list = this._lastSug?.items ?? [];
-        if (this.suggestOpen && list.length > 0) {
-          if (k === "down") {
-            this.suggestIdx = (this.suggestIdx + 1) % list.length;
-            this.suggestPicked = true;
+        const k = (ev.key ?? "").toLowerCase();
+        const mod = Boolean(ev.modifiers?.control || ev.modifiers?.platform);
+
+        if (this.inputFocused) {
+          const list = this._lastSug?.items ?? [];
+          if (mod && k === "space") {
+            cx.stop_propagation();
+            this.toggleQualifierMenu(cx);
+            return;
+          }
+          if (this.suggestOpen && list.length > 0) {
+            if (k === "down") {
+              this.suggestIdx = (this.suggestIdx + 1) % list.length;
+              this.suggestPicked = true;
+              cx.stop_propagation();
+              cx.notify();
+              return;
+            }
+            if (k === "up") {
+              this.suggestIdx = (this.suggestIdx - 1 + list.length) % list.length;
+              this.suggestPicked = true;
+              cx.stop_propagation();
+              cx.notify();
+              return;
+            }
+            if (k === "tab") {
+              cx.stop_propagation();
+              this.acceptSuggestion(this._lastSug.tok, list[this.suggestIdx], false, cx);
+              return;
+            }
+            if (k === "escape") {
+              this.suggestOpen = false;
+              this.suggestForce = false;
+              this.suggestPicked = false;
+              cx.stop_propagation();
+              cx.notify();
+              return;
+            }
+          } else if ((k === "down" || (mod && k === "n")) && this.lastShownItems.length > 0) {
+            this.cursorIdx = this.cursorIdx < 0 ? 0 : Math.min(this.lastShownItems.length - 1, this.cursorIdx + 1);
+            this.scroll.scroll_to_item(this.cursorIdx);
             cx.stop_propagation();
             cx.notify();
             return;
-          }
-          if (k === "up") {
-            this.suggestIdx = (this.suggestIdx - 1 + list.length) % list.length;
-            this.suggestPicked = true;
+          } else if ((k === "up" || (mod && k === "p")) && this.lastShownItems.length > 0) {
+            this.cursorIdx = this.cursorIdx <= 0 ? -1 : this.cursorIdx - 1;
+            if (this.cursorIdx >= 0) this.scroll.scroll_to_item(this.cursorIdx);
             cx.stop_propagation();
             cx.notify();
             return;
-          }
-          if (k === "tab") {
+          } else if (k === "tab") {
             cx.stop_propagation();
-            this.acceptSuggestion(this._lastSug.tok, list[this.suggestIdx], false, cx);
+            this.toggleQualifierMenu(cx);
+            return;
+          } else if (k === "escape") {
+            cx.stop_propagation();
+            if (this.cursorIdx >= 0) {
+              this.cursorIdx = -1;
+              cx.notify();
+            } else if (this.query[this.tab]) {
+              this.clearSearchText(cx);
+            } else {
+              this.input.blur();
+              cx.notify();
+            }
             return;
           }
-          if (k === "escape") {
-            this.suggestOpen = false;
-            this.suggestPicked = false;
-            cx.stop_propagation();
-            cx.notify();
-            return;
-          }
-        } else if (k === "escape") {
-          this.input.blur();
+          return;
+        }
+
+        // List keyboard navigation when input is not focused
+        if (k === "down" && this.lastShownItems.length > 0) {
+          this.cursorIdx = Math.min(this.lastShownItems.length - 1, this.cursorIdx + 1);
+          this.scroll.scroll_to_item(this.cursorIdx);
           cx.stop_propagation();
           cx.notify();
+        } else if (k === "up" && this.lastShownItems.length > 0) {
+          this.cursorIdx = Math.max(0, this.cursorIdx - 1);
+          this.scroll.scroll_to_item(this.cursorIdx);
+          cx.stop_propagation();
+          cx.notify();
+        } else if (k === "enter" && this.cursorIdx >= 0 && this.lastShownItems[this.cursorIdx]) {
+          const item = this.lastShownItems[this.cursorIdx];
+          openGhTab(item.kind ?? (tab === "prs" ? "pr" : "issue"), item);
+          cx.stop_propagation();
+        } else if (k === "/" && !mod) {
+          this.input.focus();
+          cx.stop_propagation();
+        } else if (k === "escape" && isFiltered) {
+          this.resetAllFilters(cx);
+          cx.stop_propagation();
         }
       })
-      // Header + PRs/Issues tabs + GitHub filter input + auto-suggest
-      .child(v_flex().flex_none().px(14).pt(10).pb(8).gap(8).border_b(1).border_color(t.border)
+      // Header + PRs/Issues tabs + Search bar + Quick filter chips
+      .child(v_flex().flex_none().px(14).pt(10).pb(8).gap(7).border_b(1).border_color(t.border)
         .child(h_flex().gap(8).items_center()
           .child(div().font_semibold().child("GitHub"))
           .when(Boolean(repoLabel), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(repoLabel)))
           .when(!repoLabel, (el) => el.child(div().flex_1()))
           .child(div().id("cc-gh-refresh").flex_none().text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
-            .on_click(() => refresh()).child(sync ? `${sync} · refresh` : "refresh")))
+            .on_click((_e, cx) => this.manualRefresh(cx)).child(sync ? `${sync} · refresh` : "refresh"))
+          .child(div().id("cc-gh-settings").size(20).flex_none().flex().items_center().justify_center().rounded(4).cursor_pointer()
+            .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .tooltip("GitHub settings")
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              openOverlay({ mod: "cc-github", kind: "popup", width: 260, height: 204, props: { picker: true } });
+            })
+            .child(svg("mods/workspace-chrome/settings.svg").size(12))))
         .child(h_flex().gap(5).items_center()
           .child(tabChip("prs", "PRs", prTotal))
           .child(tabChip("issues", "Issues", issTotal))
-          .when(isFiltered, (el) => el
+          .when(Boolean(resultBadge), (el) => el
             .child(div().flex_1())
-            .child(div().flex_none().text_size(11).text_color(t.accent).child(loadingPage !== null ? "…" : `${activeTotal} found`))))
-        // GitHub filter input
+            .child(h_flex().flex_none().gap(5).items_center()
+              .when(remoteSearching, (s) => s.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.accent).spin(900)))
+              .child(div().text_size(10.5).text_color(remoteSearching ? t.muted : t.accent).child(resultBadge)))))
+        // Search input box
         .child(h_flex().id("cc-gh-filter-box").h(30).px(8).gap(6).items_center().rounded(7).border_1()
-          .border_color(this.inputFocused ? t.accent : t.border).bg(t.chrome)
-          .child(svg("mods/workspace-chrome/search.svg").size(13).flex_none().text_color(t.dim))
+          .border_color(this.inputFocused ? t.accent : t.border).bg(t.background)
+          .on_mouse_down("left", (_e, cx) => { try { this.input.focus(); } catch {} cx.stop_propagation(); })
+          .child(remoteSearching
+            ? svg("mods/workspace-chrome/spinner.svg").size(13).flex_none().text_color(t.accent).spin(900)
+            : svg("mods/workspace-chrome/search.svg").size(13).flex_none().text_color(this.inputFocused ? t.accent : t.dim))
           .child(Input.new(this.input).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground))
-          .when(draftDiffers, (el) => el.child(
-            div().id("cc-gh-filter-reset").flex_none().px(4).py(1).rounded(4).text_size(11).text_color(t.dim)
+          .when(Boolean(rawQuery), (el) => el.child(
+            div().id("cc-gh-filter-clear").flex_none().px(4).py(1).rounded(4).text_size(11).text_color(t.dim)
               .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .tooltip("Reset filter to is:open")
-              .on_mouse_down("left", (ev, cx) => { cx.stop_propagation(); this.resetFilter(cx); })
-              .child("×")
-          )))
-        // Context-aware auto-suggest dropdown
-        .when(this.inputFocused && this.suggestOpen && sug.items.length > 0, (el) => el.child(
-          v_flex().id("cc-gh-suggest").flex_none().w_full().rounded(7).overflow_hidden()
-            .bg(t.popover ?? t.chrome).border_1().border_color(t.border)
-            .child(h_flex().px(9).py(4).items_center().justify_between().border_b(1).border_color(t.border).bg(t.chrome)
+              .tooltip("Clear search (Esc)")
+              .on_mouse_down("left", (ev, cx) => { cx.stop_propagation(); this.clearSearchText(cx); })
+              .child("×"),
+          ))))
+      .when(Boolean(gh.error), (el) => el.child(v_flex().flex_none().px(14).py(8).gap(2).bg(t.raised).border_b(1).border_color(t.border)
+        .child(div().text_size(12).text_color(t.blocked).child(`GitHub: ${gh.error}`))))
+      .when(Boolean(pageError), (el) => el.child(h_flex().flex_none().px(14).py(6).gap(8).items_center().bg(t.raised).border_b(1).border_color(t.border)
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(TRANSIENT_ERROR.test(pageError) ? t.muted : t.blocked)
+          .child(TRANSIENT_ERROR.test(pageError) ? "GitHub didn't respond in time — showing local matches." : pageError))
+        .child(div().id("gh-retry-search").flex_none().px(6).py(1).rounded(4).border_1().border_color(t.border).bg(t.background)
+          .text_size(10.5).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.triggerRemoteSearch(1, cx, { force: true })).child("Retry"))))
+      // Results list + floating auto-suggest overlay + Back-to-top button
+      .child(div().flex_1().min_h(0).w_full().relative().overflow_hidden()
+        .child(
+          v_flex().id("cc-github-list").size_full().overflow_y_scrollbar().track_scroll(this.scroll)
+            .on_scroll_wheel((_e, cx) => this.scheduleScrollCheck(cx))
+            .children(rows)
+            .when(rows.length === 0, (el) => el.child(
+              v_flex().p(24).gap(10).items_center()
+                .when(searchingAny && isLocalPreview, (s) => s.child(svg("mods/workspace-chrome/spinner.svg").size(16).text_color(t.accent).spin(900)))
+                .child(div().text_center().text_size(12).text_color(t.dim).child(emptyText))
+                .when(isFiltered && !searchingAny, (s) => s.child(
+                  button("gh-empty-reset", "Reset filters", false, () => this.resetAllFilters(cx)),
+                )),
+            )),
+        )
+        // Floating context-aware auto-suggest overlay (never shifts list layout!)
+        .when(showSuggest, (el) => el.child(
+          v_flex().id("cc-gh-suggest").absolute().top(4).left(10).right(10).rounded(8).overflow_hidden()
+            .bg(t.popover ?? t.chrome).border_1().border_color(t.accent)
+            .child(h_flex().px(10).py(5).items_center().justify_between().border_b(1).border_color(t.border).bg(t.raised)
               .text_size(10).text_color(t.dim)
-              .child(sug.kind === "key" ? "Filter qualifiers" : "Suggestions")
-              .child("Tab complete · Enter search"))
+              .child(sug.kind === "key" ? "Qualifiers" : "Suggestions")
+              .child("↑↓ select · Tab complete · Enter search"))
             .children(sug.items.map((item, idx) => {
               const active = idx === this.suggestIdx;
-              return h_flex().id(`gh-sug-${idx}`).px(9).py(5).gap(7).items_center().cursor_pointer()
+              return h_flex().id(`gh-sug-${idx}`).px(10).py(5).gap(7).items_center().cursor_pointer()
                 .bg(active ? t.selected : (t.popover ?? t.chrome))
                 .hover((s) => s.bg(t.hover))
                 .on_mouse_down("left", (ev, cx) => {
@@ -795,21 +1225,21 @@ export default class GitHub extends View {
                 .when(Boolean(item.color), (c) => c.child(div().size(8).rounded(4).flex_none().bg(item.color)))
                 .child(div().flex_none().text_size(11.5).font_medium().text_color(active ? t.foreground : t.accent).child(item.label))
                 .when(Boolean(item.desc), (d) => d.child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(item.desc)));
-            }))
+            })),
+        ))
+        // Floating back-to-top pill
+        .when(this.showTop && rows.length > 0 && !showSuggest, (el) => el.child(
+          h_flex().id("gh-scroll-top").absolute().right(12).bottom(10).h(24).px(8).gap(4).items_center().rounded(12)
+            .bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.muted).cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground).border_color(t.accent))
+            .tooltip("Back to top")
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => { cx.stop_propagation(); this.scroll.scroll_to_item(0); this.showTop = false; cx.notify(); })
+            .child("↑ Top"),
         )))
-      .when(Boolean(gh.error), (el) => el.child(v_flex().flex_none().px(14).py(8).gap(2).bg(t.raised).border_b(1).border_color(t.border)
-        .child(div().text_size(12).text_color(t.blocked).child(`GitHub: ${gh.error}`))))
-      .when(Boolean(pageError), (el) => el.child(v_flex().flex_none().px(14).py(6).bg(t.raised).border_b(1).border_color(t.border)
-        .child(div().text_size(11.5).text_color(t.blocked).child(pageError))))
-      // Results list
-      .child(div().flex_1().min_h(0).w_full().overflow_hidden().child(
-        v_flex().id("cc-github-list").size_full().overflow_y_scrollbar().track_scroll(this.scroll)
-          .children(rows)
-          .when(rows.length === 0, (el) => el.child(div().p(24).text_center().text_size(12).text_color(t.dim).child(emptyText)))
-      ))
-      // Pagination footer bar
+      // Pagination footer bar (only when multiple pages exist)
       .when(showPager, (el) => el.child(
-        h_flex().id("cc-gh-pager").h(38).flex_none().w_full().px(10).gap(6).items_center()
+        h_flex().id("cc-gh-pager").h(36).flex_none().w_full().px(10).gap(6).items_center()
           .bg(t.chrome).border_t(1).border_color(t.border)
           .when(curPage > 2, (b) => b.child(pageBtn("gh-pg-first", "« 1", loadingPage === null, (cx) => this.goToPage(1, entry, state, space, cx))))
           .child(pageBtn("gh-pg-prev", "← Prev", canPrev, (cx) => this.goToPage(curPage - 1, entry, state, space, cx)))
@@ -819,7 +1249,7 @@ export default class GitHub extends View {
               : rangeHint
                 ? `${curPage} / ${totalPages} · ${rangeHint}`
                 : `Page ${curPage} / ${totalPages}`))
-          .child(pageBtn("gh-pg-next", "Next →", canNext, (cx) => this.goToPage(curPage + 1, entry, state, space, cx)))
+          .child(pageBtn("gh-pg-next", "Next →", canNext, (cx) => this.goToPage(curPage + 1, entry, state, space, cx))),
       ));
   }
 }

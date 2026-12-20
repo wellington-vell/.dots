@@ -5,7 +5,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
+import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand, checking } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -34,7 +34,9 @@ const RAIL_CELL = 32;
 // stays readable instead of turning into an ellipsis next to a long branch.
 const SIDE_MIN = 48;
 const railCell = (el) => h_flex().flex_none().justify_center().child(el);
-const where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
+const normPath = (p) => String(p || "").replace(/\/+$/, "") || (p ? "/" : "");
+const where = (s, ps) => JSON.stringify([s.machine ?? null, normPath(place(s, ps))]);
+const pinKey = (machine, folder) => JSON.stringify([machine ?? null, normPath(folder)]);
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // A repo's name from its git folder: the folder holding .git, a bare repo's own
 // name, or the folder holding a hidden bare repo (<project>/.bare).
@@ -96,6 +98,8 @@ export default class Spaces extends View {
     this.born = {};
     this.pressed = null;
     this.over = null;
+    this.hoveredRow = null;
+    this.pendingColors = new Map(); // pinKey -> color to restore when waking a pinned space
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
@@ -109,6 +113,17 @@ export default class Spaces extends View {
     cx.timer.every(15000, cx => this.refreshMachines(cx));
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, (cx) => this.checkNew(cx));
+    if (!checking()) {
+      cx.spawn(async (cx) => {
+        for (;;) {
+          const cmd = await nextCommand();
+          if (cmd === "prev") this.stepEntry(-1);
+          else if (cmd === "next") this.stepEntry(1);
+          else if (/^select-[1-9]$/.test(cmd)) this.selectIndex(Number(cmd.slice(7)));
+          cx.notify();
+        }
+      });
+    }
   }
 
   checkNew(cx) {
@@ -120,6 +135,112 @@ export default class Spaces extends View {
     if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
   }
 
+  pinnedList() {
+    const raw = shared("space.pinned");
+    return Array.isArray(raw) ? raw.filter((p) => p && typeof p.folder === "string" && p.folder) : [];
+  }
+
+  pinForSpace(w, ps) {
+    const key = where(w, ps);
+    const list = this.pinnedList();
+    return list.find((p) => pinKey(p.machine, p.folder) === key)
+      ?? list.find((p) => (p.machine ?? null) === (w.machine ?? null) && p.name === w.name)
+      ?? null;
+  }
+
+  togglePinSpace(w, ps, cx) {
+    const folder = normPath(place(w, ps));
+    if (!folder) return;
+    const key = pinKey(w.machine, folder);
+    const list = this.pinnedList();
+    const existing = list.findIndex((p) => pinKey(p.machine, p.folder) === key || ((p.machine ?? null) === (w.machine ?? null) && p.name === w.name));
+    if (existing >= 0) {
+      const next = list.filter((_, idx) => idx !== existing);
+      setShared("space.pinned", next);
+    } else {
+      const colors = shared("space.colors") ?? {};
+      const next = [...list, {
+        key,
+        name: w.name,
+        folder,
+        machine: w.machine ?? null,
+        color: colors[w.id] ?? "ansi6",
+      }];
+      setShared("space.pinned", next);
+    }
+    cx.notify();
+  }
+
+  unpinByKey(key, cx) {
+    const list = this.pinnedList().filter((p) => pinKey(p.machine, p.folder) !== key);
+    setShared("space.pinned", list);
+    cx.notify();
+  }
+
+  openPinned(pin) {
+    const key = pinKey(pin.machine, pin.folder);
+    if (pin.color) this.pendingColors.set(key, pin.color);
+    run("space.new", {
+      name: pin.name,
+      folder: pin.folder,
+      machine: pin.machine ?? "",
+    });
+  }
+
+  // Exact visual order of open + sleeping pinned spaces, so Ctrl+1..9 and Alt+Up/Down
+  // can switch directly to (and wake) pinned spaces as well as open ones.
+  navigableEntries(ps = panes()) {
+    const rows = this.ordered();
+    const pinned = this.pinnedList();
+    const openKeys = new Set(rows.map((r) => where(r.w, ps)));
+    const openNames = new Set(rows.map((r) => `${r.w.machine ?? ""}|${r.w.name}`));
+    const sleepingFor = (m) => pinned.filter((p) =>
+      (p.machine ?? null) === m
+      && !openKeys.has(pinKey(p.machine, p.folder))
+      && !openNames.has(`${p.machine ?? ""}|${p.name}`),
+    );
+    const remote = [...new Set([
+      ...rows.map((r) => r.w.machine).filter(Boolean),
+      ...pinned.map((p) => p.machine).filter(Boolean),
+      ...this.machines.map((m) => m.name),
+      ...Object.keys(this.reconnecting),
+    ])].sort();
+    const machineNames = remote.length ? [null, ...remote] : [null];
+    const entries = [];
+    for (const m of machineNames) {
+      if (remote.length && this.folded.has(m)) continue;
+      for (const r of rows) {
+        if ((r.w.machine ?? null) === m) entries.push({ kind: "open", w: r.w });
+      }
+      for (const pin of sleepingFor(m)) {
+        entries.push({ kind: "pin", pin });
+      }
+    }
+    return entries;
+  }
+
+  selectEntry(entry) {
+    if (!entry) return;
+    if (entry.kind === "open") run("space.select", { id: entry.w.id });
+    else this.openPinned(entry.pin);
+  }
+
+  selectIndex(oneBased) {
+    const entries = this.navigableEntries();
+    const entry = entries[oneBased - 1];
+    if (entry) this.selectEntry(entry);
+  }
+
+  stepEntry(delta) {
+    const entries = this.navigableEntries();
+    if (!entries.length) return;
+    const cur = entries.findIndex((e) => e.kind === "open" && e.w.active);
+    const next = cur >= 0
+      ? (cur + delta + entries.length) % entries.length
+      : (delta > 0 ? 0 : entries.length - 1);
+    this.selectEntry(entries[next]);
+  }
+
   // Places whose git could have changed: new ones (a new space, a cd), where a
   // command or an agent's turn just ended (a checkout, a commit, edits), those on
   // a machine that is back, and repos in view whose fallback is due.
@@ -128,6 +249,10 @@ export default class Spaces extends View {
     const at = {};
     for (const s of sp) at[s.id] = where(s, ps);
     const keys = new Set(Object.values(at).filter((k) => JSON.parse(k)[1]));
+    for (const p of this.pinnedList()) {
+      const k = pinKey(p.machine, p.folder);
+      if (JSON.parse(k)[1]) keys.add(k);
+    }
     for (const k of Object.keys(this.git)) if (!keys.has(k)) {
       delete this.git[k];
       delete this.checked[k];
@@ -354,14 +479,34 @@ export default class Spaces extends View {
   }
 
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed) {
+  grouped(t, collapsed, ps) {
     const rows = this.ordered();
-    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
+    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t, ps));
+    const drawPin = (p) => (collapsed ? this.compactPin(p, t) : this.pinnedRow(p, t));
+    const pinned = this.pinnedList();
+    const openKeys = new Set(rows.map((r) => where(r.w, ps)));
+    const openNames = new Set(rows.map((r) => `${r.w.machine ?? ""}|${r.w.name}`));
+    const sleepingFor = (m) => pinned.filter((p) =>
+      (p.machine ?? null) === m
+      && !openKeys.has(pinKey(p.machine, p.folder))
+      && !openNames.has(`${p.machine ?? ""}|${p.name}`),
+    );
+    const pinDivider = (m) => (collapsed
+      ? railCell(div().id(`pin-sep-${m ?? "local"}`).w(16).h(1).my(3).bg(t.border))
+      : h_flex().id(`pin-sep-${m ?? "local"}`).h(22).flex_none().px(8).mt(4).gap(6).items_center().text_size(10.5).text_color(t.dim)
+        .child(svg("mods/workspace-chrome/pin.svg").size(10).flex_none())
+        .child("Pinned")
+        .child(div().flex_1().h(1).bg(t.border)));
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
     let before = 0;
-    const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
+    const remote = [...new Set([
+      ...rows.map(r => r.w.machine).filter(Boolean),
+      ...pinned.map(p => p.machine).filter(Boolean),
+      ...this.machines.map(m => m.name),
+      ...Object.keys(this.reconnecting),
+    ])].sort();
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
@@ -371,11 +516,16 @@ export default class Spaces extends View {
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
       this.activeAt = rows.findIndex(r => r.w.active);
-      return rows.map(draw);
+      const sleeping = sleepingFor(null);
+      return [
+        ...rows.map(draw),
+        ...(sleeping.length ? [pinDivider(null), ...sleeping.map(drawPin)] : []),
+      ];
     }
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
+      const sleeping = sleepingFor(m);
       const repair = this.reconnecting[m];
       const machine = this.machines.find(k => k.name === m) ?? repair?.machine;
       const connected = !m || machine?.state === "connected";
@@ -429,7 +579,12 @@ export default class Spaces extends View {
             .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];
+      const body = folded ? [] : [
+        ...(mine.length ? mine.map(draw) : sleeping.length ? [] : [loading(m) ? loadingRow(m) : cell(empty)]),
+        ...(sleeping.length ? (mine.length ? [pinDivider(m)] : []) : []),
+        ...sleeping.map(drawPin),
+      ];
+      const items = [cell(head), ...guidance, ...body];
       const first = folded ? -1 : mine.findIndex(r => r.w.active);
       if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
       before += items.length;
@@ -466,12 +621,15 @@ export default class Spaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t) {
+  row({ w, i, g, tree }, t, ps) {
     const on = w.active;
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
     const colors = shared("space.colors") ?? {};
     const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
+    const isPinned = Boolean(this.pinForSpace(w, ps));
+    const hovered = this.hoveredRow === w.id;
+    const showPinBtn = !tree && (hovered || isPinned);
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
@@ -488,6 +646,13 @@ export default class Spaces extends View {
           .when(fromIndex < i, line => line.bottom(0))
           .when(fromIndex > i, line => line.top(0)),
       ))
+      .on_hover((over, cx) => {
+        const next = over ? w.id : (this.hoveredRow === w.id ? null : this.hoveredRow);
+        if (next !== this.hoveredRow) {
+          this.hoveredRow = next;
+          cx.notify();
+        }
+      })
       .on_mouse_down("left", () => {
         this.pressed = w.id;
         this.over = w.id;
@@ -514,12 +679,67 @@ export default class Spaces extends View {
       .on_mouse_down("right", () => this.menu(w))
       .child(
         h_flex()
-          .gap(9)
+          .gap(7)
           .items_center()
           .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
           .when(!tree, el => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child(spaceAvatar(w.name))))
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
+          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+          .when(showPinBtn, (el) => el.child(
+            div().id(`space-pin-${w.id}`).size(20).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
+              .text_color(isPinned ? t.accent : t.dim)
+              .hover((s) => s.bg(t.raised).text_color(isPinned ? t.foreground : t.accent))
+              .tooltip(isPinned ? "Unpin space" : "Pin space (stays in sidebar when closed)")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); this.togglePinSpace(w, ps, cx); })
+              .child(svg(`mods/workspace-chrome/${isPinned && hovered ? "pin-off" : "pin"}.svg`).size(12)),
+          )),
+      );
+  }
+
+  pinnedRow(pin, t) {
+    const key = pinKey(pin.machine, pin.folder);
+    const g = this.git[key] ?? null;
+    const color = pin.color ?? "ansi6";
+    const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
+    const rowId = `pin:${key}`;
+    const hovered = this.hoveredRow === rowId;
+    return v_flex()
+      .id(`pinned-${key}`)
+      .px(8)
+      .h(30)
+      .flex_none()
+      .justify_center()
+      .rounded(8)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip(`Open ${pin.name} (${pin.folder})`)
+      .on_hover((over, cx) => {
+        const next = over ? rowId : (this.hoveredRow === rowId ? null : this.hoveredRow);
+        if (next !== this.hoveredRow) {
+          this.hoveredRow = next;
+          cx.notify();
+        }
+      })
+      .on_click(() => this.openPinned(pin))
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.unpinByKey(key, cx); })
+      .child(
+        h_flex()
+          .gap(7)
+          .items_center()
+          .child(h_flex().size(18).flex_none().rounded(5).bg(fill).opacity(hovered ? 1 : 0.6).items_center().justify_center()
+            .text_size(10.5).font_bold().text_color("#ffffff").child(spaceAvatar(pin.name)))
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(hovered ? t.foreground : t.muted).child(pin.name))
+          .child(g ? this.gitTail(g, null, pin.name, t) : div().flex_1())
+          .when(hovered, (el) => el.child(
+            div().id(`pinned-unpin-${key}`).size(20).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
+              .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.blocked))
+              .tooltip("Unpin space")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); this.unpinByKey(key, cx); })
+              .child(svg("mods/workspace-chrome/pin-off.svg").size(12)),
+          )),
       );
   }
 
@@ -539,22 +759,49 @@ export default class Spaces extends View {
       .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
+  compactPin(pin, t) {
+    const key = pinKey(pin.machine, pin.folder);
+    const color = pin.color ?? "ansi6";
+    const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
+    return railCell(h_flex()
+      .id(`pinned-${key}`)
+      .w(RAIL_CELL)
+      .h(26)
+      .rounded(6)
+      .justify_center()
+      .items_center()
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip(`${pin.name} (pinned — click to open)`)
+      .on_click(() => this.openPinned(pin))
+      .child(h_flex().size(18).rounded(5).bg(fill).opacity(0.6).items_center().justify_center()
+        .text_size(10).font_bold().text_color("#ffffff").child(spaceAvatar(pin.name))));
+  }
+
   render() {
     const t = theme();
     const collapsed = narrow();
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
+    const ps = panes();
     const ids = new Set(sp.map(p => p.id));
     const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
     let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
     for (const p of sp) {
       if (kept[p.id] || p.name === "~") continue;
-      const uses = c => Object.values(kept).filter(v => v === c).length;
-      kept[p.id] = palette.reduce((best, c) => uses(c) < uses(best) ? c : best);
+      const key = where(p, ps);
+      const savedPinColor = this.pendingColors.get(key) ?? this.pinForSpace(p, ps)?.color;
+      if (savedPinColor) {
+        kept[p.id] = savedPinColor;
+        this.pendingColors.delete(key);
+      } else {
+        const uses = c => Object.values(kept).filter(v => v === c).length;
+        kept[p.id] = palette.reduce((best, c) => uses(c) < uses(best) ? c : best);
+      }
       changed = true;
     }
     if (changed) setShared("space.colors", kept);
-    const list = this.grouped(t, collapsed);
+    const list = this.grouped(t, collapsed, ps);
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
     const active = sp.find(p => p.active)?.id;
     if (active !== this.revealed || this.activeAt !== this.revealedAt) {

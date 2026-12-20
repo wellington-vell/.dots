@@ -2,7 +2,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, panes, focused, theme, run, exec, hc, keys, window, shared, setShared, appHome, nextCommand, openOverlay, checking } from "herdr";
+import { spaces, agents, panes, focused, theme, run, exec, hc, keys, window, shared, setShared, appHome, nextCommand, openOverlay, checking, notify } from "herdr";
 import { USAGE_EVERY, claudeCredsSnapshot, claudeUsage, cursorUsage, antigravityUsage, backoff } from "./usage.js";
 import { WINDOW, sample } from "./system.js";
 import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
@@ -38,6 +38,8 @@ const GH_REPO_QUERY = `query($owner:String!, $name:String!, $first:Int!) {
       nodes {
         number title url isDraft headRefName baseRefName additions deletions updatedAt reviewDecision
         author { login }
+        assignees(first:10) { nodes { login } }
+        reviewRequests(first:10) { nodes { requestedReviewer { ... on User { login } } } }
         labels(first:10) { nodes { name color } }
         commits(last:1) { nodes { commit { statusCheckRollup { contexts(first:50) { nodes {
           __typename
@@ -52,6 +54,7 @@ const GH_REPO_QUERY = `query($owner:String!, $name:String!, $first:Int!) {
       nodes {
         number title url updatedAt
         author { login }
+        assignees(first:10) { nodes { login } }
         labels(first:10) { nodes { name color } }
         comments { totalCount }
       }
@@ -130,6 +133,12 @@ export default class CcStatus extends View {
         const c = await nextCommand();
         if (c === "linear") this.linear(cx, true);
         if (c === "github") this.refresh(cx, true);
+        if (c === "refresh-all") {
+          const what = [];
+          if (this.settings.github.enabled) { this.refresh(cx, true); what.push("GitHub"); }
+          if (this.settings.linear.enabled) { this.linear(cx, true); what.push("Linear"); }
+          if (what.length) notify({ title: `Refreshing ${what.join(" & ")}`, level: "info", timeout: 2000 });
+        }
         if (c === "usage") this.usage(cx, true);
         if (c === "settings") openOverlay({ mod: "cc-settings", kind: "dialog", width: 640, height: 0.78 });
         if (c === "prefix-space" || c === "prefix-b") {
@@ -223,8 +232,8 @@ export default class CcStatus extends View {
       if (k === "r") run("space.rename");
       else if (k === "c") run("space.new");
       else if (k === "k") run("space.close");
-      else if (k === "p") run("space.prev");
-      else if (k === "n") run("space.next");
+      else if (k === "p") run("cc-spaces.prev");
+      else if (k === "n") run("cc-spaces.next");
     }
   }
 
@@ -426,8 +435,23 @@ export default class CcStatus extends View {
     if (up?.at > this.handled.settings) {
       this.handled.settings = up.at;
       const next = patch(this.settings, up.patch);
+      this.settings = next;
+      this.publishSettings();
+      if (up.patch?.usage) {
+        const usagePatch = up.patch.usage;
+        for (const [k, enabled] of Object.entries(usagePatch)) {
+          if (enabled && this.usageState?.[k]) this.usageState[k].next = 0;
+        }
+        this.usage(cx, false, { immediate: true });
+      }
+      if (up.patch?.github && next.github.enabled) {
+        this.refresh(cx, Boolean(up.patch.github.reviews));
+      }
+      if (up.patch?.linear?.enabled && next.linear.enabled) {
+        this.linear(cx, true);
+      }
       cx.spawn(async () => {
-        try { await saveSettings(this.settingsPath, next); this.settings = next; this.settingsError = null; }
+        try { await saveSettings(this.settingsPath, next); this.settingsError = null; }
         catch (e) { this.settingsError = String(e?.message ?? e); }
         this.publishSettings();
       });
@@ -541,6 +565,8 @@ export default class CcStatus extends View {
               number: p.number, title: p.title, url: p.url, draft: Boolean(p.isDraft),
               branch: p.headRefName ?? "", base: p.baseRefName ?? "",
               author: p.author?.login ?? "",
+              assignees: (p.assignees?.nodes ?? []).map((u) => u?.login).filter(Boolean),
+              reviewRequests: (p.reviewRequests?.nodes ?? []).map((r) => r?.requestedReviewer?.login).filter(Boolean),
               labels: (p.labels?.nodes ?? []).map((l) => ({ name: l.name, color: l.color ?? "" })),
               additions: Number(p.additions) || 0, deletions: Number(p.deletions) || 0,
               updatedAt: p.updatedAt ? Date.parse(p.updatedAt) : 0,
@@ -552,6 +578,7 @@ export default class CcStatus extends View {
             space: t.space, spaceName: t.spaceName, repo: t.repo, repoName: slug,
             number: i.number, title: i.title, url: i.url,
             author: i.author?.login ?? "",
+            assignees: (i.assignees?.nodes ?? []).map((u) => u?.login).filter(Boolean),
             labels: (i.labels?.nodes ?? []).map((l) => ({ name: l.name, color: l.color ?? "" })),
             comments: Number(i.comments?.totalCount) || 0,
             updatedAt: i.updatedAt ? Date.parse(i.updatedAt) : 0,
@@ -639,11 +666,6 @@ export default class CcStatus extends View {
     const list = agents();
     const needs = list.filter((a) => a.status === "blocked").length;
     const label = (icon, text) => h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);
-    const gh = shared("cc.github") ?? {};
-    const sync = this.error ? `GitHub: ${this.error}` : this.busy || gh.running ? "GitHub: checking…" : (gh.at || this.lastRun) ? `GitHub ${ago(gh.at || this.lastRun)}` : "GitHub";
-    const lin = shared("cc.linear") ?? {};
-    const linSync = lin.running ? "Linear: checking…" : lin.notConnected ? "Linear: not connected" : lin.error ? "Linear: failed" : lin.at ? `Linear ${ago(lin.at)}` : "Linear";
-    const st = this.settings;
     return h_flex()
       .id("cc-status-bar")
       .track_focus(this.prefixHandle)
@@ -669,16 +691,6 @@ export default class CcStatus extends View {
               .child("ZOOM"),
           )),
       )
-      .when(st.linear.enabled, (el) => el.child(div().id("cc-linear-sync").cursor_pointer().text_color(lin.error || lin.notConnected ? t.blocked : t.dim).hover((s) => s.text_color(t.foreground))
-        .tooltip("Refresh Linear issues")
-        .on_click((_e, cx) => { this.linear(cx, true); cx.notify(); }).child(linSync)))
-      .when(st.github.enabled, (el) => el.child(div().id("cc-sync").cursor_pointer().text_color(this.error ? t.blocked : t.dim).hover((s) => s.text_color(t.foreground))
-        .tooltip("Refresh GitHub PRs & issues")
-        .on_click((_e, cx) => { this.refresh(cx, true); cx.notify(); }).child(sync)))
-      .child(div().id("cc-settings").cursor_pointer().text_color(this.settingsError ? t.blocked : t.dim).hover((s) => s.text_color(t.foreground))
-        .tooltip("Command Center settings")
-        .on_click(() => openOverlay({ mod: "cc-settings", kind: "dialog", width: 640, height: 0.78 }))
-        .child(this.settingsError ? "Settings: file has an error" : "Settings"))
       .child(div().id("palette").cursor_pointer().text_color(t.dim).hover((s) => s.text_color(t.foreground))
         .tooltip(`Command palette (${this.hint().replace(/\s+commands$/, "")})`)
         .on_click(() => run("app.palette")).child(this.hint()));
