@@ -152,10 +152,12 @@
           type = "custom_button";
           glyph = "brand-youtube-filled";
           tooltip = "YouTube Music (left: toggle, right: play/pause, scroll: next/prev)";
-          command = "umbriel msg scratchpad-toggle ytmusic";
-          right_command = "noctalia msg media toggle";
-          scroll_up_command = "noctalia msg media next";
-          scroll_down_command = "noctalia msg media previous";
+          actions = {
+            left = "exec umbriel msg scratchpad-toggle ytmusic";
+            right = "exec yt-music-ctl toggle";
+            scroll_up = "exec yt-music-ctl next";
+            scroll_down = "exec yt-music-ctl previous";
+          };
         };
         widget.network.show_label = false;
         widget.input_volume = {
