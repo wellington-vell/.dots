@@ -26,6 +26,33 @@
         '';
       };
 
+      # Start Umbriel directly on boot via greetd initial_session and lock
+      # immediately with Noctalia (ext-session-lock-v1). Skips booting the
+      # separate greeter compositor (~2.3s) while keeping a password prompt;
+      # unlocking is instant since Umbriel + Noctalia are already warm.
+      initialSession = pkgs.writeShellScript "umbriel-initial-session" ''
+        export XDG_SESSION_TYPE=wayland
+        export XDG_CURRENT_DESKTOP=Umbriel
+        export XDG_SESSION_DESKTOP=Umbriel
+        export UMBRIEL_BOOT_LOCK=1
+        exec ${config.programs.umbriel.package}/bin/start-umbriel
+      '';
+
+      # Lock the session immediately when launched via greetd initial_session.
+      # Unsets UMBRIEL_BOOT_LOCK right away so logging out and back in via
+      # noctalia-greeter does not prompt for a password twice.
+      noctaliaBootLock = pkgs.writeShellScript "noctalia-boot-lock" ''
+        [ "''${UMBRIEL_BOOT_LOCK:-}" = "1" ] || exit 0
+        ${pkgs.systemd}/bin/systemctl --user unset-environment UMBRIEL_BOOT_LOCK || true
+        sock="''${XDG_RUNTIME_DIR}/noctalia-''${WAYLAND_DISPLAY}.sock"
+        for _ in $(${pkgs.coreutils}/bin/seq 1 200); do
+          if [ -S "$sock" ] && noctalia msg session lock >/dev/null 2>&1; then
+            exit 0
+          fi
+          ${pkgs.coreutils}/bin/sleep 0.05
+        done
+      '';
+
       ipc = cmd: "spawn noctalia msg ${cmd}";
       once = action: {
         inherit action;
@@ -37,10 +64,18 @@
       };
     in
     lib.mkIf umbrielEnabled {
+      services.greetd.settings.initial_session = lib.mkIf (config.services.greetd.enable or false) {
+        user = "well";
+        command = "${initialSession}";
+      };
+
       # Umbriel integration (kept out of the shared compositor module).
       # See docs.noctalia.dev/noctalia/compositor-settings/umbriel
       host.umbriel.settings = {
-        general.autostart = [ "noctalia" ];
+        general.autostart = [
+          "noctalia"
+          "${noctaliaBootLock}"
+        ];
 
         # Written by Noctalia's builtin "umbriel" template (border/overview
         # colors). The store-managed config.toml cannot be patched, so include

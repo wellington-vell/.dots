@@ -24,7 +24,9 @@
         modesetting.enable = true;
         nvidiaSettings = true;
         powerManagement.enable = true;
-        open = false;
+        # Open kernel modules (supported on Turing/GTX 1660+): much smaller than
+        # the ~81MB proprietary nvidia.ko.xz and avoids multi-second load stalls.
+        open = true;
       };
 
       environment.sessionVariables = {
