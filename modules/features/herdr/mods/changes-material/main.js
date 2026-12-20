@@ -1,9 +1,10 @@
 // VS Code Source Control-style Changes panel with Material Icon Theme icons,
 // Staged Changes / Changes sections, multi-lane Git Graph, hover popups,
 // and opening diffs/commits in new Herdr tabs via viewer-material.
-import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, HoverCard } from "gpui-base";
-import { spaces, panes, focused, exec, watchFolder, theme, settings, window, props, run, shared, setShared } from "herdr";
+import { View, div, svg, image, PathBuilder } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, Popover, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { spaces, panes, focused, exec, watchFolder, theme, settings, window as appWindow, props, run, shared, setShared } from "herdr";
+import { layoutLanes } from "./lanes.js";
 
 const ANIM_H = { duration: 190, easing: "ease-out" };
 const ANIM_O = { duration: 150, easing: "ease-out" };
@@ -90,202 +91,90 @@ function statusColor(status, t) {
   return t.ansi3 ?? t.blocked;
 }
 
-// VS Code-inspired multi-lane git graph colors (lane 0 = blue, then green, purple, teal, pink, orange, soft blue).
-// Gold/yellow is reserved for local commits not yet on remote.
 const GRAPH_LOCAL_COLOR = "#eacd61";
-const GRAPH_COLORS = ["#4fc1ff", "#a6e22e", "#c678dd", "#2ec4b6", "#f07178", "#ff8c42", "#61afef"];
-const GRAPH_ROW_H = 24;
-const GRAPH_MID_Y = 12;
+const GRAPH_ROW_H = 26;
 const GRAPH_LANE_W = 12;
-const GRAPH_PAD_L = 8;
-const GRAPH_RADIUS = 6;
-const laneX = (col) => GRAPH_PAD_L + col * GRAPH_LANE_W + 6;
+const GRAPH_PAD_L = 9;
+const GRAPH_MAX_LANES = 9;
+const GRAPH_AVATAR = 16;
+const GRAPH_AGO_W = 26;
+const GRAPH_PAGE = 80;
+const GRAPH_MAX = 600;
+const WORK_SHA = "__work__";
+
+const isOid = (s) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s || "");
+
+function hashStr(text) {
+  let h = 5381;
+  const s = String(text ?? "");
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  return h;
+}
+
+function authorInitials(name) {
+  const words = String(name ?? "").replace(/[\[(<].*?[\])>]/g, " ").split("@")[0].split(/[\s._\-]+/).filter(Boolean);
+  if (!words.length) return "?";
+  const first = Array.from(words[0]), last = words.length > 1 ? Array.from(words[words.length - 1]) : [];
+  return (first[0] + (last[0] ?? first[1] ?? "")).toUpperCase();
+}
+
+function compactAgo(seconds) {
+  if (!seconds) return "";
+  const s = Math.max(0, Date.now() / 1000 - seconds);
+  if (s < 60) return "now";
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  if (s < 86400 * 14) return `${Math.floor(s / 86400)}d`;
+  if (s < 86400 * 60) return `${Math.floor(s / (86400 * 7))}w`;
+  if (s < 86400 * 365) return `${Math.floor(s / (86400 * 30))}mo`;
+  return `${Math.floor(s / (86400 * 365))}y`;
+}
 
 function parseRefs(raw, mode, branch, upstream) {
   if (!raw) return [];
-  const refs = [];
+  const rawRefs = [];
   for (const part of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
     if (part.endsWith("/HEAD")) continue;
     if (part.startsWith("HEAD -> ")) {
-      refs.push({ kind: "head", label: part.slice(8) });
+      rawRefs.push({ kind: "head", label: part.slice(8), current: true });
     } else if (part === "HEAD") {
-      refs.push({ kind: "head", label: "HEAD" });
+      rawRefs.push({ kind: "head", label: "HEAD", current: true });
     } else if (part.startsWith("tag: ")) {
-      refs.push({ kind: "tag", label: part.slice(5) });
+      rawRefs.push({ kind: "tag", label: part.slice(5), current: false });
     } else if (part.includes("/")) {
-      refs.push({ kind: "remote", label: part });
+      rawRefs.push({ kind: "remote", label: part, current: false });
     } else {
-      refs.push({ kind: "branch", label: part });
+      rawRefs.push({ kind: "branch", label: part, current: part === branch });
     }
   }
+  // Collapse a local branch and its matching remote branch on the same commit into one synced pill.
+  const remoteSet = new Set(rawRefs.filter((r) => r.kind === "remote").map((r) => r.label));
+  const collapsedRemotes = new Set();
+  const refs = [];
+  for (const r of rawRefs) {
+    if (r.kind === "head" || r.kind === "branch") {
+      let matched = null;
+      if (r.label === branch && upstream && remoteSet.has(upstream)) {
+        matched = upstream;
+      } else {
+        for (const rem of remoteSet) {
+          const slash = rem.indexOf("/");
+          if (slash > 0 && rem.slice(slash + 1) === r.label) { matched = rem; break; }
+        }
+      }
+      if (matched) collapsedRemotes.add(matched);
+      refs.push({ ...r, synced: Boolean(matched) });
+    }
+  }
+  for (const r of rawRefs) {
+    if (r.kind === "remote" && !collapsedRemotes.has(r.label)) refs.push({ ...r, synced: false });
+    else if (r.kind === "tag") refs.push({ ...r, synced: false });
+  }
+  refs.sort((a, b) => Number(Boolean(b.current)) - Number(Boolean(a.current)));
   if (mode === "auto") {
-    return refs.filter((r) => r.kind === "head" || r.kind === "tag" || r.label === branch || (upstream && r.label === upstream));
+    return refs.filter((r) => r.current || r.kind === "head" || r.kind === "tag" || r.label === branch || (upstream && r.label === upstream));
   }
-  return refs.slice(0, 3);
-}
-
-function buildGraph(commits) {
-  const lanes = [];
-  let colorIdx = 0;
-  const nextColor = () => GRAPH_COLORS[colorIdx++ % GRAPH_COLORS.length];
-  const allocLane = () => {
-    const free = lanes.indexOf(null);
-    return free >= 0 ? free : lanes.length;
-  };
-
-  return commits.map((c) => {
-    const isLocal = Boolean(c.isLocal);
-    const matching = [];
-    for (let i = 0; i < lanes.length; i++) {
-      if (lanes[i]?.hash === c.fullHash) matching.push(i);
-    }
-
-    let col, color, incomingColor, hasIncoming;
-    const incoming = [];
-    if (matching.length > 0) {
-      col = matching[0];
-      incomingColor = lanes[col].color;
-      hasIncoming = true;
-      if (isLocal) {
-        color = GRAPH_LOCAL_COLOR;
-      } else {
-        const remoteMatch = matching.find((i) => !lanes[i].isLocal);
-        const savedRemote = matching.map((i) => lanes[i].remoteColor).find(Boolean);
-        color = remoteMatch !== undefined ? lanes[remoteMatch].color : (savedRemote ?? nextColor());
-      }
-      for (const extraCol of matching.slice(1)) {
-        incoming.push({ from: extraCol, to: col, color: lanes[extraCol].color });
-        lanes[extraCol] = null;
-      }
-    } else {
-      col = allocLane();
-      color = isLocal ? GRAPH_LOCAL_COLOR : nextColor();
-      incomingColor = color;
-      lanes[col] = { hash: c.fullHash, color, isLocal };
-      hasIncoming = false;
-    }
-
-    const passThrough = [];
-    for (let i = 0; i < lanes.length; i++) {
-      if (i !== col && lanes[i]) passThrough.push({ col: i, color: lanes[i].color });
-    }
-
-    let hasDown = false;
-    const outgoing = [];
-    const parents = c.parents;
-    if (parents.length === 0) {
-      lanes[col] = null;
-    } else {
-      const p0 = parents[0];
-      const existingP0 = lanes.findIndex((l, idx) => idx !== col && l?.hash === p0);
-      if (existingP0 >= 0) {
-        if (!isLocal && lanes[existingP0].isLocal && !lanes[existingP0].remoteColor) {
-          lanes[existingP0].remoteColor = color;
-        }
-        outgoing.push({ from: col, to: existingP0, color });
-        lanes[col] = null;
-      } else {
-        lanes[col] = { hash: p0, color, isLocal };
-        hasDown = true;
-      }
-
-      for (const p of parents.slice(1)) {
-        const existingP = lanes.findIndex((l) => l?.hash === p);
-        if (existingP >= 0) {
-          let edgeColor;
-          if (isLocal) {
-            edgeColor = GRAPH_LOCAL_COLOR;
-          } else if (lanes[existingP].isLocal) {
-            lanes[existingP].remoteColor ??= nextColor();
-            edgeColor = lanes[existingP].remoteColor;
-          } else {
-            edgeColor = lanes[existingP].color;
-          }
-          outgoing.push({ from: col, to: existingP, color: edgeColor });
-        } else {
-          const targetCol = allocLane();
-          const branchColor = isLocal ? GRAPH_LOCAL_COLOR : nextColor();
-          lanes[targetCol] = { hash: p, color: branchColor, isLocal };
-          outgoing.push({ from: col, to: targetCol, color: branchColor });
-        }
-      }
-    }
-
-    while (lanes.length > 0 && lanes[lanes.length - 1] === null) lanes.pop();
-
-    let maxCol = col;
-    for (const p of passThrough) if (p.col > maxCol) maxCol = p.col;
-    for (const e of incoming) if (e.from > maxCol) maxCol = e.from;
-    for (const e of outgoing) if (e.to > maxCol) maxCol = e.to;
-
-    return {
-      ...c,
-      col,
-      color,
-      incomingColor,
-      isLocal,
-      isMerge: parents.length > 1,
-      hasIncoming,
-      hasDown,
-      passThrough,
-      incoming,
-      outgoing,
-      maxCol,
-    };
-  });
-}
-
-function renderGraphLanes(row, t) {
-  const width = (row.maxCol + 1) * GRAPH_LANE_W + GRAPH_PAD_L + 4;
-  const cx = laneX(row.col);
-  const children = [];
-
-  for (const p of row.passThrough) {
-    children.push(div().absolute().left(laneX(p.col) - 1).top(0).w(2).h(GRAPH_ROW_H).bg(p.color));
-  }
-  if (row.hasIncoming) {
-    children.push(div().absolute().left(cx - 1).top(0).w(2).h(GRAPH_MID_Y).bg(row.incomingColor ?? row.color));
-  }
-  if (row.hasDown) {
-    children.push(div().absolute().left(cx - 1).top(GRAPH_MID_Y).w(2).h(GRAPH_ROW_H - GRAPH_MID_Y).bg(row.color));
-  }
-
-  for (const e of row.incoming) {
-    const fx = laneX(e.from), tx = laneX(e.to);
-    if (fx > tx) {
-      children.push(div().absolute().left(tx).top(0).w(fx - tx + 1).h(GRAPH_MID_Y + 1).border_b_2().border_r_2().rounded_br(GRAPH_RADIUS).border_color(e.color));
-    } else if (fx < tx) {
-      children.push(div().absolute().left(fx - 1).top(0).w(tx - fx + 1).h(GRAPH_MID_Y + 1).border_b_2().border_l_2().rounded_bl(GRAPH_RADIUS).border_color(e.color));
-    }
-  }
-
-  for (const e of row.outgoing) {
-    const fx = laneX(e.from), tx = laneX(e.to);
-    if (tx > fx) {
-      children.push(div().absolute().left(fx).top(GRAPH_MID_Y - 1).w(tx - fx + 1).h(GRAPH_ROW_H - GRAPH_MID_Y + 1).border_t_2().border_r_2().rounded_tr(GRAPH_RADIUS).border_color(e.color));
-    } else if (tx < fx) {
-      children.push(div().absolute().left(tx - 1).top(GRAPH_MID_Y - 1).w(fx - tx + 1).h(GRAPH_ROW_H - GRAPH_MID_Y + 1).border_t_2().border_l_2().rounded_tl(GRAPH_RADIUS).border_color(e.color));
-    }
-  }
-
-  if (row.isMerge) {
-    children.push(
-      div().absolute().left(cx - 5).top(GRAPH_MID_Y - 5).size(10).rounded(5).bg(t.background).border_2().border_color(row.color).flex().items_center().justify_center()
-        .child(div().size(4).rounded(2).bg(row.color))
-    );
-  } else if (row.isHead) {
-    children.push(
-      div().absolute().left(cx - 6).top(GRAPH_MID_Y - 6).size(12).rounded(6).bg(t.background).flex().items_center().justify_center()
-        .child(div().size(10).rounded(5).bg(t.background).border_2().border_color(row.color))
-    );
-  } else {
-    children.push(
-      div().absolute().left(cx - 5).top(GRAPH_MID_Y - 5).size(10).rounded(5).bg(t.background).flex().items_center().justify_center()
-        .child(div().size(7).rounded(4).bg(row.color))
-    );
-  }
-
-  return div().relative().w(width).h(GRAPH_ROW_H).flex_none().children(children);
+  return refs;
 }
 
 export default class Changes extends View {
@@ -297,7 +186,10 @@ export default class Changes extends View {
     this.upstream = null;
     this.headHash = null;
     this.hovered = null;
-    this.pendingDiscard = null; // { kind: "file", file } | { kind: "all" }
+    this.openMenu = null;
+    this.ctxMenu = null;
+    this._ctxPending = null;
+    this.pendingDiscard = null; // { kind: "file", file } | { kind: "all" } | { kind: "stash-drop", stash } | { kind: "stash-clear", count }
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem("changes-material.ui") || "{}"); } catch {}
     this.graphMode = saved.graphMode === "all" ? "all" : "auto";
@@ -311,6 +203,15 @@ export default class Changes extends View {
       ...(saved.collapsed || {}),
     };
     this.extra = { graph: [], branches: [], remotes: [], stashes: [] };
+    this.graphIndex = new Map();
+    this.graphWidth = 1;
+    this.graphLimit = GRAPH_PAGE;
+    this.graphMore = false;
+    this.graphLoadingMore = false;
+    this.graphScroll = VirtualListScrollHandle.new();
+    this.branchScroll = VirtualListScrollHandle.new();
+    this.paths = new Map();
+    this.panelWidth = 392;
     this.panelHeight = 720;
     this.closingSections = new Set();
     this._closeSeq = {};
@@ -338,7 +239,7 @@ export default class Changes extends View {
   }
 
   refreshIfDue(cx) {
-    const active = window()?.active !== false, context = this.context;
+    const active = appWindow()?.active !== false, context = this.context;
     const refocused = active && this.windowActive === false;
     this.windowActive = active;
     if (!context) return;
@@ -389,9 +290,17 @@ export default class Changes extends View {
       this.input.set_value("");
       this.error = null;
       this.note = null;
+      this.openMenu = null;
+      this.ctxMenu = null;
+      this._ctxPending = null;
       this.pendingDiscard = null;
       this.limited = false;
       this.extra = { graph: [], branches: [], remotes: [], stashes: [] };
+      this.graphIndex = new Map();
+      this.graphWidth = 1;
+      this.graphLimit = GRAPH_PAGE;
+      this.graphMore = false;
+      this.graphLoadingMore = false;
       this.loading = false;
       this.refreshing = false;
     }
@@ -487,28 +396,75 @@ export default class Changes extends View {
     const git = (args) => exec("git", [...READ, ...args], { cwd: this.root, on: this.on });
     if (section === "graph") {
       const revArgs = this.graphMode === "all"
-        ? ["--all"]
+        ? ["--branches", "--tags", "--remotes", ...(this.hasHead ? ["HEAD"] : [])]
         : this.upstream ? ["HEAD", this.upstream] : ["HEAD"];
       const localArgs = this.graphMode === "all"
         ? (this.hasHead ? ["--branches", "HEAD", "--not", "--remotes"] : ["--branches", "--not", "--remotes"])
         : this.upstream ? [`${this.upstream}..HEAD`] : ["HEAD", "--not", "--remotes"];
+      const limit = this.graphLimit;
       const [r, localRes] = await Promise.all([
-        git(["log", "--topo-order", "-n", "60", "--pretty=format:%H%x1f%h%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr%x1f%cs", ...revArgs]),
+        git(["log", "--date-order", `-n${limit}`, "-z", "--format=%H%x1f%h%x1f%P%x1f%D%x1f%at%x1f%an%x1f%cr%x1f%cs%x1f%s", ...revArgs]),
         this.hasHead || this.graphMode === "all"
-          ? git(["rev-list", "--topo-order", "-n", "200", ...localArgs]).catch(() => null)
+          ? git(["rev-list", "--date-order", "-n", "200", ...localArgs]).catch(() => null)
           : Promise.resolve(null),
       ]);
       if (!this.current(context)) return;
       const localSet = new Set(localRes?.code === 0 ? localRes.stdout.split("\n").filter(Boolean) : []);
-      const commits = r.code === 0 ? r.stdout.split("\n").filter(Boolean).map((line) => {
-        const [fullHash = "", hash = "", parentsRaw = "", refsRaw = "", subject = "", author = "", when = "", date = ""] = line.split("\x1f");
-        const parents = parentsRaw ? parentsRaw.split(" ").filter(Boolean) : [];
-        const refs = parseRefs(refsRaw, this.graphMode, this.branch, this.upstream);
-        const isLocal = localSet.has(fullHash);
-        const isHead = Boolean(this.headHash && fullHash === this.headHash);
-        return { fullHash, hash, parents, refs, subject, author, when, date, isLocal, isHead };
-      }).filter((c) => c.fullHash && c.hash) : [];
-      this.extra.graph = buildGraph(commits);
+      const commits = [];
+      if (r.code === 0) {
+        for (const record of r.stdout.split("\0")) {
+          const f = record.replace(/^\n/, "").split("\x1f");
+          if (f.length < 9) continue;
+          const [fullHash, hash, parentsRaw, refsRaw, timeRaw, author, when, date] = f;
+          const subject = f.slice(8).join("\x1f");
+          const parents = parentsRaw ? parentsRaw.split(" ").filter(Boolean) : [];
+          if (!isOid(fullHash) || !parents.every(isOid)) continue;
+          const refs = parseRefs(refsRaw, this.graphMode, this.branch, this.upstream);
+          const isLocal = localSet.has(fullHash);
+          const isHead = Boolean(this.headHash && fullHash === this.headHash);
+          commits.push({
+            sha: fullHash,
+            fullHash,
+            hash,
+            parents,
+            refs,
+            time: Number(timeRaw) || 0,
+            author,
+            when,
+            date,
+            subject,
+            isLocal,
+            isHead,
+            isMerge: parents.length > 1,
+            isWork: false,
+          });
+        }
+      }
+      this.graphMore = commits.length >= limit && limit < GRAPH_MAX;
+      const dirtyCount = this.staged.length + this.unstaged.length;
+      if (dirtyCount > 0 && this.headHash) {
+        commits.unshift({
+          sha: WORK_SHA,
+          fullHash: WORK_SHA,
+          hash: "",
+          parents: [this.headHash],
+          loose: true,
+          refs: [],
+          time: 0,
+          author: "",
+          when: "",
+          date: "",
+          subject: `Uncommitted changes (${dirtyCount})`,
+          isLocal: true,
+          isHead: false,
+          isMerge: false,
+          isWork: true,
+        });
+      }
+      const placed = layoutLanes(commits);
+      this.graphWidth = Math.max(1, Math.min(placed.width, GRAPH_MAX_LANES));
+      this.extra.graph = commits.map((c, i) => ({ ...c, laneRow: placed.rows[i] }));
+      this.graphIndex = new Map(this.extra.graph.map((c) => [c.fullHash, c]));
     } else if (section === "branches") {
       const r = await git(["branch", "--format=%(HEAD)\t%(refname:short)"]);
       if (!this.current(context)) return;
@@ -526,11 +482,11 @@ export default class Changes extends View {
       }
       this.extra.remotes = [...seen.entries()].map(([name, url]) => ({ name, url }));
     } else if (section === "stashes") {
-      const r = await git(["stash", "list", "--format=%gd%x1f%gs"]);
+      const r = await git(["stash", "list", "--format=%gd%x1f%gs%x1f%H%x1f%h%x1f%cr%x1f%an"]);
       if (!this.current(context)) return;
       this.extra.stashes = r.code === 0 ? r.stdout.split("\n").filter(Boolean).map((line) => {
-        const [ref = "", msg = ""] = line.split("\x1f");
-        return { ref, msg };
+        const [ref = "", msg = "", fullHash = "", hash = "", when = "", author = ""] = line.split("\x1f");
+        return { ref, msg, fullHash, hash, when, author };
       }).filter((s) => s.ref) : [];
     }
   }
@@ -564,6 +520,7 @@ export default class Changes extends View {
 
   toggleGraphMode(cx) {
     this.graphMode = this.graphMode === "auto" ? "all" : "auto";
+    this.graphLimit = GRAPH_PAGE;
     if (this.collapsed.graph) this.collapsed.graph = false;
     this.saveUi();
     const context = this.context;
@@ -571,6 +528,22 @@ export default class Changes extends View {
       try { await this.loadSection("graph", context); }
       catch {}
       cx.notify();
+    });
+    cx.notify();
+  }
+
+  loadMoreGraph(cx) {
+    if (this.graphLoadingMore || !this.graphMore || !this.root) return;
+    this.graphLoadingMore = true;
+    this.graphLimit = Math.min(GRAPH_MAX, this.graphLimit + GRAPH_PAGE);
+    const context = this.context;
+    cx.spawn(async (cx) => {
+      try { await this.loadSection("graph", context); }
+      catch {}
+      finally {
+        this.graphLoadingMore = false;
+        cx.notify();
+      }
     });
     cx.notify();
   }
@@ -606,8 +579,8 @@ export default class Changes extends View {
     });
   }
 
-  openCommitTab(c) {
-    if (!this.root || !c?.fullHash) return;
+  openCommitTab(c, color) {
+    if (!this.root || !c?.fullHash || c.isWork) return;
     const space = spaces().find((s) => s.active);
     const name = `${c.hash} · ${c.subject.slice(0, 22)}`;
     const tabKey = `${space?.id ?? ""}:commit:${this.root}:${c.fullHash}`;
@@ -619,7 +592,7 @@ export default class Changes extends View {
       subject: c.subject,
       author: c.author,
       when: c.when,
-      color: c.color,
+      color: color ?? GRAPH_LOCAL_COLOR,
       refs: c.refs,
       on: this.on,
     });
@@ -667,6 +640,11 @@ export default class Changes extends View {
     this.pendingDiscard = { kind: "all" };
     cx.notify();
   }
+  askConfirm(req, cx) {
+    if (!this.root || this.busy) return;
+    this.pendingDiscard = req;
+    cx.notify();
+  }
   cancelDiscard(cx) {
     if (!this.pendingDiscard) return;
     this.pendingDiscard = null;
@@ -676,6 +654,10 @@ export default class Changes extends View {
     const req = this.pendingDiscard;
     this.pendingDiscard = null;
     if (!req || !this.root || this.busy) { cx.notify(); return; }
+    if (req.cmds?.length) {
+      this.runGitAction(req.cmds, cx);
+      return;
+    }
     if (req.kind === "file") {
       const f = req.file;
       if (!f || f.staged) { cx.notify(); return; }
@@ -693,9 +675,117 @@ export default class Changes extends View {
       if (this.unstaged.some((f) => f.fresh)) cmds.push(["clean", "-fd"]);
       if (cmds.length) this.runGitAction(cmds, cx);
       else cx.notify();
+      return;
+    }
+    if (req.kind === "stash-drop" && req.stash?.ref) {
+      this.runGitAction([["stash", "drop", req.stash.ref]], cx);
+      return;
+    }
+    if (req.kind === "stash-clear") {
+      this.runGitAction([["stash", "clear"]], cx);
     }
   }
+  openStashTab(s) {
+    if (!this.root || !s?.fullHash) return;
+    const space = spaces().find((sp) => sp.active);
+    const label = s.msg ? s.msg.slice(0, 22) : s.ref;
+    const name = `${s.ref} · ${label}`;
+    const tabKey = `${space?.id ?? ""}:commit:${this.root}:${s.fullHash}`;
+    openViewerTab(name, tabKey, {
+      kind: "commit",
+      root: this.root,
+      hash: s.ref,
+      fullHash: s.fullHash,
+      subject: s.msg || s.ref,
+      author: s.author || "Stash",
+      when: s.when || "",
+      color: GRAPH_LOCAL_COLOR,
+      refs: [],
+      on: this.on,
+    });
+  }
+  stashPush(includeUntracked, cx) {
+    if (!this.root || this.busy || (this.staged.length + this.unstaged.length === 0)) return;
+    const args = ["stash", "push"];
+    if (includeUntracked) args.push("-u");
+    const msg = this.message.trim();
+    if (msg) args.push("-m", msg);
+    if (this.collapsed.stashes) {
+      this.collapsed.stashes = false;
+      this.closingSections.delete("stashes");
+      this.saveUi();
+    }
+    this.runGitAction([args], cx);
+  }
+  applyStash(ref, cx) { if (ref) this.runGitAction([["stash", "apply", ref]], cx); }
+  popStash(ref, cx) { if (ref) this.runGitAction([["stash", "pop", ref]], cx); }
+  askDropStash(s, cx) {
+    if (!s?.ref || this.busy) return;
+    this.pendingDiscard = { kind: "stash-drop", stash: s };
+    cx.notify();
+  }
+  askClearStashes(cx) {
+    if (!this.extra.stashes.length || this.busy) return;
+    this.pendingDiscard = { kind: "stash-clear", count: this.extra.stashes.length };
+    cx.notify();
+  }
   checkoutBranch(name, cx) { this.runGitAction([["checkout", name]], cx); }
+  pushBranch(b, cx) {
+    if (!b?.name) return;
+    const cmd = b.current && this.upstream ? ["push"] : ["push", "-u", "origin", b.name];
+    this.runGitAction([cmd], cx);
+  }
+  mergeBranch(name, cx) { if (name) this.runGitAction([["merge", name]], cx); }
+  askRebaseBranch(name, cx) {
+    if (!name) return;
+    this.askConfirm({
+      title: `Rebase "${this.branch ?? "HEAD"}" onto "${name}"?`,
+      detail: `Replays commits from the current branch onto ${name}.`,
+      confirmLabel: "Rebase",
+      cmds: [["rebase", name]],
+    }, cx);
+  }
+  askDeleteBranch(name, force, cx) {
+    if (!name) return;
+    this.askConfirm({
+      title: `${force ? "Force delete" : "Delete"} branch "${name}"?`,
+      detail: force
+        ? "Deletes the branch even if it has unmerged commits."
+        : "Deletes the local branch (fails if it has unmerged commits).",
+      confirmLabel: force ? "Force Delete" : "Delete Branch",
+      cmds: [["branch", force ? "-D" : "-d", name]],
+    }, cx);
+  }
+  askRemoveRemote(r, cx) {
+    if (!r?.name) return;
+    this.askConfirm({
+      title: `Remove remote "${r.name}"?`,
+      detail: r.url || "Removes this remote configuration from the repository.",
+      confirmLabel: "Remove Remote",
+      cmds: [["remote", "remove", r.name]],
+    }, cx);
+  }
+  askRevertCommit(c, cx) {
+    if (!c?.fullHash) return;
+    this.askConfirm({
+      title: `Revert commit ${c.hash}?`,
+      detail: c.subject || c.fullHash,
+      confirmLabel: "Revert",
+      cmds: [["revert", "--no-edit", c.fullHash]],
+    }, cx);
+  }
+  askResetCommit(c, mode, cx) {
+    if (!c?.fullHash) return;
+    const hard = mode === "hard";
+    this.askConfirm({
+      title: `Reset (${mode}) to ${c.hash}?`,
+      detail: hard
+        ? `Moves HEAD to ${c.hash} and discards all working tree and staged changes.`
+        : `Moves HEAD to ${c.hash} and keeps changes staged.`,
+      confirmLabel: hard ? "Reset Hard" : "Reset Soft",
+      cmds: [["reset", `--${mode}`, c.fullHash]],
+    }, cx);
+  }
 
   commit(cx) {
     const message = this.message.trim();
@@ -734,7 +824,7 @@ export default class Changes extends View {
     const rowKey = `${f.staged ? "s" : "u"}:${f.path}`;
     const isHovered = this.hovered === rowKey;
     const statusLabel = STATUS_NAME[f.status] ?? f.status;
-    return h_flex()
+    const row = h_flex()
       .id(`row-${rowKey}`)
       .h(25)
       .flex_none()
@@ -814,13 +904,32 @@ export default class Changes extends View {
           )
       ))
       .child(div().w(14).flex_none().text_right().text_size(11).font_semibold().text_color(statusColor(f.status, t)).child(String(f.status ?? "")));
+
+    const menuItems = [
+      { label: "Open Changes", icon: "mods/workspace-chrome/git-compare.svg", local: true, onClick: () => this.openDiffTab(f) },
+      ...(f.status !== "D" ? [{ label: "Open File", icon: "mods/workspace-chrome/file-text.svg", local: true, onClick: () => this.openFileTab(f) }] : []),
+      { sep: true },
+      f.staged
+        ? { label: "Unstage Changes", icon: "mods/workspace-chrome/minus.svg", onClick: (cx) => this.unstageFile(f.path, cx) }
+        : { label: "Stage Changes", icon: "mods/workspace-chrome/plus.svg", onClick: (cx) => this.stageFile(f.path, cx) },
+      ...(!f.staged ? [{
+        label: f.fresh ? "Delete Untracked File" : "Discard Changes",
+        icon: "mods/changes-material/discard.svg",
+        danger: true,
+        onClick: (cx) => this.askDiscardFile(f, cx),
+      }] : []),
+      { sep: true },
+      { label: "Copy Relative Path", icon: "mods/cc-gh-view/icons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(f.path) },
+      { label: "Copy Full Path", icon: "mods/cc-gh-view/icons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(`${this.root}/${f.path}`) },
+    ];
+    return this.renderContextMenu(`file-${rowKey}`, row, menuItems, t);
   }
 
-  renderGroupHeader(id, label, count, actions, t) {
+  renderGroupHeader(id, label, count, actions, t, menuItems = null) {
     const collapsed = this.collapsed[id];
     const headerKey = `hdr:${id}`;
     const isHovered = this.hovered === headerKey;
-    return h_flex()
+    const row = h_flex()
       .id(`section-${id}`)
       .h(26)
       .flex_none()
@@ -854,77 +963,164 @@ export default class Changes extends View {
         ))
       ))
       .child(div().px(6).h(17).flex().items_center().justify_center().rounded(9).bg(t.raised).text_size(10.5).font_semibold().text_color(t.foreground).child(String(count)));
+    return menuItems ? this.renderContextMenu(`grp-${id}`, row, menuItems, t) : row;
   }
 
-  renderGraphRow(c, t) {
-    const trigger = h_flex()
-      .id(`commit-${c.fullHash}`)
-      .w_full()
+  graphColor(t, n) {
+    const palette = [t.ansi4, t.ansi5, t.ansi2, t.ansi3, t.ansi6, t.ansi1, t.ansi12, t.ansi13].filter(Boolean);
+    return palette[n % palette.length] ?? t.accent;
+  }
+
+  graphPath(x1, y1, x2, y2, loose) {
+    const id = `${x1},${y1},${x2},${y2},${loose}`;
+    let p = this.paths.get(id);
+    if (!p) {
+      const b = PathBuilder.stroke(1.5).move_to(x1, y1);
+      if (x1 === x2) b.line_to(x2, y2);
+      // Into a commit from above: leave straight down, arrive level.
+      // Out of a commit to below: leave level, arrive straight down.
+      else if (y1 === 0) b.cubic_bezier_to(x2, y2, x1, y2 * 0.7, x1, y2);
+      else b.cubic_bezier_to(x2, y2, x2, y1, x2, y1 + (y2 - y1) * 0.3);
+      if (loose) b.dash_array([2, 2]);
+      p = b.build();
+      if (this.paths.size > 4000) this.paths.clear();
+      this.paths.set(id, p);
+    }
+    return p;
+  }
+
+  renderGraphCell(c, t) {
+    const row = c.laneRow;
+    const x = (lane) => GRAPH_PAD_L + Math.min(lane, GRAPH_MAX_LANES - 1) * GRAPH_LANE_W;
+    const ys = [0, GRAPH_ROW_H / 2, GRAPH_ROW_H];
+    const color = this.graphColor(t, row.color);
+    const cx = x(row.lane);
+    const width = GRAPH_PAD_L * 2 + (this.graphWidth - 1) * GRAPH_LANE_W;
+    const el = div().relative().w(width).h(GRAPH_ROW_H).flex_none();
+    for (const [a, ay, b, by, colIdx, loose] of row.lines) {
+      el.child(
+        window.paint_path(
+          this.graphPath(x(a), ys[ay], x(b), ys[by], loose ? 1 : 0),
+          this.graphColor(t, colIdx),
+        ).absolute().top(0).left(0).size_full(),
+      );
+    }
+    if (c.isHead) {
+      el.child(div().absolute().left(cx - 5).top(GRAPH_ROW_H / 2 - 5).w(10).h(10).rounded(5).bg(t.background).border(2).border_color(color));
+    } else if (c.isWork || c.isMerge) {
+      el.child(div().absolute().left(cx - 4).top(GRAPH_ROW_H / 2 - 4).w(8).h(8).rounded(4).bg(t.background).border(1.5).border_color(color));
+    } else {
+      el.child(div().absolute().left(cx - 3.5).top(GRAPH_ROW_H / 2 - 3.5).w(7).h(7).rounded(3.5).bg(color));
+    }
+    return el;
+  }
+
+  renderAuthorAvatar(name, t) {
+    const palette = [t.ansi4, t.ansi2, t.ansi5, t.ansi3, t.ansi6, t.ansi1, t.ansi12, t.ansi10, t.ansi13, t.ansi11, t.ansi14, t.ansi9].filter(Boolean);
+    const color = palette[Math.abs(hashStr(name)) % palette.length] ?? t.muted;
+    return div().flex_none().w(GRAPH_AVATAR).h(GRAPH_AVATAR).rounded(GRAPH_AVATAR / 2)
+      .bg(color + "30").flex().items_center().justify_center()
+      .text_size(8.5).font_semibold().text_color(color)
+      .child(authorInitials(name));
+  }
+
+  renderRefPill(r, id, t, color) {
+    const el = h_flex().id(id).flex_shrink(1).min_w(24).max_w(104).h(17).px(5).gap(3).items_center().rounded(4).text_size(10.5);
+    if (r.kind === "tag") el.border_1().border_color(t.border).text_color(t.muted);
+    else if (r.current) el.bg(color).text_color(t.background).font_semibold();
+    else if (r.kind === "head" || r.kind === "branch") el.border_1().border_color(color).text_color(t.foreground);
+    else el.border_1().border_color(t.border).text_color(t.muted);
+    el.child(div().min_w(0).truncate().child(String(r.label ?? "")));
+    if (r.synced) el.child(div().size(4).rounded(2).flex_none().bg(r.current ? t.background : color).opacity(0.8));
+    return el;
+  }
+
+  nearGraphEnd() {
+    if (!this.graphMore || this.graphLoadingMore) return false;
+    const off = this.graphScroll?.offset?.();
+    const vp = this.graphScroll?.viewport_size?.();
+    const cs = this.graphScroll?.content_size?.();
+    if (!off || !vp || !cs || !cs.height) return false;
+    return off.y + vp.height >= cs.height - GRAPH_ROW_H * 6;
+  }
+
+  renderGraphRow(c, t, wide) {
+    const color = this.graphColor(t, c.laneRow.color);
+    if (c.isWork) {
+      const dirtyCount = this.staged.length + this.unstaged.length;
+      return h_flex()
+        .w(wide > 0 ? wide : "auto")
+        .max_w_full()
+        .min_w(0)
+        .overflow_hidden()
+        .h(GRAPH_ROW_H)
+        .flex_none()
+        .pr(12)
+        .gap(6)
+        .items_center()
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(`Uncommitted changes (${dirtyCount}) · Click to view diff`)
+        .child(this.renderGraphCell(c, t))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(`Uncommitted changes (${dirtyCount})`));
+    }
+
+    const refTip = c.refs.length ? `\nRefs: ${c.refs.map((r) => r.label).join(", ")}` : "";
+    const tip = `${c.author} · ${c.when}${c.isLocal ? " · Local" : ""}\n${c.subject}${refTip}\n${c.hash}${c.date ? ` · ${c.date}` : ""}\nClick to open · Right-click for actions`;
+
+    return h_flex()
+      .w(wide > 0 ? wide : "auto")
+      .max_w_full()
+      .min_w(0)
+      .overflow_hidden()
       .h(GRAPH_ROW_H)
       .flex_none()
-      .pr(8)
-      .gap(4)
+      .pr(12)
+      .gap(6)
       .items_center()
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
-      .on_click(() => this.openCommitTab(c))
-      .child(renderGraphLanes(c, t))
-      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(String(c.subject ?? "")))
+      .tooltip(tip)
+      .child(this.renderGraphCell(c, t))
       .when(c.refs.length > 0, (el) => el.child(
-        h_flex().flex_none().gap(4).items_center().children(c.refs.map((r, i) =>
-          h_flex()
-            .id(`ref-${c.hash}-${i}`)
-            .h(17)
-            .px(6)
-            .gap(3)
-            .items_center()
-            .rounded(9)
-            .bg(r.kind === "tag" ? t.raised : c.color)
-            .when(r.kind === "tag", (b) => b.border_1().border_color(t.border))
-            .child(div().text_size(10.5).font_semibold().text_color(r.kind === "tag" ? t.foreground : "#0d1117").child(String(r.label ?? "")))
-        ))
-      ));
-
-    const card = v_flex()
-      .w(320)
-      .p(10)
-      .gap(6)
-      .rounded(8)
-      .bg(t.popover ?? t.raised)
-      .border_1()
-      .border_color(t.border)
-      .shadow_lg()
-      .text_color(t.foreground)
-      .child(h_flex().gap(6).items_center()
-        .child(div().size(8).rounded(4).flex_none().bg(c.color))
-        .child(div().font_semibold().text_size(11.5).text_color(t.foreground).child(String(c.author ?? "")))
-        .when(c.isLocal, (el) => el.child(
-          div().px(5).h(16).flex().items_center().rounded(4).bg(GRAPH_LOCAL_COLOR + "26")
-            .text_size(10).font_semibold().text_color(GRAPH_LOCAL_COLOR).child("Local")
-        ))
-        .child(div().flex_1())
-        .child(div().text_size(11).text_color(t.dim).child(String(c.when ?? ""))))
-      .child(div().text_size(12).text_color(t.foreground).child(String(c.subject ?? "")))
-      .when(c.refs.length > 0, (el) => el.child(
-        h_flex().gap(4).flex_wrap().children(c.refs.map((r, i) =>
-          div().id(`href-${c.hash}-${i}`).h(17).px(6).flex().items_center().rounded(9)
-            .bg(r.kind === "tag" ? t.raised : c.color)
-            .text_size(10.5).font_semibold().text_color(r.kind === "tag" ? t.foreground : "#0d1117")
-            .child(String(r.label ?? ""))
-        ))
+        h_flex().flex_shrink(1).min_w(0).max_w("45%").gap(4).items_center().overflow_hidden()
+          .children(c.refs.slice(0, 2).map((r, i) => this.renderRefPill(r, `ref-${c.hash}-${i}`, t, color)))
+          .when(c.refs.length > 2, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`+${c.refs.length - 2}`)))
       ))
-      .child(h_flex().pt(4).border_t(1).border_color(t.border).gap(8).items_center().text_size(11).text_color(t.dim)
-        .child(div().font_medium().text_color(t.muted).child(String(c.hash ?? "")))
-        .when(Boolean(c.date), (el) => el.child(div().child(String(c.date))))
-        .child(div().flex_1())
-        .child(div().child("Click to open in tab")));
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(c.isMerge ? t.muted : t.foreground).child(String(c.subject ?? "")))
+      .child(this.renderAuthorAvatar(c.author, t))
+      .child(div().flex_none().min_w(GRAPH_AGO_W).flex().justify_end().text_size(10.5).text_color(t.dim).child(compactAgo(c.time)));
+  }
 
-    return HoverCard.new(`hc-${c.fullHash}`)
-      .anchor("bottom_left")
-      .open_delay(350)
-      .close_delay(120)
-      .trigger(trigger)
-      .content(card);
+  commitMenuItems(c, t) {
+    const color = this.graphColor(t, c.laneRow.color);
+    return [
+      { label: "View Commit", icon: "mods/workspace-chrome/git-compare.svg", local: true, onClick: () => this.openCommitTab(c, color) },
+      { label: "Copy Commit Hash", icon: "mods/cc-gh-view/icons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(c.fullHash) },
+      { label: "Copy Short Hash", icon: "mods/cc-gh-view/icons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(c.hash) },
+      { label: "Copy Commit Message", icon: "mods/workspace-chrome/file-text.svg", local: true, onClick: (cx) => cx.write_to_clipboard(c.subject) },
+      { sep: true },
+      { label: "Checkout Commit", icon: "mods/workspace-chrome/git-branch.svg", disabled: c.isHead, onClick: (cx) => this.runGitAction([["checkout", c.fullHash]], cx) },
+      { label: "Cherry-Pick Commit", icon: "mods/workspace-chrome/plus.svg", disabled: c.isHead, onClick: (cx) => this.runGitAction([["cherry-pick", c.fullHash]], cx) },
+      { label: "Revert Commit", icon: "mods/changes-material/discard.svg", onClick: (cx) => this.askRevertCommit(c, cx) },
+      { sep: true },
+      { label: "Reset Soft to Commit", icon: "mods/workspace-chrome/clock.svg", disabled: c.isHead, onClick: (cx) => this.askResetCommit(c, "soft", cx) },
+      { label: "Reset Hard to Commit", icon: "mods/changes-material/discard.svg", danger: true, disabled: c.isHead, onClick: (cx) => this.askResetCommit(c, "hard", cx) },
+    ];
+  }
+
+  branchMenuItems(b) {
+    return [
+      { label: "Checkout Branch", icon: "mods/workspace-chrome/check.svg", disabled: b.current, onClick: (cx) => this.checkoutBranch(b.name, cx) },
+      { label: "Merge into Current", icon: "mods/workspace-chrome/git-branch.svg", disabled: b.current, onClick: (cx) => this.mergeBranch(b.name, cx) },
+      { label: "Rebase Current onto Branch", icon: "mods/workspace-chrome/layers.svg", disabled: b.current, onClick: (cx) => this.askRebaseBranch(b.name, cx) },
+      { sep: true },
+      { label: "Push Branch", icon: "mods/workspace-chrome/git-compare.svg", onClick: (cx) => this.pushBranch(b, cx) },
+      { label: "Copy Branch Name", icon: "mods/cc-gh-view/icons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(b.name) },
+      { sep: true },
+      { label: "Delete Branch", icon: "mods/changes-material/discard.svg", danger: true, disabled: b.current, onClick: (cx) => this.askDeleteBranch(b.name, false, cx) },
+      { label: "Force Delete Branch", icon: "mods/changes-material/discard.svg", danger: true, disabled: b.current, onClick: (cx) => this.askDeleteBranch(b.name, true, cx) },
+    ];
   }
 
   renderGraphSection(t, targetH) {
@@ -950,26 +1146,42 @@ export default class Changes extends View {
       ? "Graph: Auto (HEAD & upstream) — click to show all branches"
       : "Graph: All branches — click for Auto";
 
+    const graphHeaderRow = h_flex().id("acc-graph").h(28).flex_none().px(10).gap(6).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => this.toggleSection("graph", cx))
+      .child(svg(`mods/workspace-chrome/chevron-${collapsed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
+      .child(div().flex_1().text_size(12).font_medium().text_color(t.foreground).child("Graph"))
+      .when(!collapsed, (el) => el.child(
+        h_flex().flex_none().gap(2).items_center()
+          .child(h_flex().id("graph-mode").h(20).px(5).gap(3).items_center().rounded(4).text_size(11).text_color(t.muted).hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .tooltip(modeTip)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => { cx.stop_propagation(); this.toggleGraphMode(cx); })
+            .child(svg("mods/workspace-chrome/git-branch.svg").size(11).text_color(t.muted))
+            .child(this.graphMode === "auto" ? "Auto" : "All"))
+          .child(actionBtn("graph-fetch", "↓", "Fetch from remote", (cx) => this.runGitAction([["fetch"]], cx)))
+          .child(actionBtn("graph-pull", "⇣", "Pull (fast-forward only)", (cx) => this.runGitAction([["pull", "--ff-only"]], cx)))
+          .child(actionBtn("graph-push", "↑", "Push to remote", (cx) => this.runGitAction([["push"]], cx)))
+          .child(actionBtn("graph-refresh", "↻", "Refresh source control", (cx) => this.refresh(cx, true)))
+      ));
+
+    const graphHeaderMenu = [
+      { label: "Fetch", icon: "mods/workspace-chrome/git-branch.svg", onClick: (cx) => this.runGitAction([["fetch"]], cx) },
+      { label: "Pull (Fast-Forward)", icon: "mods/workspace-chrome/archive.svg", onClick: (cx) => this.runGitAction([["pull", "--ff-only"]], cx) },
+      { label: "Push", icon: "mods/workspace-chrome/check.svg", onClick: (cx) => this.runGitAction([["push"]], cx) },
+      { sep: true },
+      { label: this.graphMode === "auto" ? "Show All Branches" : "Show Auto (HEAD & Upstream)", icon: "mods/workspace-chrome/layers.svg", local: true, onClick: (cx) => this.toggleGraphMode(cx) },
+      { label: "Refresh", icon: "mods/changes-material/refresh.svg", local: true, onClick: (cx) => this.refresh(cx, true) },
+    ];
+
+    const rows = this.extra.graph;
+    const count = rows.length;
+    const wide = this.graphScroll?.viewport_size?.().width || this.panelWidth;
+    const listH = Math.max(40, targetH - (this.graphMore ? 26 : 0));
+
     return v_flex()
       .flex_none()
       .border_t(1).border_color(t.border)
-      .child(h_flex().id("acc-graph").h(28).flex_none().px(10).gap(6).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => this.toggleSection("graph", cx))
-        .child(svg(`mods/workspace-chrome/chevron-${collapsed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
-        .child(div().flex_1().text_size(12).font_medium().text_color(t.foreground).child("Graph"))
-        .when(!collapsed, (el) => el.child(
-          h_flex().flex_none().gap(2).items_center()
-            .child(h_flex().id("graph-mode").h(20).px(5).gap(3).items_center().rounded(4).text_size(11).text_color(t.muted).hover((s) => s.bg(t.raised).text_color(t.foreground))
-              .tooltip(modeTip)
-              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-              .on_click((_e, cx) => { cx.stop_propagation(); this.toggleGraphMode(cx); })
-              .child(svg("mods/workspace-chrome/git-branch.svg").size(11).text_color(t.muted))
-              .child(this.graphMode === "auto" ? "Auto" : "All"))
-            .child(actionBtn("graph-fetch", "↓", "Fetch from remote", (cx) => this.runGitAction([["fetch"]], cx)))
-            .child(actionBtn("graph-pull", "⇣", "Pull (fast-forward only)", (cx) => this.runGitAction([["pull", "--ff-only"]], cx)))
-            .child(actionBtn("graph-push", "↑", "Push to remote", (cx) => this.runGitAction([["push"]], cx)))
-            .child(actionBtn("graph-refresh", "↻", "Refresh source control", (cx) => this.refresh(cx, true)))
-        )))
+      .child(this.renderContextMenu("hdr-graph", graphHeaderRow, graphHeaderMenu, t))
       .child(
         div().id("acc-wrap-graph").w_full().flex_none().overflow_hidden()
           .h(collapsed ? 0 : targetH)
@@ -977,22 +1189,153 @@ export default class Changes extends View {
           .transition("height", ANIM_H)
           .transition("opacity", ANIM_O)
           .when(showBody, (el) => el.child(
-            v_flex().id("acc-body-graph").w_full().h(targetH).overflow_y_scrollbar().pb(4)
-              .children(this.extra.graph.length
-                ? this.extra.graph.map((c) => this.renderGraphRow(c, t))
-                : [div().px(10).py(6).text_size(11.5).text_color(t.dim).child("No commits")])
+            v_flex().id("acc-body-graph").w_full().h(targetH)
+              .child(
+                count > 0
+                  ? div().relative().w_full().h(listH)
+                      .on_scroll_wheel((_e, cx) => { if (this.nearGraphEnd()) this.loadMoreGraph(cx); })
+                      .child(
+                        v_virtual_list("changes-graph", count, GRAPH_ROW_H, (i) => rows[i].fullHash, (range) => {
+                          const out = [];
+                          for (let i = range.start; i < Math.min(count, range.end); i++) {
+                            out.push(this.renderGraphRow(rows[i], t, wide));
+                          }
+                          return out;
+                        })
+                          .track_scroll(this.graphScroll)
+                          .size_full()
+                          .on_item_click((sha, cx) => {
+                            const c = this.graphIndex.get(sha);
+                            if (!c) return;
+                            if (c.isWork) {
+                              if (this.collapsed.staged && this.staged.length > 0) this.collapsed.staged = false;
+                              if (this.collapsed.changes && this.unstaged.length > 0) this.collapsed.changes = false;
+                              const first = this.staged[0] ?? this.unstaged[0];
+                              if (first) this.openDiffTab(first);
+                              cx.notify();
+                            } else {
+                              this.openCommitTab(c, this.graphColor(t, c.laneRow.color));
+                            }
+                          })
+                          .on_item_secondary_click((sha) => {
+                            const c = this.graphIndex.get(sha);
+                            if (c && !c.isWork) this._ctxPending = { kind: "commit", key: sha };
+                          })
+                      )
+                      .child(Scrollbar.vertical("changes-graph").viewport_from_layout().absolute().inset_0())
+                  : div().px(10).py(6).text_size(11.5).text_color(t.dim).child("No commits")
+              )
+              .when(this.graphMore, (list) => list.child(
+                h_flex().id("graph-load-more").flex_none().h(26).px(10).items_center().border_t(1).border_color(t.border)
+                  .text_size(11).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) => this.loadMoreGraph(cx))
+                  .child(this.graphLoadingMore ? "Loading more commits…" : `${rows.filter((c) => !c.isWork).length} commits shown · Load more`)
+              ))
           ))
       );
   }
 
-  renderBottomSection(id, title, body, bodyH, t) {
+  buildMenuBox(id, menuItems, t, onDone) {
+    return v_flex()
+      .w(204)
+      .p(4)
+      .gap(1)
+      .rounded(8)
+      .bg(t.popover ?? t.raised)
+      .border_1()
+      .border_color(t.border)
+      .shadow_lg()
+      .text_size(12)
+      .children(menuItems.map((item, i) => {
+        if (item.sep) return div().mx(6).my(3).h(1).bg(t.border);
+        const disabled = Boolean(item.disabled || (!item.local && this.busy));
+        const color = disabled ? t.dim : item.danger ? t.ansi1 : t.foreground;
+        const iconColor = disabled ? t.dim : item.danger ? t.ansi1 : t.muted;
+        return h_flex()
+          .id(`${id}-mi-${i}`)
+          .h(28)
+          .px(8)
+          .gap(8)
+          .rounded(6)
+          .items_center()
+          .text_color(color)
+          .when(disabled, (el) => el.opacity(0.45))
+          .when(!disabled, (el) => el
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              onDone();
+              item.onClick(cx);
+              cx.notify();
+            }))
+          .when(Boolean(item.icon), (el) => el.child(svg(item.icon).size(13).flex_none().text_color(iconColor)))
+          .child(div().flex_1().truncate().child(item.label));
+      }));
+  }
+
+  renderContextMenu(id, trigger, menuItems, t) {
+    const isOpen = this.openMenu === id;
+    const menu = isOpen ? this.buildMenuBox(id, menuItems, t, () => { this.openMenu = null; }) : div();
+
+    return Popover.new(`pop-${id}`)
+      .mouse_button("right")
+      .anchor("right_center")
+      .open(isOpen)
+      .on_open_change((open, cx) => {
+        const next = open ? id : (this.openMenu === id ? null : this.openMenu);
+        if (next !== this.openMenu) {
+          this.openMenu = next;
+          if (next) this.ctxMenu = null;
+          cx.notify();
+        }
+      })
+      .trigger(trigger)
+      .content(menu);
+  }
+
+  renderFloatingCtxMenu(t) {
+    if (!this.ctxMenu) return null;
+    const { kind, key: itemKey, x, y } = this.ctxMenu;
+    let items = null;
+    if (kind === "commit") {
+      const c = this.graphIndex.get(itemKey);
+      if (c && !c.isWork) items = this.commitMenuItems(c, t);
+    } else if (kind === "branch") {
+      const b = this.extra.branches.find((br) => br.name === itemKey);
+      if (b) items = this.branchMenuItems(b);
+    }
+    if (!items) return null;
+    const estH = items.reduce((h, it) => h + (it.sep ? 7 : 29), 12);
+    const left = Math.max(8, Math.min(x, Math.max(8, this.panelWidth - 214)));
+    const top = Math.max(8, Math.min(y, Math.max(8, this.panelHeight - estH - 8)));
+    return div()
+      .id("ctx-backdrop")
+      .absolute()
+      .inset_0()
+      .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.ctxMenu = null; cx.notify(); })
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.ctxMenu = null; cx.notify(); })
+      .child(
+        div()
+          .absolute()
+          .left(left)
+          .top(top)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+          .child(this.buildMenuBox(`ctx-${kind}`, items, t, () => { this.ctxMenu = null; }))
+      );
+  }
+
+  renderBottomSection(id, title, renderBody, bodyH, t, headerMenu = null, rawBody = false) {
     const collapsed = this.collapsed[id];
     const showBody = !collapsed || this.closingSections.has(id);
+    const headerRow = h_flex().id(`acc-${id}`).h(28).flex_none().px(10).gap(6).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => this.toggleSection(id, cx))
+      .child(svg(`mods/workspace-chrome/chevron-${collapsed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
+      .child(div().flex_1().text_size(12).font_medium().text_color(t.foreground).child(title));
     return v_flex().flex_none().border_t(1).border_color(t.border)
-      .child(h_flex().id(`acc-${id}`).h(28).flex_none().px(10).gap(6).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => this.toggleSection(id, cx))
-        .child(svg(`mods/workspace-chrome/chevron-${collapsed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
-        .child(div().text_size(12).font_medium().text_color(t.foreground).child(title)))
+      .child(headerMenu ? this.renderContextMenu(`hdr-${id}`, headerRow, headerMenu, t) : headerRow)
       .child(
         div().id(`acc-wrap-${id}`).w_full().flex_none().overflow_hidden()
           .h(collapsed ? 0 : bodyH)
@@ -1000,7 +1343,9 @@ export default class Changes extends View {
           .transition("height", ANIM_H)
           .transition("opacity", ANIM_O)
           .when(showBody, (el) => el.child(
-            v_flex().id(`acc-body-${id}`).w_full().h(bodyH).overflow_y_scrollbar().px(10).pb(6).gap(2).children(body)
+            rawBody
+              ? renderBody()
+              : v_flex().id(`acc-body-${id}`).w_full().h(bodyH).overflow_y_scrollbar().px(10).pb(6).gap(2).children(renderBody())
           ))
       );
   }
@@ -1017,8 +1362,8 @@ export default class Changes extends View {
     const stagedH = this.staged.length ? this.staged.length * 25 + (this.staged.length - 1) * 2 : 0;
     const changesH = this.unstaged.length ? this.unstaged.length * 25 + (this.unstaged.length - 1) * 2 : 0;
     const branchesH = Math.min(160, Math.max(26, this.extra.branches.length * 24 + Math.max(0, this.extra.branches.length - 1) * 2 + 8));
-    const remotesH = Math.min(160, Math.max(26, this.extra.remotes.length * 22 + Math.max(0, this.extra.remotes.length - 1) * 2 + 8));
-    const stashesH = Math.min(160, Math.max(26, this.extra.stashes.length * 22 + Math.max(0, this.extra.stashes.length - 1) * 2 + 8));
+    const remotesH = Math.min(160, Math.max(26, this.extra.remotes.length * 24 + Math.max(0, this.extra.remotes.length - 1) * 2 + 8));
+    const stashesH = Math.min(160, Math.max(26, this.extra.stashes.length * 24 + Math.max(0, this.extra.stashes.length - 1) * 2 + 8));
 
     const otherBottomH = 29 * 3
       + (this.collapsed.branches ? 0 : branchesH)
@@ -1041,45 +1386,139 @@ export default class Changes extends View {
     const showStagedRows = !this.collapsed.staged || this.closingSections.has("staged");
     const showChangesRows = !this.collapsed.changes || this.closingSections.has("changes");
 
-    const branchBody = this.extra.branches.length
-      ? this.extra.branches.map((b) => h_flex().id(`branch-${b.name}`).h(24).px(6).gap(6).items_center().rounded(5).cursor_pointer().hover((s) => s.bg(t.hover))
-          .tooltip(b.current ? `Current branch: ${b.name}` : `Checkout ${b.name}`)
-          .on_click((_e, cx) => !b.current && this.checkoutBranch(b.name, cx))
-          .child(svg("mods/workspace-chrome/git-branch.svg").size(12).flex_none().text_color(b.current ? t.accent : t.dim))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(b.current ? t.foreground : t.muted).when(b.current, (el) => el.font_semibold()).child(String(b.name ?? "")))
-          .when(b.current, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(t.accent))))
-      : [div().py(4).text_size(11.5).text_color(t.dim).child("No branches")];
+    const branchHeaderMenu = [
+      { label: "Fetch & Prune", icon: "mods/workspace-chrome/git-branch.svg", onClick: (cx) => this.runGitAction([["fetch", "--prune"]], cx) },
+      { label: "Pull (Fast-Forward)", icon: "mods/workspace-chrome/archive.svg", onClick: (cx) => this.runGitAction([["pull", "--ff-only"]], cx) },
+      { sep: true },
+      { label: "Refresh", icon: "mods/changes-material/refresh.svg", local: true, onClick: (cx) => this.refresh(cx, true) },
+    ];
 
-    const remoteBody = this.extra.remotes.length
-      ? this.extra.remotes.map((r) => h_flex().id(`remote-${r.name}`).h(22).gap(6).items_center().text_size(11.5)
-          .tooltip(`${r.name}: ${r.url}`)
-          .child(div().flex_none().font_medium().text_color(t.foreground).child(String(r.name ?? "")))
-          .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(String(r.url ?? ""))))
+    const renderBranchBody = () => {
+      const branches = this.extra.branches;
+      if (!branches.length) return div().px(10).py(4).text_size(11.5).text_color(t.dim).child("No branches");
+      const bWide = this.branchScroll?.viewport_size?.().width || this.panelWidth;
+      return div().relative().w_full().h(branchesH)
+        .child(
+          v_virtual_list("changes-branches", branches.length, 24, (i) => branches[i].name, (range) => {
+            const out = [];
+            for (let i = range.start; i < Math.min(branches.length, range.end); i++) {
+              const b = branches[i];
+              out.push(
+                h_flex().w(bWide > 0 ? bWide : "auto").max_w_full().min_w(0).h(24).px(12).gap(6).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
+                  .tooltip(b.current ? `Current branch: ${b.name}\nRight-click for actions` : `Checkout ${b.name}\nRight-click for actions`)
+                  .child(svg("mods/workspace-chrome/git-branch.svg").size(12).flex_none().text_color(b.current ? t.accent : t.dim))
+                  .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(b.current ? t.foreground : t.muted).when(b.current, (el) => el.font_semibold()).child(String(b.name ?? "")))
+                  .when(b.current, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(t.accent)))
+              );
+            }
+            return out;
+          })
+            .track_scroll(this.branchScroll)
+            .size_full()
+            .on_item_click((name, cx) => {
+              const b = this.extra.branches.find((br) => br.name === name);
+              if (b && !b.current) this.checkoutBranch(b.name, cx);
+            })
+            .on_item_secondary_click((name) => {
+              this._ctxPending = { kind: "branch", key: name };
+            })
+        )
+        .child(Scrollbar.vertical("changes-branches").viewport_from_layout().absolute().inset_0());
+    };
+
+    const remoteHeaderMenu = [
+      { label: "Fetch All & Prune", icon: "mods/workspace-chrome/git-branch.svg", onClick: (cx) => this.runGitAction([["fetch", "--all", "--prune"]], cx) },
+      { sep: true },
+      { label: "Refresh", icon: "mods/changes-material/refresh.svg", local: true, onClick: (cx) => this.refresh(cx, true) },
+    ];
+
+    const renderRemoteBody = () => this.extra.remotes.length
+      ? this.extra.remotes.map((r) => {
+          const row = h_flex().id(`remote-${r.name}`).h(24).px(6).gap(6).items_center().rounded(5).text_size(11.5).cursor_pointer().hover((s) => s.bg(t.hover))
+            .tooltip(`${r.name}: ${r.url}\nRight-click for actions`)
+            .child(div().flex_none().font_medium().text_color(t.foreground).child(String(r.name ?? "")))
+            .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(String(r.url ?? "")));
+          return this.renderContextMenu(`remote-${r.name}`, row, [
+            { label: "Fetch from Remote", icon: "mods/workspace-chrome/git-branch.svg", onClick: (cx) => this.runGitAction([["fetch", r.name]], cx) },
+            { label: "Fetch & Prune", icon: "mods/workspace-chrome/layers.svg", onClick: (cx) => this.runGitAction([["fetch", "--prune", r.name]], cx) },
+            { label: "Pull Current Branch", icon: "mods/workspace-chrome/archive.svg", disabled: !this.branch, onClick: (cx) => this.runGitAction([["pull", "--ff-only", r.name, this.branch]], cx) },
+            { label: "Push Current Branch", icon: "mods/workspace-chrome/check.svg", disabled: !this.branch, onClick: (cx) => this.runGitAction([["push", r.name, this.branch]], cx) },
+            { sep: true },
+            { label: "Copy Remote URL", icon: "mods/cc-gh-view/icons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(r.url) },
+            { label: "Copy Remote Name", icon: "mods/cc-gh-view/icons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(r.name) },
+            { sep: true },
+            { label: "Remove Remote", icon: "mods/changes-material/discard.svg", danger: true, onClick: (cx) => this.askRemoveRemote(r, cx) },
+          ], t);
+        })
       : [div().py(4).text_size(11.5).text_color(t.dim).child("No remotes")];
 
-    const stashBody = this.extra.stashes.length
-      ? this.extra.stashes.map((s) => h_flex().id(`stash-${s.ref}`).h(22).gap(6).items_center().text_size(11.5)
-          .tooltip(`${s.ref}: ${s.msg}`)
-          .child(div().flex_none().text_color(t.dim).child(String(s.ref ?? "")))
-          .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(String(s.msg ?? ""))))
+    const stashHeaderMenu = [
+      { label: "Stash Changes", icon: "mods/workspace-chrome/archive.svg", disabled: total === 0, onClick: (cx) => this.stashPush(false, cx) },
+      { label: "Stash Including Untracked", icon: "mods/workspace-chrome/plus.svg", disabled: total === 0, onClick: (cx) => this.stashPush(true, cx) },
+      ...(this.extra.stashes.length > 0 ? [
+        { sep: true },
+        { label: "Clear All Stashes", icon: "mods/changes-material/discard.svg", danger: true, onClick: (cx) => this.askClearStashes(cx) },
+      ] : []),
+    ];
+
+    const renderStashBody = () => this.extra.stashes.length
+      ? this.extra.stashes.map((s) => {
+          const row = h_flex()
+            .id(`stash-${s.ref}`)
+            .h(24)
+            .px(6)
+            .gap(6)
+            .items_center()
+            .rounded(5)
+            .text_size(11.5)
+            .cursor_pointer()
+            .hover((st) => st.bg(t.hover))
+            .tooltip(`${s.ref}: ${s.msg}\nClick to view · Right-click for actions`)
+            .on_click(() => this.openStashTab(s))
+            .child(div().flex_none().text_color(t.dim).child(String(s.ref ?? "")))
+            .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(String(s.msg ?? "")));
+          return this.renderContextMenu(`stash-${s.ref}`, row, [
+            { label: "Apply Stash", icon: "mods/workspace-chrome/check.svg", onClick: (cx) => this.applyStash(s.ref, cx) },
+            { label: "Pop Stash", icon: "mods/workspace-chrome/archive.svg", onClick: (cx) => this.popStash(s.ref, cx) },
+            { label: "View Changes", icon: "mods/workspace-chrome/git-compare.svg", local: true, disabled: !s.fullHash, onClick: () => this.openStashTab(s) },
+            { label: "Copy Stash Ref", icon: "mods/cc-gh-view/icons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(s.ref) },
+            { sep: true },
+            { label: "Drop Stash", icon: "mods/changes-material/discard.svg", danger: true, onClick: (cx) => this.askDropStash(s, cx) },
+          ], t);
+        })
       : [div().py(4).text_size(11.5).text_color(t.dim).child("No stashes")];
 
     const commitTip = this.staged.length > 0
-      ? `Commit ${this.staged.length} staged file(s) on "${this.branch ?? "HEAD"}"`
-      : `Stage all ${this.unstaged.length} file(s) and commit on "${this.branch ?? "HEAD"}"`;
+      ? `Commit ${this.staged.length} staged file(s) on "${this.branch ?? "HEAD"}" (Ctrl+Enter)`
+      : `Stage all ${this.unstaged.length} file(s) and commit on "${this.branch ?? "HEAD"}" (Ctrl+Enter)`;
 
-    return v_flex().id("changes").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
-      .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+    const floatingCtx = this.renderFloatingCtxMenu(t);
+
+    return v_flex().id("changes").relative().size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      .when(!bare, (el) => el.bg(t.chrome))
       .track_focus(this.handle)
-      .on_size_change(({ height }, cx) => {
-        const next = Math.round(height / (settings().zoom || 1));
-        if (next > 0 && Math.abs(next - this.panelHeight) > 4) {
-          this.panelHeight = next;
+      .on_mouse_down("right", (ev, cx) => {
+        if (!this._ctxPending) return;
+        const z = Number(settings()?.zoom) || 1;
+        const pos = ev?.local_position ?? { x: 20, y: 20 };
+        this.ctxMenu = { ...this._ctxPending, x: pos.x / z, y: pos.y / z };
+        this._ctxPending = null;
+        this.openMenu = null;
+        cx.notify();
+      })
+      .on_size_change(({ width, height }, cx) => {
+        const z = settings().zoom || 1;
+        const nextH = Math.round(height / z);
+        const nextW = Math.round(width / z);
+        if ((nextH > 0 && Math.abs(nextH - this.panelHeight) > 4) || (nextW > 0 && Math.abs(nextW - this.panelWidth) > 4)) {
+          if (nextH > 0) this.panelHeight = nextH;
+          if (nextW > 0) this.panelWidth = nextW;
           cx.notify();
         }
       })
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.pendingDiscard) { this.cancelDiscard(cx); cx.stop_propagation(); }
+        if (e.key === "escape" && this.ctxMenu) { this.ctxMenu = null; cx.stop_propagation(); cx.notify(); }
+        else if (e.key === "escape" && this.pendingDiscard) { this.cancelDiscard(cx); cx.stop_propagation(); }
         else if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
         else if (e.key === "enter" && this.typing && (e.modifiers?.control || e.modifiers?.platform)) { this.commit(cx); cx.stop_propagation(); }
       })
@@ -1114,16 +1553,33 @@ export default class Changes extends View {
         .when(Boolean(this.pendingDiscard), (el) => {
           const req = this.pendingDiscard;
           const untrackedCount = this.unstaged.filter((f) => f.fresh).length;
-          const title = req.kind === "file"
+          const title = req.title ?? (req.kind === "file"
             ? (req.file.fresh
                 ? `Delete untracked "${req.file.path.split("/").pop()}"?`
                 : `Discard changes in "${req.file.path.split("/").pop()}"?`)
-            : `Discard all ${this.unstaged.length} unstaged change${this.unstaged.length === 1 ? "" : "s"}?`;
-          const detail = req.kind === "file"
+            : req.kind === "stash-drop"
+              ? `Drop ${req.stash.ref}?`
+              : req.kind === "stash-clear"
+                ? `Clear all ${req.count} stash${req.count === 1 ? "" : "es"}?`
+                : `Discard all ${this.unstaged.length} unstaged change${this.unstaged.length === 1 ? "" : "s"}?`);
+          const detail = req.detail ?? (req.kind === "file"
             ? req.file.path
-            : untrackedCount > 0
-              ? `Reverts tracked files and deletes ${untrackedCount} untracked file${untrackedCount === 1 ? "" : "s"}. Staged changes are kept.`
-              : "Reverts all unstaged changes. Staged changes are kept.";
+            : req.kind === "stash-drop"
+              ? (req.stash.msg || "Permanently deletes this stash entry.")
+              : req.kind === "stash-clear"
+                ? "Permanently deletes every stash in this repository."
+                : untrackedCount > 0
+                  ? `Reverts tracked files and deletes ${untrackedCount} untracked file${untrackedCount === 1 ? "" : "s"}. Staged changes are kept.`
+                  : "Reverts all unstaged changes. Staged changes are kept.");
+          const confirmLabel = req.confirmLabel ?? (req.kind === "all"
+            ? "Discard All"
+            : req.kind === "stash-drop"
+              ? "Drop Stash"
+              : req.kind === "stash-clear"
+                ? "Clear All"
+                : req.file.fresh
+                  ? "Delete"
+                  : "Discard");
           return v_flex().id("discard-confirm").w_full().p(8).gap(6).rounded(6).bg(t.raised).border_1().border_color(t.ansi1)
             .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(title))
             .child(div().text_size(10.5).text_color(t.muted).truncate().child(detail))
@@ -1134,7 +1590,7 @@ export default class Changes extends View {
               .child(div().id("discard-ok").px(8).py(3).rounded(5).bg(t.ansi1).border_1().border_color(t.ansi1)
                 .text_size(11).font_semibold().text_color("#ffffff").cursor_pointer().hover((s) => s.opacity(0.88))
                 .on_click((_e, cx) => this.confirmDiscard(cx))
-                .child(req.kind === "all" ? "Discard All" : req.file.fresh ? "Delete" : "Discard")));
+                .child(confirmLabel)));
         }))
       // Scrollable Staged Changes & Changes sections (smoothly yields height as Graph expands/collapses)
       .child(
@@ -1143,7 +1599,9 @@ export default class Changes extends View {
             .when(this.staged.length > 0, (g) => g
               .child(this.renderGroupHeader("staged", "Staged Changes", this.staged.length, [
                 { id: "unstage-all", icon: "mods/workspace-chrome/minus.svg", tip: "Unstage all changes", onClick: (cx) => this.unstageAll(cx) },
-              ], t))
+              ], t, [
+                { label: "Unstage All Changes", icon: "mods/workspace-chrome/minus.svg", onClick: (cx) => this.unstageAll(cx) },
+              ]))
               .child(
                 div().id("sec-body-staged").w_full().flex_none().overflow_hidden()
                   .h(this.collapsed.staged ? 0 : stagedH)
@@ -1158,7 +1616,13 @@ export default class Changes extends View {
               .child(this.renderGroupHeader("changes", "Changes", this.unstaged.length, [
                 { id: "discard-all", icon: "mods/changes-material/discard.svg", size: 12, tip: "Discard all changes", onClick: (cx) => this.askDiscardAll(cx) },
                 { id: "stage-all", icon: "mods/workspace-chrome/plus.svg", tip: "Stage all changes", onClick: (cx) => this.stageAll(cx) },
-              ], t))
+              ], t, [
+                { label: "Stage All Changes", icon: "mods/workspace-chrome/plus.svg", onClick: (cx) => this.stageAll(cx) },
+                { label: "Stash Changes", icon: "mods/workspace-chrome/archive.svg", onClick: (cx) => this.stashPush(false, cx) },
+                { label: "Stash Including Untracked", icon: "mods/workspace-chrome/plus.svg", onClick: (cx) => this.stashPush(true, cx) },
+                { sep: true },
+                { label: "Discard All Changes", icon: "mods/changes-material/discard.svg", danger: true, onClick: (cx) => this.askDiscardAll(cx) },
+              ]))
               .child(
                 div().id("sec-body-changes").w_full().flex_none().overflow_hidden()
                   .h(this.collapsed.changes ? 0 : changesH)
@@ -1177,8 +1641,9 @@ export default class Changes extends View {
       // Bottom collapsible sections matching VS Code Source Control
       .when(Boolean(this.root), (el) => el
         .child(this.renderGraphSection(t, graphTargetH))
-        .child(this.renderBottomSection("branches", "Branches", branchBody, branchesH, t))
-        .child(this.renderBottomSection("remotes", "Remotes", remoteBody, remotesH, t))
-        .child(this.renderBottomSection("stashes", "Stashes", stashBody, stashesH, t)));
+        .child(this.renderBottomSection("branches", "Branches", renderBranchBody, branchesH, t, branchHeaderMenu, true))
+        .child(this.renderBottomSection("remotes", "Remotes", renderRemoteBody, remotesH, t, remoteHeaderMenu))
+        .child(this.renderBottomSection("stashes", "Stashes", renderStashBody, stashesH, t, stashHeaderMenu)))
+      .when(Boolean(floatingCtx), (el) => el.child(floatingCtx));
   }
 }

@@ -3,18 +3,34 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex } from "gpui-base";
-import { agents, spaces, panes, focused, exec, watchFolder, window, checking, run, theme, shared, setShared, layout } from "herdr";
+import { agents, spaces, panes, focused, exec, watchFolder, window, checking, run, theme, shared, setShared, layout, keys } from "herdr";
 
 const spaceCwd = globalThis[Symbol.for("herdr.spaceCwd.v1")] ??= new Map();
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 
+const KEY_LABEL = { escape: "Esc", enter: "Enter", space: "Space", tab: "Tab", backspace: "Backspace", up: "↑", down: "↓", left: "←", right: "→" };
+function formatKey(spec) {
+  if (!spec) return "";
+  const mac = window()?.platform === "macos";
+  const mod = { cmd: mac ? "⌘" : "Ctrl+", ctrl: mac ? "⌃" : "Ctrl+", shift: mac ? "⇧" : "Shift+", alt: mac ? "⌥" : "Alt+", option: mac ? "⌥" : "Alt+" };
+  const parts = spec.endsWith("--") ? [...spec.slice(0, -2).split("-"), "-"] : spec.split("-");
+  return parts.map((p) => {
+    const lo = p.toLowerCase();
+    return mod[lo] ?? KEY_LABEL[lo] ?? (p.length === 1 ? p.toUpperCase() : p[0].toUpperCase() + p.slice(1));
+  }).join("");
+}
+function keyFor(action, section = "global") {
+  const b = keys().find((k) => k.section === section && k.action === action);
+  return formatKey(b?.keys);
+}
+
 const PANELS = [
-  { id: "inbox", label: "Inbox", icon: "mods/cc-tabs/inbox.svg" },
-  { id: "github", label: "GitHub (Issues & PRs)", icon: "mods/cc-tabs/github.svg" },
-  { id: "linear", label: "Linear", icon: "mods/cc-tabs/linear.svg" },
-  { id: "files", label: "Files (Ctrl+Shift+E)", icon: "mods/files/file.svg" },
-  { id: "search", label: "Search (Ctrl+Shift+F)", icon: "mods/workspace-chrome/search.svg" },
-  { id: "changes", label: "Changes", icon: "mods/changes/changes.svg" },
+  { id: "inbox", label: "Inbox", action: "cc-tabs.inbox", icon: "mods/cc-tabs/inbox.svg" },
+  { id: "github", label: "GitHub (Issues & PRs)", action: "cc-tabs.github", icon: "mods/cc-tabs/github.svg" },
+  { id: "linear", label: "Linear", action: "cc-tabs.linear", icon: "mods/cc-tabs/linear.svg" },
+  { id: "files", label: "Files", action: "cc-tabs.files", icon: "mods/files/file.svg" },
+  { id: "search", label: "Search", action: "cc-tabs.search-open", icon: "mods/workspace-chrome/search.svg" },
+  { id: "changes", label: "Changes", action: "cc-tabs.changes", icon: "mods/changes/changes.svg" },
 ];
 
 function location() {
@@ -174,15 +190,20 @@ export default class Rail extends View {
     const ch = shared("cc.changes");
     const changesCount = ch?.key === locKey() ? (ch.count ?? 0) : 0;
     const st = shared("cc.settings") ?? {};
-    const button = ({ id, label, icon }) => {
-      const on = panel && !panel.hidden && body?.active === id;
+    const panelOpen = Boolean(panel && !panel.hidden);
+    const closeKey = keyFor("cc-tabs.panel-toggle") || keyFor("cc-tabs.panel-close");
+    const closeTip = closeKey ? `Close panel (${closeKey})` : "Close panel";
+    const button = ({ id, label, action, icon }) => {
+      const on = panelOpen && body?.active === id;
       const badge = id === "inbox" ? count : id === "changes" ? changesCount : 0;
       const counted = badge > 0;
       const badgeText = badge > 99 ? "99+" : String(badge);
       const badgeColor = id === "inbox" ? t.blocked : t.accent;
-      const name = !counted ? label
-        : id === "inbox" ? `${label}: ${badge} waiting`
-        : `${label}: ${badge} modified`;
+      const shortcut = keyFor(action);
+      const title = shortcut ? `${label} (${shortcut})` : label;
+      const name = !counted ? title
+        : id === "inbox" ? `${title} · ${badge} waiting`
+        : `${title} · ${badge} modified`;
       return v_flex().id(`rail-${id}`).w(30).py(7).gap(3).flex_none().items_center().rounded(6)
         .bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted).hover(s => s.bg(t.hover))
         .tooltip(name).accessibility_label(name)
@@ -190,10 +211,18 @@ export default class Rail extends View {
         .child(svg(icon).size(16))
         .when(counted, el => el.child(div().text_size(10.5).font_semibold().text_color(badgeColor).child(badgeText)));
     };
-    return v_flex().size_full().pt(8).gap(4).items_center().bg(t.chrome).border_l(1).border_color(t.border)
+    return v_flex().size_full().py(8).gap(4).items_center().bg(t.chrome)
       .children(PANELS.filter((p) =>
         (p.id !== "linear" || st.linear?.enabled !== false) &&
         (p.id !== "github" || st.github?.enabled !== false)
-      ).map(button));
+      ).map(button))
+      .child(div().flex_1())
+      .when(panelOpen, (el) => el.child(
+        v_flex().id("rail-close-panel").w(30).h(28).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
+          .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip(closeTip).accessibility_label(closeTip)
+          .on_click(() => run("cc-tabs.panel-close"))
+          .child(svg("mods/workspace-chrome/x.svg").size(14))
+      ));
   }
 }

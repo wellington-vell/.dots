@@ -3,7 +3,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, agents, panes, focused, theme, run, exec, hc, keys, window, shared, setShared, appHome, nextCommand, openOverlay, checking } from "herdr";
-import { USAGE_EVERY, claudeUsage, cursorUsage, antigravityUsage, backoff } from "./usage.js";
+import { USAGE_EVERY, claudeCredsSnapshot, claudeUsage, cursorUsage, antigravityUsage, backoff } from "./usage.js";
 import { WINDOW, sample } from "./system.js";
 import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
 
@@ -91,6 +91,10 @@ function snippet(text) {
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+const MODIFIER_KEYS = new Set([
+  "shift", "control", "ctrl", "alt", "option", "super", "cmd", "meta", "platform", "function", "capslock",
+]);
+
 export default class CcStatus extends View {
   init(_props, cx) {
     this.roots = {};
@@ -101,6 +105,9 @@ export default class CcStatus extends View {
     this.error = null;
     this.reading = new Set();
     this.linearBusy = false;
+    this.prefix = null;
+    this.prefixWatchRunning = false;
+    this.prefixHandle = cx.focus_handle();
     this.handled = {
       request: shared("cc.linear.request") ?? 0,
       githubRequest: shared("cc.github.request") ?? 0,
@@ -116,6 +123,7 @@ export default class CcStatus extends View {
       this.readSystem(cx);
     });
     cx.timer.every(60_000, (cx) => this.tick(cx));
+    cx.timer.every(10_000, (cx) => this.checkClaudeCreds(cx));
     cx.timer.every((WINDOW + 1) * 1000, (cx) => this.readSystem(cx));
     cx.spawn(async (cx) => {
       for (;;) {
@@ -124,49 +132,195 @@ export default class CcStatus extends View {
         if (c === "github") this.refresh(cx, true);
         if (c === "usage") this.usage(cx, true);
         if (c === "settings") openOverlay({ mod: "cc-settings", kind: "dialog", width: 640, height: 0.78 });
+        if (c === "prefix-space" || c === "prefix-b") {
+          const key = c === "prefix-space" ? "ctrl-space" : "ctrl-b";
+          if (this.prefix) {
+            const sendKey = this.prefix.key === key ? key : null;
+            const prev = this.exitPrefix(cx, { restore: true });
+            if (sendKey) run("terminal.send_key", { keys: sendKey, ...(prev?.terminal ? { terminal: prev.terminal } : {}) });
+          } else {
+            this.enterPrefix(key, cx);
+          }
+        }
         cx.notify();
       }
     });
   }
 
-  usage(cx, forced = false) {
-    const now = Date.now();
-    this.usageState ??= { next: 0, failures: 0, last: 0 };
-    const u = this.usageState;
-    if (this.usageBusy || (forced ? now - u.last < 15_000 : now < u.next)) return;
-    this.usageBusy = true;
-    u.last = now;
-    u.next = now + USAGE_EVERY;
+  enterPrefix(key, cx) {
+    const f = focused();
+    this.prefix = {
+      key,
+      at: Date.now(),
+      pane: f?.pane ?? null,
+      terminal: f?.terminal ?? null,
+    };
+    this.prefixHandle.focus();
+    this.watchPrefixBlur(cx);
+    cx.notify();
+  }
+
+  watchPrefixBlur(cx) {
+    if (this.prefixWatchRunning) return;
+    this.prefixWatchRunning = true;
+    const poll = (cx) => {
+      if (!this.prefix) {
+        this.prefixWatchRunning = false;
+        return;
+      }
+      if (Date.now() - this.prefix.at > 150 && !this.prefixHandle.is_focused()) {
+        this.prefix = null;
+        this.prefixWatchRunning = false;
+        cx.notify();
+        return;
+      }
+      cx.timer.after(150, poll);
+    };
+    cx.timer.after(200, poll);
+  }
+
+  exitPrefix(cx, { restore = true } = {}) {
+    const prev = this.prefix;
+    this.prefix = null;
+    if (restore && prev) {
+      if (prev.pane) run("pane.focus", { pane: prev.pane });
+      else if (prev.terminal) run("pane.focus", { terminal: prev.terminal });
+    }
+    cx.notify();
+    return prev;
+  }
+
+  onPrefixKey(ev, cx) {
+    if (!this.prefix) return;
+    const k = (ev?.key ?? "").toLowerCase();
+    if (!k || MODIFIER_KEYS.has(k)) return;
+
+    cx.stop_propagation();
+    const m = ev.modifiers ?? {};
+    const plain = !m.control && !m.alt && !m.platform;
+    const prev = this.exitPrefix(cx, { restore: true });
+    const paneArg = prev?.pane ? { pane: prev.pane } : undefined;
+
+    if (k === "escape") return;
+    if (plain && (k === "?" || ev.key_char === "?" || (k === "/" && m.shift))) {
+      run("app.help");
+      return;
+    }
+    if (!plain) return;
+
+    if (!m.shift) {
+      if (k === "h") run("pane.split", { direction: "down", ...paneArg });
+      else if (k === "v") run("pane.split", { direction: "right", ...paneArg });
+      else if (k === "x") run("pane.close", paneArg);
+      else if (k === "z") run("pane.zoom", paneArg);
+      else if (k === "r") run("tab.rename");
+      else if (k === "c") run("tab.new");
+      else if (k === "k") run("tab.close");
+      else if (k === "n") run("tab.next");
+      else if (k === "p") run("tab.prev");
+      else if (/^[1-9]$/.test(k)) run("tab.select", { index: Number(k) });
+    } else {
+      if (k === "r") run("space.rename");
+      else if (k === "c") run("space.new");
+      else if (k === "k") run("space.close");
+      else if (k === "p") run("space.prev");
+      else if (k === "n") run("space.next");
+    }
+  }
+
+  checkClaudeCreds(cx) {
+    const p = this.usageState?.claude;
+    if (!this.settings.usage.claude || !p?.waitingAuth || p.busy || this.credsChecking) return;
+    this.credsChecking = true;
     cx.spawn(async (cx) => {
-      const prev = shared("cc.usage") ?? {};
-      const out = { ...prev };
-      const tasks = [
-        this.settings.usage.claude
-          ? claudeUsage().then(
-              (windows) => { out.claude = { windows, at: Date.now(), error: null }; u.failures = 0; },
-              (e) => {
-                u.failures = Math.min(u.failures + 1, 8);
-                u.next = Date.now() + backoff(u.failures, e.retryAfter);
-                out.claude = { ...(prev.claude ?? {}), error: String(e?.message ?? e).slice(0, 120) };
-              }
-            )
-          : Promise.resolve().then(() => { out.claude = null; }),
-        this.settings.usage.cursor
-          ? cursorUsage().then(
-              (windows) => { out.cursor = { windows, at: Date.now(), error: null }; },
-              (e) => { out.cursor = { ...(prev.cursor ?? {}), error: String(e?.message ?? e).slice(0, 120) }; }
-            )
-          : Promise.resolve().then(() => { out.cursor = null; }),
-        this.settings.usage.antigravity
-          ? antigravityUsage().then(
-              (windows) => { out.antigravity = { windows, at: Date.now(), error: null }; },
-              (e) => { out.antigravity = { ...(prev.antigravity ?? {}), error: String(e?.message ?? e).slice(0, 120) }; }
-            )
-          : Promise.resolve().then(() => { out.antigravity = null; }),
-      ];
-      await Promise.all(tasks);
-      if (!same(out, prev)) setShared("cc.usage", out);
-      this.usageBusy = false;
+      try {
+        const snap = await claudeCredsSnapshot();
+        if (snap?.valid && snap.sig !== p.failedSig) {
+          p.waitingAuth = false;
+          p.failures = 0;
+          p.next = 0;
+          this.usage(cx, false, { only: "claude", immediate: true });
+        }
+      } finally {
+        this.credsChecking = false;
+      }
+    });
+  }
+
+  usage(cx, forced = false, { only = null, immediate = false } = {}) {
+    const now = Date.now();
+    this.usageState ??= {
+      claude: { next: 0, failures: 0, last: 0, busy: false, waitingAuth: false, failedSig: null },
+      cursor: { next: 0, failures: 0, last: 0, busy: false },
+      antigravity: { next: 0, failures: 0, last: 0, busy: false },
+    };
+    const providers = [
+      ["claude", claudeUsage],
+      ["cursor", cursorUsage],
+      ["antigravity", antigravityUsage],
+    ];
+
+    const prev = shared("cc.usage") ?? {};
+    let cleared = false;
+    const clearedOut = { ...prev };
+    const toRun = [];
+
+    for (const [key, fetchFn] of providers) {
+      if (only && key !== only) continue;
+      const p = this.usageState[key];
+      if (!this.settings.usage[key]) {
+        if (clearedOut[key] !== null) { clearedOut[key] = null; cleared = true; }
+        if (key === "claude") { p.waitingAuth = false; p.failedSig = null; }
+        continue;
+      }
+      if (p.busy) continue;
+      const ready = immediate || (forced ? now - p.last >= 3_000 : now >= p.next);
+      if (!ready) continue;
+      p.busy = true;
+      p.last = now;
+      p.next = now + USAGE_EVERY;
+      toRun.push([key, fetchFn, p]);
+    }
+
+    if (cleared) setShared("cc.usage", clearedOut);
+    if (!toRun.length) return;
+
+    cx.spawn(async (cx) => {
+      const results = await Promise.all(toRun.map(async ([key, fetchFn, p]) => {
+        try {
+          const windows = await fetchFn();
+          p.failures = 0;
+          if (key === "claude") { p.waitingAuth = false; p.failedSig = null; }
+          return [key, { windows, at: Date.now(), error: null, errorTip: null, errorSoft: false }];
+        } catch (e) {
+          p.failures = Math.min(p.failures + 1, 8);
+          p.next = Date.now() + backoff(p.failures, e?.retryAfter);
+          if (key === "claude") {
+            p.waitingAuth = Boolean(e?.auth);
+            p.failedSig = e?.auth ? (e?.credSig ?? null) : null;
+          }
+          return [key, {
+            error: String(e?.message ?? e).slice(0, 120),
+            errorTip: e?.tip ? String(e.tip).slice(0, 240) : null,
+            errorSoft: Boolean(e?.soft),
+            isError: true,
+          }];
+        } finally {
+          p.busy = false;
+        }
+      }));
+
+      const latest = shared("cc.usage") ?? {};
+      const out = { ...latest };
+      for (const [key, res] of results) {
+        if (!this.settings.usage[key]) { out[key] = null; continue; }
+        if (res.isError) {
+          out[key] = { ...(latest[key] ?? {}), error: res.error, errorTip: res.errorTip, errorSoft: res.errorSoft };
+        } else {
+          out[key] = res;
+        }
+      }
+      if (!same(out, latest)) setShared("cc.usage", out);
       cx.notify();
     });
   }
@@ -177,7 +331,12 @@ export default class CcStatus extends View {
     cx.spawn(async (cx) => {
       const next = await sample().catch(() => null);
       this.sampling = false;
-      if (!same(next, this.system ?? null)) { this.system = next; cx.notify(); }
+      const published = next ? { ...next, window: WINDOW } : null;
+      if (!same(published, this.system ?? null)) {
+        this.system = published;
+        setShared("cc.system", published);
+        cx.notify();
+      }
     });
   }
 
@@ -469,8 +628,14 @@ export default class CcStatus extends View {
   render(cx) {
     this.syncSnippets(cx);
     this.syncRequests(cx);
+    if (this.prefix && Date.now() - this.prefix.at > 150 && !this.prefixHandle.is_focused()) {
+      this.prefix = null;
+    }
     const t = theme();
     const space = spaces().find((s) => s.active);
+    const activeTab = space?.tabs?.find((tb) => tb.active);
+    const zoomed = Boolean(activeTab?.zoomed);
+    const prefixActive = Boolean(this.prefix);
     const list = agents();
     const needs = list.filter((a) => a.status === "blocked").length;
     const label = (icon, text) => h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);
@@ -479,29 +644,43 @@ export default class CcStatus extends View {
     const lin = shared("cc.linear") ?? {};
     const linSync = lin.running ? "Linear: checking…" : lin.notConnected ? "Linear: not connected" : lin.error ? "Linear: failed" : lin.at ? `Linear ${ago(lin.at)}` : "Linear";
     const st = this.settings;
-    const sys = this.system;
-    const level = (hot, warm) => (hot ? t.blocked : warm ? t.working : t.muted);
-    const meter = (id, name, value, color, tip) => h_flex().id(`sys-${id}`).gap(4).items_center().tooltip(tip)
-      .child(div().text_size(10.5).text_color(t.dim).child(name))
-      .child(div().min_w(24).text_color(color).child(`${value}%`));
-    return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
+    return h_flex()
+      .id("cc-status-bar")
+      .track_focus(this.prefixHandle)
+      .on_key_down((ev, cx) => this.onPrefixKey(ev, cx))
+      .size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(prefixActive ? t.accent : t.border).text_size(11.8).text_color(t.muted)
       .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer"))
       .when(Boolean(space?.branch), (el) => el.child(label("branch", space.branch)))
       .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(t.dim)).child(`${list.length} agents`)
         .when(needs > 0, (el) => el.child(div().text_color(t.blocked).child(`· ${needs} needs you`))))
-      .child(div().flex_1())
-      .when(Boolean(sys), (el) => el
-        .child(meter("cpu", "CPU", sys.cpu, level(sys.cpu >= 90, sys.cpu >= 70), `All cores, averaged over the last ${WINDOW} seconds`))
-        .child(meter("ram", "RAM", sys.ram, level(sys.pressure >= 4, sys.pressure >= 2),
-          `${sys.usedGb.toFixed(1)} of ${Math.round(sys.totalGb)} GB in use · memory pressure ${sys.pressure >= 4 ? "critical" : sys.pressure >= 2 ? "high" : "normal"}`)))
-      .when(Boolean(sys), (el) => el.child(div().w(1).h(12).bg(t.border)))
+      .child(
+        h_flex().flex_1().min_w(0).gap(8).items_center().overflow_hidden()
+          .when(prefixActive, (el) => el.child(
+            h_flex().id("cc-prefix-indicator").min_w(0).gap(8).items_center().cursor_pointer()
+              .tooltip("Tmux prefix active — press a command key, repeat prefix to send it, or Esc to cancel")
+              .on_click((_e, cx) => this.exitPrefix(cx, { restore: true }))
+              .child(div().flex_none().px(6).py(1).rounded(4).bg(t.accent).text_color(t.accent_foreground).text_size(10.5).font_semibold().child("PREFIX"))
+              .child(div().min_w(0).truncate().text_size(11).text_color(t.muted).child("h/v split · x close · z zoom · c/k/r/n/p tab · C/K/R/P/N space · ? help")),
+          ))
+          .when(zoomed, (el) => el.child(
+            div().id("cc-zoom-indicator").flex_none().px(6).py(1).rounded(4).bg(t.raised).border(1).border_color(t.accent).text_color(t.accent).text_size(10.5).font_semibold()
+              .cursor_pointer().tooltip("Pane zoomed — click or press <prefix> z to unzoom")
+              .on_click(() => run("pane.zoom"))
+              .child("ZOOM"),
+          )),
+      )
       .when(st.linear.enabled, (el) => el.child(div().id("cc-linear-sync").cursor_pointer().text_color(lin.error || lin.notConnected ? t.blocked : t.dim).hover((s) => s.text_color(t.foreground))
+        .tooltip("Refresh Linear issues")
         .on_click((_e, cx) => { this.linear(cx, true); cx.notify(); }).child(linSync)))
       .when(st.github.enabled, (el) => el.child(div().id("cc-sync").cursor_pointer().text_color(this.error ? t.blocked : t.dim).hover((s) => s.text_color(t.foreground))
+        .tooltip("Refresh GitHub PRs & issues")
         .on_click((_e, cx) => { this.refresh(cx, true); cx.notify(); }).child(sync)))
       .child(div().id("cc-settings").cursor_pointer().text_color(this.settingsError ? t.blocked : t.dim).hover((s) => s.text_color(t.foreground))
+        .tooltip("Command Center settings")
         .on_click(() => openOverlay({ mod: "cc-settings", kind: "dialog", width: 640, height: 0.78 }))
         .child(this.settingsError ? "Settings: file has an error" : "Settings"))
-      .child(div().id("palette").cursor_pointer().text_color(t.dim).on_click(() => run("app.palette")).child(this.hint()));
+      .child(div().id("palette").cursor_pointer().text_color(t.dim).hover((s) => s.text_color(t.foreground))
+        .tooltip(`Command palette (${this.hint().replace(/\s+commands$/, "")})`)
+        .on_click(() => run("app.palette")).child(this.hint()));
   }
 }

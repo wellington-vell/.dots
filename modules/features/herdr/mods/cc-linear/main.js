@@ -169,7 +169,7 @@ export default class Linear extends View {
     const notice = this.notice(t, data);
     const refresh = () => setShared("cc.linear.request", Date.now());
 
-    return v_flex().id("cc-linear").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+    return v_flex().id("cc-linear").size_full().min_h(0).overflow_hidden().bg(t.chrome).text_color(t.foreground).text_size(13)
       .child(v_flex().flex_none().px(14).pt(10).pb(teamNames.length > 1 ? 8 : 10).gap(8).border_b(1).border_color(t.border)
         .child(h_flex().gap(8).items_center()
           .child(div().font_semibold().child("Linear"))

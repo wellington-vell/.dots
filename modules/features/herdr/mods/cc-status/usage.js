@@ -12,20 +12,75 @@ const MAX_WAIT = 15 * 60_000;
 const clamp = (n) => Math.max(0, Math.min(100, Number(n)));
 const ms = (v) => (v == null || v === "" ? null : Number.isFinite(+v) ? (+v < 1e12 ? +v * 1000 : +v) : Date.parse(v));
 
-async function claudeToken() {
+const claudeCredsPath = () => `${home()}/.claude/.credentials.json`;
+
+function authError(message, tip, { soft = false, credSig = null } = {}) {
+  const e = new Error(message);
+  e.auth = true;
+  e.soft = soft;
+  e.tip = tip;
+  e.credSig = credSig;
+  return e;
+}
+
+export async function claudeCredsSnapshot() {
   let raw;
-  try { raw = await fs.readFile(`${home()}/.claude/.credentials.json`, "utf8"); }
-  catch { throw new Error("Claude Code login not found in ~/.claude/.credentials.json"); }
-  const oauth = JSON.parse(raw).claudeAiOauth ?? {};
-  if (!oauth.accessToken || (oauth.expiresAt ?? 0) <= Date.now()) throw new Error("Claude Code login has expired; open Claude Code to renew it");
-  return oauth.accessToken;
+  try { raw = await fs.readFile(claudeCredsPath(), "utf8"); }
+  catch { return null; }
+  try {
+    const oauth = JSON.parse(raw)?.claudeAiOauth ?? {};
+    const expiresAt = ms(oauth.expiresAt) ?? 0;
+    const refreshExpiresAt = ms(oauth.refreshTokenExpiresAt) ?? 0;
+    const hasAccess = Boolean(oauth.accessToken);
+    const hasValidRefresh = Boolean(oauth.refreshToken) && (!refreshExpiresAt || refreshExpiresAt > Date.now());
+    const valid = hasAccess && expiresAt > Date.now();
+    const sig = hasAccess ? `${expiresAt}:${String(oauth.accessToken).slice(-8)}` : null;
+    return { oauth, valid, hasAccess, hasValidRefresh, expiresAt, sig };
+  } catch {
+    return null;
+  }
+}
+
+async function claudeToken() {
+  const snap = await claudeCredsSnapshot();
+  if (!snap) throw authError("Not logged in — run claude", "Claude Code login not found in ~/.claude/.credentials.json");
+  if (!snap.hasAccess) throw authError("Not logged in — run claude", "No Claude Code OAuth token found in ~/.claude/.credentials.json", { credSig: snap.sig });
+  if (!snap.valid) {
+    if (snap.hasValidRefresh) {
+      throw authError(
+        "Open Claude to refresh",
+        "Your Claude Code login is still valid, but its 8-hour access token expired. Open Claude Code to renew it.",
+        { soft: true, credSig: snap.sig },
+      );
+    }
+    throw authError(
+      "Login expired — run claude",
+      "Claude Code login has expired; run `claude auth login` to sign in again.",
+      { credSig: snap.sig },
+    );
+  }
+  return snap;
 }
 
 export async function claudeUsage() {
-  const token = await claudeToken();
+  const snap = await claudeToken();
   const res = await fetch("https://api.anthropic.com/api/oauth/usage", {
-    headers: { Authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20", "User-Agent": "herdr-command-center" },
+    headers: { Authorization: `Bearer ${snap.oauth.accessToken}`, "anthropic-beta": "oauth-2025-04-20", "User-Agent": "herdr-command-center" },
   });
+  if (res.status === 401) {
+    if (snap.hasValidRefresh) {
+      throw authError(
+        "Open Claude to refresh",
+        "Claude Code access token was rejected (401). Your login is still valid — open Claude Code to renew it.",
+        { soft: true, credSig: snap.sig },
+      );
+    }
+    throw authError(
+      "Login expired — run claude",
+      "Claude Code login has expired (401); run `claude auth login` to sign in again.",
+      { credSig: snap.sig },
+    );
+  }
   if (!res.ok) {
     const e = new Error(`usage endpoint answered ${res.status}`);
     e.retryAfter = Number(res.headers?.get?.("retry-after")) || 0;

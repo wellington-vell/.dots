@@ -2,7 +2,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, keys } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -14,15 +14,13 @@ function find(node, id) {
 }
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
-const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+const narrow = () => {
+  const h = shared("sidebar.hiding");
+  return h ? Boolean(h.narrow) : (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+};
 
-// To the rail (on macOS wide enough for the traffic lights), or back to the width it had.
 function toggleSidebar() {
-  const width = find(layout(), "sidebar")?.size?.px;
-  if (!narrow()) setShared("sidebar.width", width);
-  // Mods edited before the rail went by width still read the flag.
-  setShared("sidebar.collapsed", !narrow());
-  run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
+  run("cc-tabs.sidebar-rail");
 }
 
 // Drops what an agent puts before its title: a status glyph or spinner and the separator
@@ -465,6 +463,13 @@ export default class Agents extends View {
                 .text_size(13)
                 .text_color(t.dim)
                 .hover((s) => s.text_color(t.foreground))
+                .tooltip((() => {
+                  const b = keys().find((k) => k.section === "global" && (k.action === "cc-tabs.sidebar-rail" || k.action === "cc-tabs.sidebar-toggle" || k.action === "layout.toggle:sidebar"));
+                  const mac = window()?.platform === "macos";
+                  const mod = { cmd: mac ? "⌘" : "Ctrl+", ctrl: mac ? "⌃" : "Ctrl+", shift: mac ? "⇧" : "Shift+", alt: mac ? "⌥" : "Alt+", option: mac ? "⌥" : "Alt+" };
+                  const s = b?.keys?.split("-").map((p) => mod[p.toLowerCase()] ?? p.toUpperCase()).join("");
+                  return s ? `Expand sidebar (${s})` : "Expand sidebar";
+                })())
                 .on_click(toggleSidebar)
                 .child("»"),
             ),

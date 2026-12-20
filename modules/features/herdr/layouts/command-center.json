@@ -23,7 +23,7 @@
       "size": {
         "px": 268
       },
-      "min": 44,
+      "min": 1,
       "max": 480,
       "background": "chrome",
       "resizable": false,
@@ -109,116 +109,38 @@
           }
         },
         {
-          "id": "work-row",
+          "id": "work-body",
           "type": "row",
-          "resizable": false,
+          "padding": 8,
+          "gap": 8,
           "children": [
             {
-              "id": "work-body",
-              "type": "row",
-              "padding": 8,
-              "gap": 8,
-              "children": [
-                {
-                  "id": "main",
-                  "type": "block",
-                  "content": {
-                    "tab": "active",
-                    "pane": {
-                      "gap": 8,
-                      "radius": 10,
-                      "background": "background",
-                      "lone": true,
-                      "border": {
-                        "width": 1,
-                        "color": "border"
-                      },
-                      "focus": {
-                        "width": 1,
-                        "color": "accent"
-                      },
-                      "header": {
-                        "content": {
-                          "mod": "pane"
-                        },
-                        "height": 30,
-                        "position": "top",
-                        "reveal": "always"
-                      }
-                    }
-                  }
-                },
-                {
-                  "id": "panel",
-                  "type": "column",
-                  "hidden": false,
-                  "size": {
-                    "px": 392
-                  },
-                  "min": 280,
-                  "max": 900,
-                  "children": [
-                    {
-                      "id": "panel-body",
-                      "type": "stack",
-                      "active": "inbox",
-                      "children": [
-                        {
-                          "id": "inbox",
-                          "type": "block",
-                          "content": {
-                            "mod": "cc-inbox"
-                          }
-                        },
-                        {
-                          "id": "github",
-                          "type": "block",
-                          "content": {
-                            "mod": "cc-github"
-                          }
-                        },
-                        {
-                          "id": "linear",
-                          "type": "block",
-                          "content": {
-                            "mod": "cc-linear"
-                          }
-                        },
-                        {
-                          "id": "files",
-                          "type": "block",
-                          "content": {
-                            "mod": "files-material"
-                          }
-                        },
-                        {
-                          "id": "search",
-                          "type": "block",
-                          "content": {
-                            "mod": "search-material"
-                          }
-                        },
-                        {
-                          "id": "changes",
-                          "type": "block",
-                          "content": {
-                            "mod": "changes-material"
-                          }
-                        }
-                      ]
-                    }
-                  ]
-                }
-              ]
-            },
-            {
-              "id": "rail",
+              "id": "main",
               "type": "block",
-              "size": {
-                "px": 40
-              },
               "content": {
-                "mod": "cc-rail"
+                "tab": "active",
+                "pane": {
+                  "gap": 8,
+                  "radius": 10,
+                  "background": "background",
+                  "lone": true,
+                  "border": {
+                    "width": 1,
+                    "color": "border"
+                  },
+                  "focus": {
+                    "width": 1,
+                    "color": "accent"
+                  },
+                  "header": {
+                    "content": {
+                      "mod": "cc-pane"
+                    },
+                    "height": 30,
+                    "position": "top",
+                    "reveal": "always"
+                  }
+                }
               }
             }
           ]
@@ -234,6 +156,82 @@
           }
         }
       ]
+    },
+    {
+      "id": "panel",
+      "type": "column",
+      "hidden": false,
+      "background": "chrome",
+      "size": {
+        "px": 392
+      },
+      "min": 1,
+      "max": 900,
+      "resizable": false,
+      "children": [
+        {
+          "id": "panel-body",
+          "type": "stack",
+          "active": "inbox",
+          "children": [
+            {
+              "id": "inbox",
+              "type": "block",
+              "content": {
+                "mod": "cc-inbox"
+              }
+            },
+            {
+              "id": "github",
+              "type": "block",
+              "content": {
+                "mod": "cc-github"
+              }
+            },
+            {
+              "id": "linear",
+              "type": "block",
+              "content": {
+                "mod": "cc-linear"
+              }
+            },
+            {
+              "id": "files",
+              "type": "block",
+              "content": {
+                "mod": "files-material"
+              }
+            },
+            {
+              "id": "search",
+              "type": "block",
+              "content": {
+                "mod": "search-material"
+              }
+            },
+            {
+              "id": "changes",
+              "type": "block",
+              "content": {
+                "mod": "changes-material"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rail",
+      "type": "block",
+      "background": "chrome",
+      "size": {
+        "px": 40
+      },
+      "min": 1,
+      "max": 40,
+      "content": {
+        "mod": "cc-rail"
+      }
     }
   ],
   "preview": "layouts/command-center.svg"

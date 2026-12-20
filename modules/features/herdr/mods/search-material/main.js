@@ -426,7 +426,7 @@ export default class Search extends View {
 
     return v_flex().id("search-panel").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
-      .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+      .when(!bare, (el) => el.bg(t.chrome))
       .on_key_down((ev, cx) => {
         if (ev.key === "escape") {
           this.queryInput.blur();

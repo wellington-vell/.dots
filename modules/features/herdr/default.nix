@@ -159,12 +159,59 @@
             "media.js"
           ]
       );
+      # Sync edited Herdr keys/layouts/mods from ~/.dots directly into ~/.config/herdr-app
+      # for instant hot reload while iterating, without a full nixos-rebuild switch.
+      herdrSync = pkgs.writeShellApplication {
+        name = "herdr-sync";
+        runtimeInputs = [
+          pkgs.coreutils
+          pkgs.diffutils
+          pkgs.findutils
+        ];
+        text = ''
+          src="''${HERDR_DOTS_DIR:-$HOME/.dots/modules/features/herdr}"
+          dst="''${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+
+          if [ ! -d "$src" ]; then
+            echo "herdr-sync: source directory not found: $src" >&2
+            exit 1
+          fi
+
+          changed=0
+          sync_file() {
+            local from="$1" to="$2"
+            if [ ! -e "$to" ] || ! cmp -s "$from" "$to"; then
+              install -Dm644 "$from" "$to"
+              echo "updated: ''${to#"$dst"/}"
+              changed=$((changed + 1))
+            fi
+          }
+
+          sync_file "$src/keys.json" "$dst/keys.json"
+
+          while IFS= read -r -d "" f; do
+            rel="''${f#"$src"/}"
+            sync_file "$f" "$dst/$rel"
+          done < <(find "$src/layouts" "$src/mods" -type f -print0)
+
+          for f in diagrams.js emoji.js highlight.js lightbox.js markdown.js media.js; do
+            sync_file "$src/mods/cc-gh-view/$f" "$dst/mods/cc-linear-view/$f"
+          done
+
+          if [ "$changed" -eq 0 ]; then
+            echo "herdr-sync: already up to date"
+          else
+            echo "herdr-sync: synced $changed file(s) -> $dst"
+          fi
+        '';
+      };
     in
     {
       environment.systemPackages = [
         herdrApp
         herdrCore
         herdrDesktop
+        herdrSync
       ];
 
       hjem.extraModules = [

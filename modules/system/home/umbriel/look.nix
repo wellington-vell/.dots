@@ -47,6 +47,24 @@
 
       window_rule = [
         {
+          match.app_id = "^dev[.]noctalia[.]UmbrielSharePicker$";
+          default_floating = true;
+          default_floating_size_px = {
+            width = 800;
+            height = 600;
+          };
+          dim_behind = 0.3;
+        }
+        {
+          match.app_id = "^dev[.]noctalia[.]UmbrielShortcuts$";
+          default_floating = true;
+          default_floating_size_px = {
+            width = 940;
+            height = 640;
+          };
+          dim_behind = 0.3;
+        }
+        {
           match.title = "^(Picture-in-Picture|Picture in picture)$";
           default_floating = true;
           default_maximize = false;

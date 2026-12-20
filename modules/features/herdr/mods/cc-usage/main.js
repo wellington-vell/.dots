@@ -10,7 +10,7 @@ const AGENTS = [
   { key: "cursor", name: "Cursor", short: "Cursor", icon: "icons/cursor.svg", tint: true },
   { key: "antigravity", name: "Antigravity", short: "Agy", icon: "icons/antigravity.svg", tint: false },
 ];
-const HEADER = 32, PROV_HEAD = 22, ROW = 46, ROW_SHORT = 28, GAP = 8, BAR_GAP = 6, PAD_B = 10;
+const HEADER = 32, SYS_H = 30, PROV_HEAD = 22, ROW = 46, ROW_SHORT = 28, GAP = 8, BAR_GAP = 6, PAD_B = 10;
 const RAIL_ROW = 34, RAIL_GAP = 4, RAIL_PAD = 12;
 const ANIM_H = { duration: 190, easing: "ease-out" };
 const ANIM_O = { duration: 150, easing: "ease-out" };
@@ -25,11 +25,13 @@ function findNode(node, id) {
 }
 
 // Match workspace-chrome / spaces / agents: collapsed rail is driven by sidebar width.
-const narrow = () => (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+const narrow = () => {
+  const h = shared("sidebar.hiding");
+  return h ? Boolean(h.narrow) : (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+};
 
 function expandSidebar() {
-  setShared("sidebar.collapsed", false);
-  run("layout.resize", { id: "sidebar", px: shared("sidebar.width") ?? 268 });
+  run("cc-tabs.sidebar-expand");
 }
 
 // "resets in 25m", "resets at 14:20" (today), "resets on Mon 02:29" (another day).
@@ -136,7 +138,15 @@ export default class Usage extends View {
     const t = theme();
     const collapsed = narrow();
     const data = shared("cc.usage") ?? {};
+    const sys = shared("cc.system");
     const shown = AGENTS.filter((a) => visibleWindows(a.key, data[a.key]).length || data[a.key]?.error);
+    const sysLevel = (hot, warm) => (hot ? t.blocked : warm ? t.working : t.muted);
+    const cpuColor = sys ? sysLevel(sys.cpu >= 90, sys.cpu >= 70) : t.muted;
+    const ramColor = sys ? sysLevel(sys.pressure >= 4, sys.pressure >= 2) : t.muted;
+    const cpuTip = sys ? `CPU ${sys.cpu}% · All cores, averaged over the last ${sys.window ?? 4} seconds` : "";
+    const ramTip = sys
+      ? `RAM ${sys.ram}% · ${sys.usedGb.toFixed(1)} of ${Math.round(sys.totalGb)} GB in use · memory pressure ${sys.pressure >= 4 ? "critical" : sys.pressure >= 2 ? "high" : "normal"}`
+      : "";
     const stop = (_e, cx) => cx.stop_propagation();
     const statusFor = (agentKey, w) => {
       const mode = isRemaining(agentKey, w) ? "remaining" : "used";
@@ -174,13 +184,15 @@ export default class Usage extends View {
 
     // Resize the layout slot: expand immediately (so inner drawer glides up inside the slot),
     // and shrink after the collapse animation finishes so the drawer glides smoothly down first.
-    const railHeight = shown.length
-      ? shown.length * RAIL_ROW + Math.max(0, shown.length - 1) * RAIL_GAP + RAIL_PAD + 1
+    const sysRailCount = sys ? 2 : 0;
+    const totalRailItems = sysRailCount + shown.length;
+    const railSepH = sys && shown.length ? 5 : 0;
+    const railHeight = totalRailItems
+      ? totalRailItems * RAIL_ROW + Math.max(0, totalRailItems - 1) * RAIL_GAP + railSepH + RAIL_PAD + 1
       : 0;
-    let targetHeight = 0;
-    if (shown.length) {
-      targetHeight = collapsed ? railHeight : (this.open ? HEADER + openBodyH + 4 : HEADER + 2);
-    }
+    const sysExpH = sys ? SYS_H + 1 : 0;
+    const usageExpH = shown.length ? (this.open ? HEADER + openBodyH + 4 : HEADER + 2) : 0;
+    const targetHeight = (sys || shown.length) ? (collapsed ? railHeight : sysExpH + usageExpH) : 0;
     const modeChanged = this.wasCollapsed !== null && this.wasCollapsed !== collapsed;
     this.wasCollapsed = collapsed;
     if (targetHeight !== this.height) {
@@ -198,7 +210,7 @@ export default class Usage extends View {
       }
     }
 
-    if (!shown.length) return div().id("cc-usage").size_full().bg(t.chrome);
+    if (!sys && !shown.length) return div().id("cc-usage").size_full().bg(t.chrome);
 
     const providerIcon = (a, size = 13) => a.tint
       ? svg(a.icon).size(size).flex_none().text_color(t.foreground)
@@ -206,17 +218,28 @@ export default class Usage extends View {
 
     // Compact icon + percentage rail when the left sidebar is collapsed.
     if (collapsed) {
+      const railSysCell = (id, icon, val, color, tip) => v_flex().id(`urail-sys-${id}`).w(34).h(RAIL_ROW).flex_none().rounded(7)
+        .items_center().justify_center().gap(2)
+        .tooltip(tip)
+        .child(image(icon).size(14).flex_none())
+        .child(div().text_size(9.5).line_height(1).font_medium().text_color(color).child(`${val}%`));
       return v_flex().id("cc-usage").size_full().overflow_hidden().bg(t.chrome)
         .border_t(1).border_color(t.border).py(RAIL_PAD / 2).gap(RAIL_GAP).items_center().justify_center()
+        .when(Boolean(sys), (el) => el
+          .child(railSysCell("cpu", "mods/cc-usage/cpu.svg", sys.cpu, cpuColor, cpuTip))
+          .child(railSysCell("ram", "mods/cc-usage/ram.svg", sys.ram, ramColor, ramTip)))
+        .when(Boolean(sys && shown.length), (el) => el.child(div().w(20).h(1).flex_none().bg(t.border)))
         .children(shown.map((a) => {
           const ws = visibleWindows(a.key, data[a.key]);
           const err = data[a.key]?.error;
+          const errTip = data[a.key]?.errorTip || err;
+          const errColor = data[a.key]?.errorSoft ? t.working : t.blocked;
           const info = summaryInfo(a.key, data[a.key]);
           const st = info ? statusFor(a.key, info.win) : null;
           const pctText = err ? "!" : info !== null ? `${info.pct}%` : "–";
-          const pctColor = err ? t.blocked : st?.alert ? st.color : t.muted;
+          const pctColor = err ? errColor : st?.alert ? st.color : t.muted;
           const tipLines = err
-            ? `${a.name}: ${err}`
+            ? `${a.name}: ${errTip}`
             : `${a.name} · ${ws.map((w) => `${w.label} ${Math.round(windowPct(a.key, w))}%`).join(" · ")}`;
           return v_flex().id(`urail-${a.key}`).w(34).h(RAIL_ROW).flex_none().rounded(7)
             .items_center().justify_center().gap(2).cursor_pointer()
@@ -235,7 +258,7 @@ export default class Usage extends View {
     }
 
     const summary = shown
-      .map((a) => ({ a, info: summaryInfo(a.key, data[a.key]), err: Boolean(data[a.key]?.error) }))
+      .map((a) => ({ a, info: summaryInfo(a.key, data[a.key]), err: Boolean(data[a.key]?.error), errSoft: Boolean(data[a.key]?.errorSoft) }))
       .filter((x) => x.info !== null || x.err);
 
     const bar = (agentKey, w, key) => {
@@ -259,7 +282,17 @@ export default class Usage extends View {
 
     // Pin drawer to the bottom of the layout slot so border_t glides smoothly up/down on open/close.
     return v_flex().id("cc-usage").size_full().justify_end().overflow_hidden().bg(t.chrome)
-      .child(
+      .when(Boolean(sys), (el) => el.child(
+        h_flex().id("sys-meters").w_full().h(SYS_H).flex_none().px(14).gap(14).items_center()
+          .border_t(1).border_color(t.border).bg(t.chrome)
+          .child(h_flex().id("sys-cpu").gap(6).items_center().tooltip(cpuTip)
+            .child(image("mods/cc-usage/cpu.svg").size(15).flex_none())
+            .child(div().text_size(11.5).font_medium().text_color(cpuColor).child(`${sys.cpu}%`)))
+          .child(h_flex().id("sys-ram").gap(6).items_center().tooltip(ramTip)
+            .child(image("mods/cc-usage/ram.svg").size(15).flex_none())
+            .child(div().text_size(11.5).font_medium().text_color(ramColor).child(`${sys.ram}%`)))
+      ))
+      .when(shown.length > 0, (el) => el.child(
         v_flex().w_full().border_t(1).border_color(t.border).bg(t.chrome)
           // Expandable section header
           .child(h_flex().id("usage-toggle").h(HEADER).flex_none().px(12).gap(6).items_center().cursor_pointer()
@@ -270,11 +303,11 @@ export default class Usage extends View {
             .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Usage"))
             .child(div().flex_1())
             .when(!this.open && summary.length > 0, (el) => el.child(
-              h_flex().flex_none().gap(8).items_center().text_size(11).children(summary.map(({ a, info, err }) => {
+              h_flex().flex_none().gap(8).items_center().text_size(11).children(summary.map(({ a, info, err, errSoft }) => {
                 const st = info ? statusFor(a.key, info.win) : null;
                 return h_flex().id(`usum-${a.key}`).gap(4).items_center()
                   .child(providerIcon(a, 11))
-                  .child(div().font_medium().text_color(err ? t.blocked : st?.alert ? st.color : t.muted).child(err ? "!" : `${info.pct}%`));
+                  .child(div().font_medium().text_color(err ? (errSoft ? t.working : t.blocked) : st?.alert ? st.color : t.muted).child(err ? "!" : `${info.pct}%`));
               }))
             ))
             .when(this.open, (el) => el.child(
@@ -297,16 +330,19 @@ export default class Usage extends View {
                   const folded = Boolean(this.collapsed[a.key]);
                   const info = summaryInfo(a.key, data[a.key]);
                   const err = data[a.key].error;
+                  const errTip = data[a.key].errorTip || err;
+                  const errColor = data[a.key].errorSoft ? t.working : t.blocked;
                   const ws = visibleWindows(a.key, data[a.key]);
                   const rowsH = provHeights[a.key];
                   return v_flex().w_full()
                     .child(h_flex().id(`uprov-${a.key}`).h(PROV_HEAD).gap(6).items_center().rounded(4).cursor_pointer()
                       .hover((s) => s.bg(t.hover))
+                      .when(Boolean(err), (e) => e.tooltip(errTip))
                       .on_click((_e, cx) => this.toggleProvider(a.key, cx))
                       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
                       .child(providerIcon(a, 13))
                       .child(div().text_size(11.5).font_medium().text_color(t.foreground).child(a.name))
-                      .when(Boolean(err), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.blocked).child(err)))
+                      .when(Boolean(err), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(errColor).child(err)))
                       .when(!err && folded && info !== null, (e) => {
                         const st = statusFor(a.key, info.win);
                         return e.child(div().flex_1()).child(div().text_size(11).font_medium().text_color(st.alert ? st.color : t.dim).child(`${info.pct}%`));
@@ -322,6 +358,6 @@ export default class Usage extends View {
                 }))
               )
           )
-      );
+      ));
   }
 }

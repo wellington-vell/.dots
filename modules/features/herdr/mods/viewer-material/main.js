@@ -12,7 +12,144 @@ const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.a
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
 const isSvgPath = (path) => Boolean(path && /\.svg$/i.test(String(path)));
+const RASTER_IMG_RE = /\.(png|jpe?g|jfif|gif|webp|bmp|ico|avif|heic|heif|tiff?|tga|pbm|pgm|ppm|qoi|jxl)$/i;
+const NATIVE_IMG_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
+const isRasterImagePath = (path) => Boolean(path && RASTER_IMG_RE.test(String(path)));
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
+
+function formatBytes(n) {
+  const b = Number(n) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function decodeBase64(b64) {
+  const s = String(b64 || "").replace(/[^A-Za-z0-9+/=]/g, "");
+  const lut = new Int16Array(128).fill(-1);
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (let i = 0; i < 64; i++) lut[chars.charCodeAt(i)] = i;
+  const pad = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0;
+  const out = new Uint8Array(Math.max(0, ((s.length * 3) >> 2) - pad));
+  let o = 0;
+  for (let i = 0; i + 3 < s.length; i += 4) {
+    const a = lut[s.charCodeAt(i)] ?? 0;
+    const b = lut[s.charCodeAt(i + 1)] ?? 0;
+    const c = lut[s.charCodeAt(i + 2)] ?? 0;
+    const d = lut[s.charCodeAt(i + 3)] ?? 0;
+    const n = (a << 18) | (b << 12) | ((c < 0 ? 0 : c) << 6) | (d < 0 ? 0 : d);
+    if (o < out.length) out[o++] = (n >> 16) & 0xff;
+    if (o < out.length) out[o++] = (n >> 8) & 0xff;
+    if (o < out.length) out[o++] = n & 0xff;
+  }
+  return out;
+}
+
+function hashBytes(u8) {
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+  const step = u8.length > 65536 ? Math.floor(u8.length / 16384) : 1;
+  for (let i = 0; i < u8.length; i += step) {
+    const c = u8[i];
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  h1 = Math.imul(h1 ^ u8.length, 0x01000193) >>> 0;
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
+function parseImageDimensions(u8) {
+  if (!u8 || u8.length < 12) return { width: 0, height: 0 };
+  const u16be = (i) => (u8[i] << 8) | u8[i + 1];
+  const u16le = (i) => u8[i] | (u8[i + 1] << 8);
+  const u32be = (i) => ((u8[i] << 24) | (u8[i + 1] << 16) | (u8[i + 2] << 8) | u8[i + 3]) >>> 0;
+  const i32le = (i) => (u8[i] | (u8[i + 1] << 8) | (u8[i + 2] << 16) | (u8[i + 3] << 24)) | 0;
+  if (u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47 && u8.length >= 24) {
+    return { width: u32be(16), height: u32be(20) };
+  }
+  if (u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38) {
+    return { width: u16le(6), height: u16le(8) };
+  }
+  if (u8[0] === 0x42 && u8[1] === 0x4d && u8.length >= 26) {
+    return { width: Math.abs(i32le(18)), height: Math.abs(i32le(22)) };
+  }
+  if (u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 &&
+      u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50 && u8.length >= 30) {
+    const tag = String.fromCharCode(u8[12], u8[13], u8[14], u8[15]);
+    if (tag === "VP8 " && u8.length >= 30) {
+      return { width: u16le(26) & 0x3fff, height: u16le(28) & 0x3fff };
+    }
+    if (tag === "VP8L" && u8.length >= 25) {
+      const b0 = u8[21], b1 = u8[22], b2 = u8[23], b3 = u8[24];
+      return { width: 1 + (((b1 & 0x3f) << 8) | b0), height: 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6)) };
+    }
+    if (tag === "VP8X" && u8.length >= 30) {
+      return {
+        width: 1 + (u8[24] | (u8[25] << 8) | (u8[26] << 16)),
+        height: 1 + (u8[27] | (u8[28] << 8) | (u8[29] << 16)),
+      };
+    }
+  }
+  if (u8[0] === 0xff && u8[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < u8.length) {
+      if (u8[i] !== 0xff) { i++; continue; }
+      while (i < u8.length && u8[i] === 0xff) i++;
+      if (i >= u8.length) break;
+      const m = u8[i++];
+      if (m === 0xd9 || m === 0xda) break;
+      if (i + 1 >= u8.length) break;
+      const len = u16be(i);
+      if (len < 2 || i + len > u8.length) break;
+      if ((m >= 0xc0 && m <= 0xc3) || (m >= 0xc5 && m <= 0xc7) || (m >= 0xc9 && m <= 0xcb) || (m >= 0xcd && m <= 0xcf)) {
+        if (i + 6 < u8.length) return { width: u16be(i + 5), height: u16be(i + 3) };
+      }
+      i += len;
+    }
+  }
+  return { width: 0, height: 0 };
+}
+
+async function cacheRasterImage(bytes, filePath, tag) {
+  if (!bytes || !bytes.length) return null;
+  const rawExt = (String(filePath || "").split(".").pop() || "png").toLowerCase();
+  const dir = `${appHome()}/data/viewer-img-preview`;
+  await fs.mkdir(dir, { recursive: true });
+  const hash = hashBytes(bytes);
+  const format = rawExt.toUpperCase();
+
+  if (NATIVE_IMG_EXT.has(rawExt)) {
+    const ext = rawExt === "jpeg" ? "jpg" : rawExt;
+    const fileName = `${tag}-${hash}.${ext}`;
+    const absPath = `${dir}/${fileName}`;
+    if (!(await fs.exists(absPath))) await fs.writeFile(absPath, bytes);
+    const { width, height } = parseImageDimensions(bytes);
+    return { relPath: `data/viewer-img-preview/${fileName}`, width, height, bytes: bytes.length, format };
+  }
+
+  // Convert non-native formats (avif, heic, tiff, ico, bmp, tga, jxl, etc.) to PNG via ffmpeg.
+  const outName = `${tag}-${hash}.png`;
+  const outAbs = `${dir}/${outName}`;
+  if (!(await fs.exists(outAbs))) {
+    const tmpAbs = `${dir}/${tag}-${hash}.src.${rawExt}`;
+    await fs.writeFile(tmpAbs, bytes);
+    const r = await exec("ffmpeg", ["-y", "-loglevel", "error", "-i", tmpAbs, "-frames:v", "1", outAbs], { timeout: 15_000 }).catch(() => null);
+    await fs.unlink(tmpAbs).catch(() => {});
+    if (r?.code !== 0 || !(await fs.exists(outAbs))) {
+      // Fallback for BMP/ICO which GPUI can decode directly when ffmpeg isn't available.
+      if (rawExt === "bmp" || rawExt === "ico") {
+        const fbName = `${tag}-${hash}.${rawExt}`;
+        const fbAbs = `${dir}/${fbName}`;
+        await fs.writeFile(fbAbs, bytes);
+        const { width, height } = parseImageDimensions(bytes);
+        return { relPath: `data/viewer-img-preview/${fbName}`, width, height, bytes: bytes.length, format };
+      }
+      return null;
+    }
+  }
+  const pngBytes = await fs.readFile(outAbs).catch(() => null);
+  const { width, height } = parseImageDimensions(pngBytes);
+  return { relPath: `data/viewer-img-preview/${outName}`, width, height, bytes: bytes.length, format };
+}
 
 function hashSvg(str) {
   let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
@@ -302,14 +439,22 @@ export default class Viewer extends View {
     this.wrap = localStorage.getItem("viewer.wrap") !== "0";
     this.viewportWidth = 0;
 
-    // SVG icon/image preview toggle
-    this.svgPreview = false;
+    // SVG icon/image preview toggle (open .svg files directly in preview unless jumping to a line/search match)
+    this.svgPreview = this.p.kind === "file" && isSvgPath(this.p.path) && typeof this.p.line !== "number" && !this.p.query;
     this.svgData = null;
     this.svgLoading = false;
     this.svgError = null;
     this.svgBg = isLightTheme(theme()) ? "light" : "dark";
     this.svgSize = 128;
     this.svgMode = "auto"; // "auto" | "mono" | "color"
+
+    // Raster image preview (.png, .jpg, .webp, .gif, .bmp, .ico, .avif, .heic, .tiff, ...)
+    this.imgData = null;
+    this.imgLoading = false;
+    this.imgError = null;
+    this.imgBg = isLightTheme(theme()) ? "light" : "dark"; // "dark" | "light" | "gray"
+    this.imgZoom = "fit"; // "fit" | 0.5 | 1 | 2 | 4
+    this.imgStage = { width: 0, height: 0 };
 
     // In-file search (Ctrl+F)
     this.findOpen = false;
@@ -762,12 +907,166 @@ export default class Viewer extends View {
     return parseAnsiLines(r.stdout).lines;
   }
 
+  loadImagePreview(cx) {
+    const p = this.p;
+    if (!p?.root || !isRasterImagePath(p.path)) return;
+    this.imgLoading = true;
+    this.imgError = null;
+    const seq = (this.imgSeq = (this.imgSeq ?? 0) + 1);
+    const fullPath = under(p.root, p.path);
+
+    const readWorktreeBytes = async () => {
+      if (!p.on) return fs.readFile(fullPath).catch(() => null);
+      const r = await exec("sh", ["-c", 'base64 < "$1" | tr -d "\\n"', "sh", fullPath], { cwd: p.root, on: p.on, timeout: 15_000 }).catch(() => null);
+      return r?.code === 0 && r.stdout ? decodeBase64(r.stdout) : null;
+    };
+
+    const readGitBytes = async (spec) => {
+      const r = await exec("sh", ["-c", 'git --no-optional-locks -c core.fsmonitor=false show "$1" 2>/dev/null | base64 | tr -d "\\n"', "sh", spec], { cwd: p.root, on: p.on, timeout: 15_000 }).catch(() => null);
+      return r?.code === 0 && r.stdout ? decodeBase64(r.stdout) : null;
+    };
+
+    cx.spawn(async (cx) => {
+      try {
+        let curBytes = null;
+        let prevBytes = null;
+        if (p.kind === "file") {
+          curBytes = await readWorktreeBytes();
+        } else if (p.kind === "diff") {
+          const oldSpec = `${this.staged ? "HEAD" : ""}:${p.from || p.path}`;
+          const [c, pr] = await Promise.all([
+            this.staged ? readGitBytes(`:${p.path}`) : readWorktreeBytes(),
+            readGitBytes(oldSpec),
+          ]);
+          curBytes = c;
+          prevBytes = pr;
+        }
+        if (this.imgSeq !== seq) return;
+        const [current, previous] = await Promise.all([
+          curBytes ? cacheRasterImage(curBytes, p.path, "cur") : Promise.resolve(null),
+          prevBytes ? cacheRasterImage(prevBytes, p.from || p.path, "prev") : Promise.resolve(null),
+        ]);
+        if (this.imgSeq !== seq) return;
+        if (!current && !previous) {
+          this.imgData = null;
+          this.imgError = "Could not load or decode this image";
+        } else {
+          this.imgData = { current, previous };
+        }
+      } catch (e) {
+        if (this.imgSeq === seq) this.imgError = String(e?.message ?? e);
+      } finally {
+        if (this.imgSeq === seq) {
+          this.imgLoading = false;
+          this.loading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  renderImagePreview(t) {
+    const stageBg = this.imgBg === "dark" ? "#0d1117" : this.imgBg === "light" ? "#ffffff" : "#6e7681";
+    const stageBorder = this.imgBg === "light" ? "#d1d9e0" : "#30363d";
+    const zoom = settings().zoom || 1;
+
+    const pillBtn = (id, label, active, onClick) =>
+      div().id(id).px(8).h(22).flex().items_center().rounded(5).cursor_pointer()
+        .bg(active ? t.selected : t.raised)
+        .border_1().border_color(active ? t.accent : t.border)
+        .hover((s) => s.bg(t.hover))
+        .text_size(11).text_color(active ? t.accent : t.foreground)
+        .on_click((_e, cx2) => onClick(cx2))
+        .child(label);
+
+    const cur = this.imgData?.current ?? null;
+    const prev = this.imgData?.previous ?? null;
+    const primary = cur ?? prev;
+    const sideBySide = Boolean(prev && cur);
+
+    const renderCard = (info, label, keyPrefix) => {
+      const natW = info.width || 256;
+      const natH = info.height || 256;
+      let drawW, drawH;
+      if (this.imgZoom === "fit") {
+        const availW = Math.max(180, (this.imgStage.width || 720) - 88);
+        const availH = Math.max(180, (this.imgStage.height || 520) - 104);
+        const maxW = sideBySide ? Math.max(160, Math.floor((availW - 32) / 2)) : availW;
+        const scale = Math.min(1, maxW / natW, availH / natH);
+        drawW = Math.max(16, Math.round(natW * scale));
+        drawH = Math.max(16, Math.round(natH * scale));
+      } else {
+        drawW = Math.max(16, Math.round(natW * this.imgZoom));
+        drawH = Math.max(16, Math.round(natH * this.imgZoom));
+      }
+
+      return v_flex().id(`${keyPrefix}-card`).flex_none().gap(10).items_center()
+        .when(Boolean(label), (el) => el.child(
+          div().text_size(11.5).font_semibold().text_color(t.muted).child(label)
+        ))
+        .child(
+          div().id(`${keyPrefix}-stage`).p(16).rounded(10)
+            .bg(stageBg).border_1().border_color(stageBorder)
+            .flex().items_center().justify_center()
+            .child(image(info.relPath).w(drawW).h(drawH).flex_none())
+        )
+        .when(sideBySide && info.width > 0, (el) => el.child(
+          div().text_size(10.5).text_color(t.dim).child(`${info.width}×${info.height} · ${formatBytes(info.bytes)}`)
+        ));
+    };
+
+    const metaText = primary
+      ? `${primary.width && primary.height ? `${primary.width}×${primary.height} px · ` : ""}${formatBytes(primary.bytes)} · ${primary.format}`
+      : "";
+
+    return v_flex().id("viewer-img-preview").flex_1().min_h(0).w_full().overflow_hidden().bg(t.background)
+      .child(h_flex().h(36).flex_none().px(14).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+        .child(div().text_size(11).text_color(t.dim).child("Background"))
+        .child(pillBtn("vimg-bg-dark", "Dark", this.imgBg === "dark", (cx2) => { this.imgBg = "dark"; cx2.notify(); }))
+        .child(pillBtn("vimg-bg-light", "Light", this.imgBg === "light", (cx2) => { this.imgBg = "light"; cx2.notify(); }))
+        .child(pillBtn("vimg-bg-gray", "Gray", this.imgBg === "gray", (cx2) => { this.imgBg = "gray"; cx2.notify(); }))
+        .child(div().w(1).h(14).bg(t.border))
+        .child(div().text_size(11).text_color(t.dim).child("Zoom"))
+        .child(pillBtn("vimg-z-fit", "Fit", this.imgZoom === "fit", (cx2) => { this.imgZoom = "fit"; cx2.notify(); }))
+        .child(pillBtn("vimg-z-50", "50%", this.imgZoom === 0.5, (cx2) => { this.imgZoom = 0.5; cx2.notify(); }))
+        .child(pillBtn("vimg-z-100", "100%", this.imgZoom === 1, (cx2) => { this.imgZoom = 1; cx2.notify(); }))
+        .child(pillBtn("vimg-z-200", "200%", this.imgZoom === 2, (cx2) => { this.imgZoom = 2; cx2.notify(); }))
+        .child(pillBtn("vimg-z-400", "400%", this.imgZoom === 4, (cx2) => { this.imgZoom = 4; cx2.notify(); }))
+        .child(div().flex_1())
+        .when(Boolean(metaText), (el) => el.child(div().text_size(11).text_color(t.dim).child(metaText))))
+      .child(
+        v_flex().id("viewer-img-stage").flex_1().min_h(0).w_full().overflow_y_scrollbar()
+          .on_size_change((sz, cx2) => {
+            const w = Math.floor((sz?.width ?? 0) / zoom);
+            const h = Math.floor((sz?.height ?? 0) / zoom);
+            if (w > 0 && h > 0 && (Math.abs(w - this.imgStage.width) >= 4 || Math.abs(h - this.imgStage.height) >= 4)) {
+              this.imgStage = { width: w, height: h };
+              cx2.notify();
+            }
+          })
+          .p(28).items_center().justify_center()
+          .when(this.imgLoading && !primary, (el) => el.child(div().text_color(t.dim).child("Loading image…")))
+          .when(Boolean(this.imgError), (el) => el.child(div().text_color(t.ansi1).child(this.imgError)))
+          .when(Boolean(primary), (el) => el.child(
+            sideBySide
+              ? h_flex().gap(28).flex_wrap().items_start().justify_center()
+                  .child(renderCard(prev, "Before", "vimg-prev"))
+                  .child(renderCard(cur, "After", "vimg-cur"))
+              : renderCard(primary, prev && !cur ? "Deleted" : "", "vimg-cur")
+          ))
+      );
+  }
+
   load(cx) {
     const p = this.p;
     if (!p?.root) return;
     this.loading = true;
     this.error = null;
     const seq = (this.seq = (this.seq ?? 0) + 1);
+    if (p.kind !== "commit" && isRasterImagePath(p.path)) {
+      this.loadImagePreview(cx);
+      return;
+    }
     const batTheme = isLightTheme(theme()) ? "Catppuccin Latte" : "Catppuccin Mocha";
     if (this.svgPreview && isSvgPath(p.path)) this.loadSvgPreview(cx);
 
@@ -1054,8 +1353,9 @@ export default class Viewer extends View {
           .child(headerBtn("v-stage", this.staged ? "Unstage" : "Stage", this.staged ? "Unstage file" : "Stage file", (cx) => this.toggleStage(cx))))
         .when(p.kind !== "commit" && isSvgPath(p.path), (el) => el
           .child(headerBtn("v-svg-preview", "Preview", this.svgPreview ? "Show SVG source" : "Preview SVG icon", (cx) => this.toggleSvgPreview(cx), this.svgPreview)))
-        .child(headerBtn("v-find", "Find", "Find in file (Ctrl+F)", (cx) => this.findOpen ? this.closeFind(cx) : this.openFind(cx), this.findOpen))
-        .child(headerBtn("v-wrap", "Wrap", this.wrap ? "Word wrap ON (Alt+Z to disable)" : "Word wrap OFF (Alt+Z to enable)", (cx) => this.toggleWrap(cx), this.wrap))
+        .when(!(p.kind !== "commit" && isRasterImagePath(p.path)), (el) => el
+          .child(headerBtn("v-find", "Find", "Find in file (Ctrl+F)", (cx) => this.findOpen ? this.closeFind(cx) : this.openFind(cx), this.findOpen))
+          .child(headerBtn("v-wrap", "Wrap", this.wrap ? "Word wrap ON (Alt+Z to disable)" : "Word wrap OFF (Alt+Z to enable)", (cx) => this.toggleWrap(cx), this.wrap)))
         .child(headerBtn("v-reload", "↻", "Reload", (cx) => this.load(cx))))
       // In-file find bar (Ctrl+F)
       .when(this.findOpen, (el) => el.child(
@@ -1082,14 +1382,15 @@ export default class Viewer extends View {
             ))
           ))
       ))
-      // Body: SVG preview, or bat-highlighted virtualized code/diff view, or fallback Editor
+      // Body: raster image preview, SVG preview, bat-highlighted virtualized code/diff view, or fallback Editor
+      .when(p.kind !== "commit" && isRasterImagePath(p.path), (el) => el.child(this.renderImagePreview(t)))
       .when(this.svgPreview && isSvgPath(p.path), (el) => el.child(this.renderSvgPreview(t, cx)))
-      .when(!(this.svgPreview && isSvgPath(p.path)) && !useVirtual, (el) => el.child(
+      .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.svgPreview && isSvgPath(p.path)) && !useVirtual, (el) => el.child(
         this.code
           ? Editor.new(this.code).font_family(font.font_family ?? "JetBrains Mono").text_size(size).flex_1().min_h(0)
           : div().p(16).text_color(t.dim).child(this.error || (this.loading ? "Loading…" : "Empty file"))
       ))
-      .when(!(this.svgPreview && isSvgPath(p.path)) && useVirtual, (el) => el.child(
+      .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.svgPreview && isSvgPath(p.path)) && useVirtual, (el) => el.child(
         this.error
           ? div().p(16).text_color(t.ansi1).child(String(this.error))
           : div().id("viewer-body").flex_1().min_h(0).relative().py(6).font_family(font.font_family ?? "JetBrains Mono").text_size(size)

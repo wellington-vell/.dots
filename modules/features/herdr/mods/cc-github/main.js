@@ -710,7 +710,7 @@ export default class GitHub extends View {
     const showPager = Boolean(entry && state && (totalPages > 1 || loadingPage !== null));
     const draftDiffers = normalizeQuery(this.draft[this.tab]) !== DEFAULT_QUERY || isFiltered;
 
-    return v_flex().id("cc-github").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+    return v_flex().id("cc-github").size_full().min_h(0).overflow_hidden().bg(t.chrome).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
       .on_key_down((ev, cx) => {
         if (!this.inputFocused) return;
