@@ -82,6 +82,7 @@
           ];
           end = [
             "media"
+            "yt_music"
             "tray"
             "notifications"
             "clipboard"
@@ -147,6 +148,15 @@
         hooks.colors_changed = [ "/etc/noctalia/on-colors-changed" ];
 
         widget.media.hide_when_no_media = true;
+        widget.yt_music = {
+          type = "custom_button";
+          glyph = "brand-youtube-filled";
+          tooltip = "YouTube Music (left: toggle, right: play/pause, scroll: next/prev)";
+          command = "umbriel msg scratchpad-toggle ytmusic";
+          right_command = "noctalia msg media toggle";
+          scroll_up_command = "noctalia msg media next";
+          scroll_down_command = "noctalia msg media previous";
+        };
         widget.network.show_label = false;
         widget.input_volume = {
           type = "volume";

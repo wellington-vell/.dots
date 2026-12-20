@@ -28,6 +28,7 @@
       lazydocker
       sbx
       vlc
+      youtube-music
       libreoffice
       toolchains
       agents

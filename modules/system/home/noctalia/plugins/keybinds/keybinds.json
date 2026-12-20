@@ -11,6 +11,7 @@
       { "keys": "SUPER + SHIFT + B", "label": "Open browser", "details": "Launches the host browser." },
       { "keys": "SUPER + SHIFT + N", "label": "Open Neovim", "details": "Opens LazyVim in a new terminal." },
       { "keys": "SUPER + SHIFT + D", "label": "Open lazydocker", "details": "Opens lazydocker in a new terminal." },
+      { "keys": "SUPER + SHIFT + M", "label": "YouTube Music", "details": "Toggles the hidden YouTube Music scratchpad (Chromium app window; plays in the background when hidden)." },
       { "keys": "SUPER + W", "label": "Close window", "details": "Closes the focused window." },
       { "keys": "SUPER + C", "label": "Universal copy", "details": "Sends Ctrl+C, or Ctrl+Insert when a terminal (Ghostty/kitty/alacritty/foot) is focused, so copy never sends SIGINT." },
       { "keys": "SUPER + V", "label": "Universal paste", "details": "Sends Ctrl+V, or Ctrl+Shift+V in terminals (Ghostty's Shift+Insert reads the primary selection, not the clipboard)." },
