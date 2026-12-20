@@ -31,7 +31,12 @@
       '';
     in
     {
-      virtualisation.docker.enable = true;
+      virtualisation.docker = {
+        enable = true;
+        # Socket-activate dockerd on demand (docker.socket) instead of blocking
+        # boot and pulling in network-online.target.
+        enableOnBoot = false;
+      };
       users.users.well.extraGroups = [ "docker" ];
 
       environment.systemPackages = [

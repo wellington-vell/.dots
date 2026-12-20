@@ -1,9 +1,15 @@
 {
   flake.modules.nixos.base =
-    { lib, pkgs, ... }:
+    {
+      config,
+      lib,
+      pkgs,
+      ...
+    }:
     let
       # Literal store path — package values get rewritten to /run/current-system/sw/bin/bash.
       storeBash = "${pkgs.bashInteractive}/bin/bash";
+      normalUsers = lib.attrNames (lib.filterAttrs (_: u: u.isNormalUser) config.users.users);
     in
     {
       # Store-path shell so Cursor's agent sandbox can exec $SHELL. The sandbox
@@ -21,11 +27,12 @@
       ];
 
       # mutableUsers=true does not rewrite an existing account's shell on switch.
+      # Limit to normal users so nixbld1..32 keep nologin and don't churn in initrd.
       system.activationScripts.storePathShell = lib.stringAfter [ "users" ] ''
         store_bash=${lib.escapeShellArg storeBash}
-        for user in $(${pkgs.gawk}/bin/awk -F: '$3 >= 1000 && $3 < 65534 { print $1 }' /etc/passwd); do
+        for user in ${lib.escapeShellArgs normalUsers}; do
           current=$(${pkgs.getent}/bin/getent passwd "$user" | ${pkgs.coreutils}/bin/cut -d: -f7)
-          if [ "$current" != "$store_bash" ]; then
+          if [ -n "$current" ] && [ "$current" != "$store_bash" ]; then
             echo "setting shell for $user -> $store_bash"
             ${pkgs.shadow}/bin/usermod -s "$store_bash" "$user" || true
           fi

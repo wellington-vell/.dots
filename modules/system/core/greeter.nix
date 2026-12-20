@@ -34,6 +34,10 @@
         "vt.global_cursor_default=0"
       ];
 
+      # Start greetd immediately instead of waiting up to 5s+ for Type=idle
+      # (boot output on tty1 is already silenced above and redirected via systemd-cat).
+      systemd.services.greetd.serviceConfig.Type = lib.mkForce "simple";
+
       # Same command the noctalia-greeter module sets (mkDefault), but with
       # the greeter's stdout/stderr going to the journal instead of tty1.
       services.greetd.settings.default_session.command =
