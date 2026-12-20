@@ -5,7 +5,7 @@
     # LG 1920x1080 primary, Samsung 1366x768 to the right
     host.monitors = [
       {
-        output = "HDMI-A-2";
+        output = "HDMI-A-1";
         mode = "1920x1080";
         position = "0x0";
         primary = true;
@@ -18,7 +18,7 @@
         ];
       }
       {
-        output = "DVI-D-2";
+        output = "DVI-D-1";
         mode = "1366x768";
         position = "1920x0";
         defaultWorkspace = 5;
