@@ -104,6 +104,14 @@
           default.path = "/etc/noctalia/wallpapers/nix-wallpaper-moonscape.png";
         };
 
+        # Skip the 1.5s exit transition (which wipes to black while
+        # ext-session-lock-v1 is still held) so unlock reveals the desktop
+        # immediately without a black flash.
+        lockscreen = {
+          transition = [ ];
+          transition_duration = 0.0;
+        };
+
         # Feeds Weather, Night Light, and Theme auto (not host.timeZone —
         # clocks already follow the system TZ from host.timeZone).
         location.auto_locate = true;
