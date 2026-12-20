@@ -9,9 +9,33 @@
     let
       umbrielEnabled = config.programs.umbriel.enable or false;
 
+      ublockOriginLite = pkgs.fetchzip {
+        url = "https://github.com/uBlockOrigin/uBOL-home/releases/download/2026.1218.1630/uBOLite_2026.1218.1630.chromium.zip";
+        stripRoot = false;
+        hash = "sha256-o4IyaZFdBrRU7/0AopcrHWPk7ph5PrqFeFgNxFX41M8=";
+      };
+
+      # Isolated Chromium profile with only uBlock Origin Lite loaded (disables
+      # system ExtensionInstallForcelist dev extensions and regular profile add-ons).
+      ytMusicLaunch = pkgs.writeShellApplication {
+        name = "yt-music-launch";
+        runtimeInputs = [ pkgs.chromium ];
+        text = ''
+          profile="''${XDG_DATA_HOME:-$HOME/.local/share}/yt-music-chromium"
+          mkdir -p "$profile"
+          exec chromium \
+            --user-data-dir="$profile" \
+            --disable-extensions-except=${ublockOriginLite} \
+            --load-extension=${ublockOriginLite} \
+            --app=https://music.youtube.com
+        '';
+      };
+
       ytMusicCtl = pkgs.writeShellApplication {
         name = "yt-music-ctl";
         runtimeInputs = [
+          config.programs.umbriel.package
+          pkgs.jq
           pkgs.systemd
           pkgs.gawk
         ];
@@ -26,8 +50,14 @@
               ;;
           esac
 
-          player="$(busctl --user list --no-legend \
-            | awk '$1 ~ /^org\.mpris\.MediaPlayer2\.chromium\./ { print $1; exit }')"
+          pid="$(umbriel windows --json 2>/dev/null \
+            | jq -r 'first(.[] | select(.scratchpad == "ytmusic") | .pid) // empty')" || pid=""
+          if [ -n "$pid" ]; then
+            player="org.mpris.MediaPlayer2.chromium.instance''${pid}"
+          else
+            player="$(busctl --user list --no-legend \
+              | awk '$1 ~ /^org\.mpris\.MediaPlayer2\.chromium\./ { print $1; exit }')"
+          fi
           [ -n "$player" ] || exit 0
 
           exec busctl --user call "$player" \
@@ -53,6 +83,7 @@
     lib.mkIf umbrielEnabled {
       environment.systemPackages = [
         desktopItem
+        ytMusicLaunch
         ytMusicCtl
       ];
 
@@ -60,7 +91,7 @@
         scratchpad = [
           {
             name = "ytmusic";
-            spawn_when_empty = "${lib.getExe pkgs.chromium} --app=https://music.youtube.com";
+            spawn_when_empty = lib.getExe ytMusicLaunch;
             capture_launches = false;
             hide_when_empty = true;
             proportional_size = true;
