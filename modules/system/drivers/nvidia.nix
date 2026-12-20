@@ -1,6 +1,11 @@
 {
   flake.modules.nixos.nvidia =
-    { config, lib, ... }:
+    {
+      config,
+      lib,
+      pkgs,
+      ...
+    }:
     {
       boot.kernelParams = [ "nvidia-drm.fbdev=1" ];
       # Skip probing unused Turing VirtualLink USB-C I2C controller (avoids ~1.3s -110 timeout).
@@ -8,6 +13,25 @@
         "i2c_nvidia_gpu"
         "ucsi_ccg"
       ];
+
+      # NixOS adds nvidia_uvm to boot.kernelModules when open=true, which stalls
+      # systemd-modules-load.service (~3s) and blocks sysinit.target. Keep it out
+      # of early modules-load and load it asynchronously after nvidia-drm is up.
+      environment.etc."modules-load.d/nixos.conf".source = lib.mkForce (
+        pkgs.writeText "nixos.conf" (
+          lib.concatStringsSep "\n" (lib.remove "nvidia_uvm" config.boot.kernelModules) + "\n"
+        )
+      );
+      systemd.services.nvidia-uvm-load = {
+        description = "Load NVIDIA UVM module asynchronously";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "dev-dri-nvidiacard.device" ];
+        wants = [ "dev-dri-nvidiacard.device" ];
+        serviceConfig = {
+          Type = "simple";
+          ExecStart = "${pkgs.kmod}/bin/modprobe -q nvidia_uvm";
+        };
+      };
 
       # Expose NVIDIA DRM card readiness to systemd so Type=simple greetd
       # launches right when nvidia-drm is ready without racing simpledrm/iGPU.
