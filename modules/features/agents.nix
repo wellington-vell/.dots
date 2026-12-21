@@ -68,10 +68,10 @@
       # https://downloads.claude.ai/claude-code-releases/<ver>/manifest.zst.json
       claudeCode = unstable.claude-code.override {
         manifest = {
-          version = "2.1.348";
+          version = "2.1.354";
           platforms.linux-x64 = {
             binary = "claude.zst";
-            checksum = "c6fed7cb54db2fa631dda18c49fafbbc0bac80aaec97393d909357e9879c03f9";
+            checksum = "0c55b4b22dc71e21a9083c3850a413c9659d820ef7fd56dd3faaacd463317b3b";
           };
         };
       };
