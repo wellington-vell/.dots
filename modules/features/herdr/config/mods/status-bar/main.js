@@ -99,9 +99,11 @@ export default class CcStatus extends View {
     this.roots = {};
     this.slugs = {};
     this.busy = false;
+    this.ghGen = 0;
     this.refreshQueued = false;
     this.lastRun = 0;
     this.reviewsAt = 0;
+    this.reviewsLoaded = false;
     this.error = null;
     this.reading = new Set();
     this.linearBusy = false;
@@ -464,7 +466,7 @@ export default class CcStatus extends View {
   async repoOf(cwd) {
     if (!cwd) return null;
     if (!(cwd in this.roots)) {
-      const r = await exec("git", ["--no-optional-locks", "rev-parse", "--show-toplevel"], { cwd }).catch(() => null);
+      const r = await exec("git", ["--no-optional-locks", "rev-parse", "--show-toplevel"], { cwd, timeout: 8_000 }).catch(() => null);
       this.roots[cwd] = r?.code === 0 ? r.stdout.trim() : null;
     }
     return this.roots[cwd];
@@ -472,7 +474,7 @@ export default class CcStatus extends View {
 
   async slugOf(repo) {
     if (!(repo in this.slugs)) {
-      const r = await exec("git", ["--no-optional-locks", "remote", "get-url", "origin"], { cwd: repo }).catch(() => null);
+      const r = await exec("git", ["--no-optional-locks", "remote", "get-url", "origin"], { cwd: repo, timeout: 8_000 }).catch(() => null);
       let slug = r?.code === 0 ? parseGithubSlug(r.stdout) : null;
       if (!slug) {
         const rv = await exec("gh", ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], { cwd: repo, timeout: 15_000 }).catch(() => null);
@@ -513,17 +515,19 @@ export default class CcStatus extends View {
   }
 
   refresh(cx, forceReviews) {
-    if (this.busy) {
+    if (this.busy && Date.now() - this.lastRun < 90_000) {
       if (forceReviews) this.refreshQueued = true;
       return;
     }
     this.busy = true;
+    const gen = ++this.ghGen;
     this.lastRun = Date.now();
     cx.spawn(async (cx) => {
       const prev = shared("hub.github") ?? {};
       setShared("hub.github", { ...prev, running: true });
       try {
         const { spaceRepos, targets } = await this.repoTargets();
+        if (gen !== this.ghGen) return;
         const repos = {};
         const allPrs = [];
 
@@ -611,23 +615,52 @@ export default class CcStatus extends View {
           const scope = this.settings.github.reviews === "all" ? "--review-requested=@me" : "user-review-requested:@me";
           const r = await exec("gh", ["search", "prs", scope, "--state=open", "--json", "number,title,url,repository,author", "--limit", "20"], { timeout: 20_000 });
           if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0] || "gh search failed");
-          reviews = JSON.parse(r.stdout || "[]").map((x) => ({ number: x.number, title: x.title, url: x.url, repo: x.repository?.nameWithOwner ?? "", author: x.author?.login ?? "" }));
+          const repoBySlug = new Map(Object.values(repos).filter((x) => x.name).map((x) => [x.name.toLowerCase(), x.repo]));
+          reviews = JSON.parse(r.stdout || "[]").map((x) => {
+            const slug = x.repository?.nameWithOwner ?? "";
+            return {
+              number: x.number,
+              title: x.title,
+              url: x.url,
+              repo: slug,
+              repoPath: repoBySlug.get(slug.toLowerCase()) ?? null,
+              author: x.author?.login ?? "",
+            };
+          });
+          const prevUrls = new Set((prev.reviews ?? []).map((x) => x.url));
+          if (this.reviewsLoaded) {
+            for (const rev of reviews) {
+              if (rev.url && !prevUrls.has(rev.url)) {
+                notify({
+                  title: `Review requested · #${rev.number}`,
+                  body: `${rev.repo} · ${rev.title}`,
+                  level: "info",
+                  timeout: 6000,
+                });
+              }
+            }
+          }
+          this.reviewsLoaded = true;
           this.reviewsAt = Date.now();
         }
+        if (gen !== this.ghGen) return;
         const next = { repos, spaceRepos, prs: allPrs, reviews, at: Date.now(), running: false, error: null };
         setShared("hub.github", next);
         this.error = null;
       } catch (e) {
+        if (gen !== this.ghGen) return;
         const error = String(e?.message ?? e).slice(0, 120);
         this.error = error;
         setShared("hub.github", { ...(shared("hub.github") ?? {}), running: false, error });
       } finally {
-        this.busy = false;
-        if (this.refreshQueued) {
-          this.refreshQueued = false;
-          cx.timer.after(0, (cx2) => this.refresh(cx2, true));
+        if (gen === this.ghGen) {
+          this.busy = false;
+          if (this.refreshQueued) {
+            this.refreshQueued = false;
+            cx.timer.after(0, (cx2) => this.refresh(cx2, true));
+          }
+          cx.notify();
         }
-        cx.notify();
       }
     });
   }
