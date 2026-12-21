@@ -1,0 +1,130 @@
+name: Update pinned tools
+
+on:
+  schedule:
+    # Daily at 11:00 UTC (08:00 America/Sao_Paulo)
+    - cron: "0 11 * * *"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Which pinned packages to check"
+        type: choice
+        default: all
+        options:
+          - all
+          - agents
+          - claude-code
+          - antigravity-cli
+          - grok-build
+          - herdr
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-pins
+  cancel-in-progress: true
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    env:
+      BRANCH: chore/update-pins
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream releases
+        run: |
+          python3 .github/scripts/update-pins.py \
+            --only "${{ inputs.target || 'all' }}" \
+            --summary-json /tmp/pin-summary.json
+
+      - name: Prepare commit and pull request metadata
+        id: meta
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "All checked pins are already up to date." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          data = json.loads(Path("/tmp/pin-summary.json").read_text())
+          changes = data.get("changes", [])
+          errors = data.get("errors", [])
+
+          if len(changes) == 1:
+              c = changes[0]
+              title = f"chore: bump {c['name']} to {c['new']}"
+          else:
+              names = ", ".join(c["name"] for c in changes)
+              title = f"chore: bump {names}"
+
+          lines = [
+              "Automated bump of pinned upstream tool releases.",
+              "",
+              "| Package | Current | Latest | File |",
+              "| --- | --- | --- | --- |",
+          ]
+          for c in changes:
+              lines.append(f"| `{c['name']}` | `{c['old']}` | `{c['new']}` | `{c['file']}` |")
+
+          notes = [c for c in changes if c.get("notes")]
+          if notes:
+              lines += ["", "### Release notes"]
+              for c in notes:
+                  lines.append(f"- **{c['name']} {c['new']}**: {c['notes']}")
+
+          if errors:
+              lines += ["", "### Warnings"]
+              for e in errors:
+                  lines.append(f"- `{e['name']}`: {e['error']}")
+
+          lines += [
+              "",
+              "After merging, pull and run:",
+              "```console",
+              "sudo nixos-rebuild switch --flake .#alpha",
+              "```",
+          ]
+
+          body = "\n".join(lines) + "\n"
+          Path("/tmp/pr-title.txt").write_text(title)
+          Path("/tmp/pr-body.md").write_text(body)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write(body)
+          PY
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push branch and open or update PR
+        if: steps.meta.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+          git add modules/features/agents.nix modules/features/herdr/default.nix
+          title="$(cat /tmp/pr-title.txt)"
+          git commit -m "$title"
+          git push --force-with-lease origin "$BRANCH" || git push --force origin "$BRANCH"
+
+          existing="$(gh pr list --head "$BRANCH" --base "${{ github.event.repository.default_branch }}" --state open --json number --jq '.[0].number // ""')"
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --title "$title" --body-file /tmp/pr-body.md
+            echo "Updated PR #$existing"
+          else
+            gh pr create \
+              --base "${{ github.event.repository.default_branch }}" \
+              --head "$BRANCH" \
+              --title "$title" \
+              --body-file /tmp/pr-body.md
+          fi
