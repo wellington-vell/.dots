@@ -13,6 +13,7 @@
       d = "docker";
       f = "fastfetch";
       g = "git";
+      gk = "grok";
       t = "tmux attach || tmux new -s Work";
 
       # Git

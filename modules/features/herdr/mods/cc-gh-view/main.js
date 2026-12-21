@@ -7,7 +7,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, exec, theme, settings, props, checking, openOverlay, nextCommand, setShared } from "herdr";
+import { spaces, panes, exec, run, knownAgents, theme, settings, props, checking, openOverlay, closeOverlay, nextCommand, shared, setShared } from "herdr";
 import { parseRichBody, fetchMedia, fetchAvatar, prepareVideoClip } from "./media.js";
 import { renderMarkdownBlocks, renderInlineText, prewarmBlocks, estimateBlocksHeight } from "./markdown.js";
 import { highlightCode, highlightKey, getCachedHighlight } from "./highlight.js";
@@ -30,6 +30,7 @@ const ICON = {
   check: "mods/cc-gh-view/icons/check.svg",
   smiley: "mods/cc-gh-view/icons/smiley.svg",
   discussion: "mods/cc-gh-view/icons/comment-discussion.svg",
+  file: "mods/cc-gh-view/icons/file.svg",
   fileDiff: "mods/cc-gh-view/icons/file-diff.svg",
   external: "mods/cc-gh-view/icons/link-external.svg",
   commit: "mods/cc-gh-view/icons/git-commit.svg",
@@ -118,6 +119,7 @@ const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
       mergeStateStatus
       canBeRebased
       viewerCanUpdateBranch
+      baseRef { target { oid } }
       headRefOid
       isCrossRepository
       merged
@@ -163,6 +165,7 @@ const PR_MERGE_STATE_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
       mergeStateStatus
       canBeRebased
       viewerCanUpdateBranch
+      baseRef { target { oid } }
       headRefOid
     }
   }
@@ -225,6 +228,12 @@ export default class GhView extends View {
       this.lightbox.init(this.p, cx);
       return;
     }
+    if (this.p?.role === "conflict-agent-menu") {
+      this.lightbox = null;
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      return;
+    }
     this.lightbox = null;
     this.handle = cx.focus_handle();
     this.convScroll = ScrollHandle.new();
@@ -241,6 +250,7 @@ export default class GhView extends View {
     this.commits = [];
     this.commitsTotalCount = 0;
     this.expandedCommits = new Set();
+    this.expandedCommitGroups = new Set();
     this.mergeMethod = "merge";
     this.showMergeMenu = false;
     this.mergeConfirming = false;
@@ -250,6 +260,14 @@ export default class GhView extends View {
     this.updatingBranch = false;
     this.markingReady = false;
     this.mergeError = null;
+    this.conflictAgentKey = (() => {
+      try { return localStorage.getItem("conflictAgent") || "claude"; } catch { return "claude"; }
+    })();
+    const initMachine = spaces().find((s) => s.active)?.machine ?? null;
+    this.knownAgentsList = (shared("new-menu.agents")?.[initMachine ?? ""] ?? []).filter((a) => a?.installed && a?.run?.length);
+    this.conflictFiles = null;
+    this.conflictFilesLoading = false;
+    this.showAllConflictFiles = false;
     this.bodyParsed = { blocks: [], mediaList: [], htmlLinks: new Map() };
     this.timeline = [];
     this.media = new Map();       // url -> { status: "loading"|"ready"|"error", data?, error? }
@@ -298,6 +316,14 @@ export default class GhView extends View {
       for (;;) {
         const c = await nextCommand();
         if (c === "focus") this.handle.focus();
+      }
+    });
+    cx.spawn(async (cx) => {
+      const machine = spaces().find((s) => s.active)?.machine ?? null;
+      const list = await knownAgents({ on: machine }).catch(() => null);
+      if (Array.isArray(list)) {
+        this.knownAgentsList = list.filter((a) => a?.installed && a?.run?.length);
+        cx.notify();
       }
     });
     this.load(cx);
@@ -421,6 +447,10 @@ export default class GhView extends View {
     this.error = null;
     this.mergeConfirming = false;
     this.showMergeMenu = false;
+    this.expandedCommitGroups.clear();
+    this.conflictFiles = null;
+    this.conflictFilesLoading = false;
+    this.showAllConflictFiles = false;
     this.mergeError = null;
     const seq = (this.seq = (this.seq ?? 0) + 1);
     const [owner, repo] = p.repoName.split("/");
@@ -481,6 +511,7 @@ export default class GhView extends View {
                 mergeStateStatus: String(prNode.mergeStateStatus || pr?.mergeStateStatus || "UNKNOWN").toUpperCase(),
                 canBeRebased: Boolean(prNode.canBeRebased),
                 viewerCanUpdateBranch: Boolean(prNode.viewerCanUpdateBranch),
+                baseRefTipOid: prNode.baseRef?.target?.oid || "",
                 headRefOid: prNode.headRefOid || "",
                 isCrossRepository: Boolean(prNode.isCrossRepository),
                 merged: Boolean(prNode.merged),
@@ -816,8 +847,11 @@ export default class GhView extends View {
 
         // If GitHub hasn't finished computing mergeability yet, poll briefly in background.
         const prStateUpper = String(pr?.state || (issue.state || "open")).toUpperCase();
+        const loadedConflicts = prMeta?.mergeable === "CONFLICTING" || prMeta?.mergeStateStatus === "DIRTY";
         if (isPr && prStateUpper === "OPEN" && prMeta?.mergeable === "UNKNOWN") {
           this.pollMergeability(seq, owner, repo, p.number, cx);
+        } else if (isPr && prStateUpper === "OPEN" && loadedConflicts) {
+          this.loadConflictFiles(seq, cx);
         }
 
         // Render Mermaid diagrams asynchronously in background.
@@ -912,6 +946,7 @@ export default class GhView extends View {
                 mergeStateStatus: String(prNode.mergeStateStatus || "UNKNOWN").toUpperCase(),
                 canBeRebased: Boolean(prNode.canBeRebased),
                 viewerCanUpdateBranch: Boolean(prNode.viewerCanUpdateBranch),
+                baseRefTipOid: prNode.baseRef?.target?.oid || this.prMeta?.baseRefTipOid || "",
                 headRefOid: prNode.headRefOid || this.prMeta?.headRefOid || "",
               };
               if (this.pr) {
@@ -919,6 +954,10 @@ export default class GhView extends View {
                 this.pr.mergeStateStatus = this.prMeta.mergeStateStatus;
               }
               cx.notify();
+              if (this.prMeta.mergeable === "CONFLICTING" || this.prMeta.mergeStateStatus === "DIRTY") {
+                this.loadConflictFiles(seq, cx);
+                return;
+              }
               if (this.prMeta.mergeable !== "UNKNOWN") return;
             }
           } catch {}
@@ -1062,6 +1101,286 @@ export default class GhView extends View {
       setShared("cc.github.request", Date.now());
       this.load(cx);
     });
+  }
+
+  getConflictAgents() {
+    if (this.knownAgentsList?.length) return this.knownAgentsList;
+    return [{
+      key: "claude",
+      name: "Claude Code",
+      icon: "icons/claude.svg",
+      tint: false,
+      run: ["claude"],
+      installed: true,
+    }];
+  }
+
+  getSelectedConflictAgent() {
+    const list = this.getConflictAgents();
+    const pref = shared("cc.ghView.conflictAgent") || this.conflictAgentKey;
+    return list.find((a) => a.key === pref)
+      ?? list.find((a) => a.key === "claude")
+      ?? list[0];
+  }
+
+  resolveRepoFolder(space) {
+    if (this.p?.repo) return this.p.repo;
+    const gh = shared("cc.github");
+    const slug = String(this.p?.repoName || "").toLowerCase();
+    if (slug && gh?.repos) {
+      for (const entry of Object.values(gh.repos)) {
+        if (String(entry?.name || "").toLowerCase() === slug && entry.repo) {
+          return entry.repo;
+        }
+      }
+    }
+    const mapped = space?.id ? gh?.spaceRepos?.[space.id] : null;
+    if (mapped) return mapped;
+    const tabIds = new Set((space?.tabs ?? []).map((t) => t.id));
+    const paneCwd = panes().find((pn) => tabIds.has(pn.tab) && pn.cwd)?.cwd;
+    return paneCwd || space?.folder || undefined;
+  }
+
+  loadConflictFiles(seq, cx) {
+    const space = spaces().find((s) => s.active);
+    const repoDir = this.resolveRepoFolder(space);
+    const baseRef = this.pr?.baseRefName || "main";
+    const headRef = this.pr?.headRefName || "";
+    const baseOid = this.prMeta?.baseRefTipOid || "";
+    const headOid = this.prMeta?.headRefOid || "";
+    const num = this.p?.number;
+    if (!repoDir || !num) return;
+
+    this.conflictFilesLoading = true;
+    this.conflictFiles = null;
+    cx.notify();
+
+    const git = (args, timeout = 20_000) =>
+      exec("git", ["-C", repoDir, ...args], { timeout }).catch(() => null);
+    const hasCommit = async (ref) => {
+      if (!ref) return false;
+      const r = await git(["cat-file", "-e", `${ref}^{commit}`], 5_000);
+      return r?.code === 0;
+    };
+
+    cx.spawn(async (cx) => {
+      try {
+        const isRepo = await git(["rev-parse", "--git-dir"], 5_000);
+        if (this.seq !== seq || !isRepo || isRepo.code !== 0) return;
+
+        let left = baseOid;
+        let right = headOid;
+
+        if (left && right) {
+          const [hasLeft, hasRight] = await Promise.all([hasCommit(left), hasCommit(right)]);
+          if (this.seq !== seq) return;
+          if (!hasLeft || !hasRight) {
+            await git(["fetch", "--no-tags", "--quiet", "origin", `refs/heads/${baseRef}`, `refs/pull/${num}/head`], 30_000);
+            if (this.seq !== seq) return;
+          }
+        }
+
+        const [leftOk, rightOk] = await Promise.all([hasCommit(left), hasCommit(right)]);
+        if (this.seq !== seq) return;
+
+        if (!leftOk || !rightOk) {
+          const fbLeft = `origin/${baseRef}`;
+          const fbRight = headRef ? `origin/${headRef}` : "";
+          const [fbLeftOk, fbRightOk] = await Promise.all([hasCommit(fbLeft), hasCommit(fbRight)]);
+          if (this.seq !== seq) return;
+          if (!fbLeftOk || !fbRightOk) return;
+          left = fbLeft;
+          right = fbRight;
+        }
+
+        const mt = await git([
+          "-c", "core.quotePath=false",
+          "merge-tree", "--write-tree", "--name-only", "--no-messages",
+          left, right,
+        ], 20_000);
+        if (this.seq !== seq || !mt) return;
+        if (mt.code === 1) {
+          const lines = String(mt.stdout || "").split("\n").map((l) => l.trim()).filter(Boolean);
+          this.conflictFiles = [...new Set(lines.slice(1))];
+        } else if (mt.code === 0) {
+          this.conflictFiles = [];
+        }
+      } finally {
+        if (this.seq === seq) {
+          this.conflictFilesLoading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  buildConflictLaunchSpec() {
+    const space = spaces().find((s) => s.active);
+    const folder = this.resolveRepoFolder(space);
+    const num = this.p?.number;
+    const repoName = this.p?.repoName || "";
+    const headRef = this.pr?.headRefName || "";
+    const baseRef = this.pr?.baseRefName || "main";
+    const prTitle = this.issue?.title || this.p?.title || "";
+    const prUrl = this.issue?.html_url || this.p?.url || (repoName ? `https://github.com/${repoName}/pull/${num}` : "");
+    const isCrossRepo = Boolean(this.prMeta?.isCrossRepository);
+    const conflictList = this.conflictFiles?.length
+      ? `Conflicting file${this.conflictFiles.length === 1 ? "" : "s"}: ${this.conflictFiles.join(", ")}.`
+      : null;
+
+    const task = [
+      `Resolve the merge conflicts on PR #${num}${repoName ? ` in ${repoName}` : ""}${prTitle ? ` ("${prTitle}")` : ""}${prUrl ? ` (${prUrl})` : ""}.`,
+      headRef
+        ? `Head branch: ${headRef}, base branch: ${baseRef}${isCrossRepo ? " (cross-repo PR)" : ""}.`
+        : `Base branch: ${baseRef}.`,
+      conflictList,
+      `Check git status and the current branch first; if the working tree has uncommitted changes or another branch is active, use a temporary git worktree (and clean it up afterward) so existing work is not disturbed.`,
+      isCrossRepo
+        ? `Fetch origin/${baseRef}, check out PR #${num} via gh pr checkout ${num}, and merge origin/${baseRef} into it.`
+        : `Fetch origin/${baseRef} and origin/${headRef}, check out ${headRef} up to date with origin/${headRef}, and merge origin/${baseRef} into ${headRef}.`,
+      `Inspect both sides of every conflict carefully to preserve intent, resolve all conflicts cleanly, run relevant checks/tests for the affected files, commit the merge resolution, and push to update the PR (ask before any force-push or destructive git action).`,
+    ].filter(Boolean).join(" ");
+
+    return { space: space?.id, name: `resolve #${num}`, folder, task };
+  }
+
+  resolveConflictsWithAgent(agent, cx) {
+    if (!this.pr || !this.p?.number) return;
+    const chosen = agent ?? this.getSelectedConflictAgent();
+    if (!chosen?.run?.length) return;
+    this.conflictAgentKey = chosen.key;
+    try { localStorage.setItem("conflictAgent", chosen.key); } catch {}
+    setShared("cc.ghView.conflictAgent", chosen.key);
+
+    const launch = this.buildConflictLaunchSpec();
+    run("tab.new", {
+      space: launch.space,
+      name: launch.name,
+      folder: launch.folder,
+      argv: chosen.run,
+      task: launch.task,
+    });
+    cx.notify();
+  }
+
+  openConflictAgentMenu() {
+    if (!this.pr || !this.p?.number) return;
+    const conflictAgents = this.getConflictAgents();
+    if (conflictAgents.length <= 1) return;
+    const chosen = this.getSelectedConflictAgent();
+    const launch = this.buildConflictLaunchSpec();
+    const height = Math.min(360, 40 + conflictAgents.length * 31);
+    openOverlay({
+      mod: "cc-gh-view",
+      kind: "popup",
+      at: "pointer",
+      width: 230,
+      height,
+      props: {
+        role: "conflict-agent-menu",
+        agents: conflictAgents.map((a) => ({
+          key: a.key,
+          name: a.name,
+          icon: a.icon,
+          tint: Boolean(a.tint),
+          run: a.run,
+        })),
+        selectedKey: chosen?.key || "",
+        launch,
+      },
+    });
+  }
+
+  renderResolveConflictButton(idPrefix, gh, cx, compact = false) {
+    const conflictAgents = this.getConflictAgents();
+    const chosenAgent = this.getSelectedConflictAgent();
+    if (!chosenAgent) return null;
+    const h = compact ? 26 : 30;
+    const px = compact ? 9 : 11;
+    const iconSz = compact ? 13 : 14;
+    const textSz = compact ? 12 : 12.5;
+    const ddW = compact ? 24 : 26;
+    const filesHint = this.conflictFiles?.length
+      ? ` (${this.conflictFiles.slice(0, 3).join(", ")}${this.conflictFiles.length > 3 ? ` +${this.conflictFiles.length - 3}` : ""})`
+      : "";
+    const agentIcon = (a, sz) => !a?.icon ? null
+      : a.tint
+        ? svg(a.icon).size(sz).flex_none().text_color(gh.fg)
+        : image(a.icon).size(sz).flex_none();
+
+    return h_flex().flex_none().rounded(6).overflow_hidden().border_1().border_color(gh.border)
+      .child(h_flex().id(`${idPrefix}-resolve`).px(px).h(h).gap(6).items_center()
+        .bg(gh.raised).cursor_pointer().hover((s) => s.bg(gh.hover))
+        .tooltip(`Open ${chosenAgent.name} to resolve conflicts on #${this.p?.number ?? ""}${filesHint}`)
+        .on_click((_e, cx2) => this.resolveConflictsWithAgent(chosenAgent, cx2))
+        .when(Boolean(chosenAgent.icon), (ic) => ic.child(agentIcon(chosenAgent, iconSz)))
+        .child(div().text_size(textSz).font_semibold().text_color(gh.fgStrong).child(`Resolve with ${chosenAgent.name}`)))
+      .when(conflictAgents.length > 1, (sp) => sp.child(
+        div().id(`${idPrefix}-resolve-dd`).w(ddW).h(h).flex().items_center().justify_center()
+          .border_l(1).border_color(gh.border).bg(gh.raised)
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .tooltip("Choose agent to resolve conflicts")
+          .on_click(() => this.openConflictAgentMenu())
+          .child(svg(ICON.chevronDown).size(13).text_color(gh.fgMuted))
+      ));
+  }
+
+  renderConflictAgentPopup() {
+    const t = theme();
+    const list = Array.isArray(this.p?.agents) ? this.p.agents : [];
+    const selectedKey = this.p?.selectedKey || "";
+    const launch = this.p?.launch || null;
+    const agentIcon = (a, sz = 14) => !a?.icon ? null
+      : a.tint
+        ? svg(a.icon).size(sz).flex_none().text_color(t.foreground)
+        : image(a.icon).size(sz).flex_none();
+
+    return v_flex()
+      .id("ghv-conflict-agent-popup")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          closeOverlay(this.p?.overlay ?? props()?.overlay);
+          cx.stop_propagation();
+        }
+      })
+      .size_full()
+      .p(5)
+      .bg(t.popover ?? t.chrome)
+      .text_size(12.8)
+      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("Resolve conflicts with…"))
+      .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar()
+        .children(list.map((a) => {
+          const selected = a.key === selectedKey;
+          return h_flex()
+            .id(`ghv-cap-${a.key}`)
+            .h(31)
+            .px(8)
+            .gap(9)
+            .rounded(7)
+            .items_center()
+            .flex_none()
+            .cursor_pointer()
+            .text_color(t.foreground)
+            .hover((s) => s.bg(t.hover))
+            .on_click(() => {
+              try { localStorage.setItem("conflictAgent", a.key); } catch {}
+              setShared("cc.ghView.conflictAgent", a.key);
+              closeOverlay(this.p?.overlay ?? props()?.overlay);
+              if (launch && a.run?.length) {
+                run("tab.new", {
+                  space: launch.space,
+                  name: launch.name,
+                  folder: launch.folder,
+                  argv: a.run,
+                  task: launch.task,
+                });
+              }
+            })
+            .when(Boolean(a.icon), (ic) => ic.child(agentIcon(a, 14)))
+            .child(div().flex_1().min_w(0).truncate().child(a.name))
+            .when(selected, (el) => el.child(svg(ICON.check).size(13).flex_none().text_color(t.foreground)));
+        })));
   }
 
   startVideoClip(url, data, seq, cx, autoPlay = true) {
@@ -1777,10 +2096,17 @@ export default class GhView extends View {
     const railPad = showAvatars ? 64 : 24;
     const iconColPad = showAvatars ? 51 : 11;
     const commitIconPad = showAvatars ? 57 : 17;
+    const groupExpanded = this.expandedCommitGroups.has(group.id);
+    const toggleGroup = (cx2) => {
+      if (this.expandedCommitGroups.has(group.id)) this.expandedCommitGroups.delete(group.id);
+      else this.expandedCommitGroups.add(group.id);
+      cx2.notify();
+    };
 
     return v_flex().id(group.id).flex_none().w_full()
-      // Header row aligned with vertical timeline rail
-      .child(h_flex().w_full().pl(iconColPad).pr(4).py(4).gap(10).items_center()
+      // Header row aligned with vertical timeline rail (click to expand/collapse)
+      .child(h_flex().id(`${group.id}-hdr`).w_full().pl(iconColPad).pr(4).py(4).gap(10).items_center().cursor_pointer()
+        .on_click((_e, cx2) => toggleGroup(cx2))
         .child(div().flex_none().size(28).rounded(14).bg(gh.raised).border_1().border_color(gh.borderMuted)
           .flex().items_center().justify_center()
           .child(svg(ICON.repoPush).size(14).text_color(gh.fgMuted)))
@@ -1788,9 +2114,15 @@ export default class GhView extends View {
           .child(div().font_semibold().text_color(gh.fgStrong).child(primaryAuthor))
           .when(Boolean(othersSuffix), (el) => el.child(div().child(othersSuffix)))
           .child(div().child(`added ${countLabel}`))
-          .when(Boolean(group.at), (el) => el.child(div().child(ago(group.at))))))
-      // Commit rows
-      .children(commits.map((cm, ci) => {
+          .when(Boolean(group.at), (el) => el.child(div().child(ago(group.at)))))
+        .child(h_flex().id(`${group.id}-toggle`).flex_none().px(8).h(24).gap(5).items_center().rounded(6)
+          .bg(gh.raised).border_1().border_color(gh.border)
+          .cursor_pointer().hover((s) => s.bg(gh.hover).text_color(gh.fgStrong))
+          .text_size(11.5).font_medium().text_color(gh.fgMuted)
+          .child(div().text_size(10).child(groupExpanded ? "▾" : "▸"))
+          .child(groupExpanded ? "Hide commits" : "Show commits")))
+      // Commit rows (collapsed by default)
+      .when(groupExpanded, (el) => el.children(commits.map((cm, ci) => {
         const copyId = `cm-cp-${cm.oid}`;
         const isCopied = this.copiedKey === copyId;
         const isExpanded = this.expandedCommits.has(cm.oid);
@@ -1840,7 +2172,7 @@ export default class GhView extends View {
                 .font_family(mono).text_size(12).line_height(1.45).text_color(gh.fgMuted)
                 .child(cm.body))
           ));
-      }));
+      })));
   }
 
   renderCommitsTab(gh, cx) {
@@ -2062,12 +2394,61 @@ export default class GhView extends View {
     // 4. Mergeability / Conflicts status row (OPEN) or Merged/Closed status row
     if (state === "OPEN") {
       if (hasConflicts) {
+        const resolveBtn = this.renderResolveConflictButton("ghv-mb", gh, cx, false);
+        const allConflictFiles = this.conflictFiles ?? [];
+        const maxInlineFiles = 8;
+        const visibleConflictFiles = this.showAllConflictFiles
+          ? allConflictFiles
+          : allConflictFiles.slice(0, maxInlineFiles);
+        const hiddenConflictCount = Math.max(0, allConflictFiles.length - visibleConflictFiles.length);
+        const prFileSet = new Set((this.pr?.files ?? []).map((f) => f.path));
+
         rows.push(
-          h_flex().id("ghv-mb-conflict").w_full().px(16).py(12).gap(12).items_center()
-            .child(statusBadge(gh.closedBg, ICON.x, "#ffffff"))
-            .child(v_flex().flex_1().min_w(0).gap(2)
-              .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("This branch has conflicts that must be resolved"))
-              .child(div().text_size(12.5).text_color(gh.fgMuted).child(`Resolve conflicts before merging into ${baseRef}.`)))
+          v_flex().id("ghv-mb-conflict").w_full()
+            .child(h_flex().w_full().px(16).py(12).gap(12).items_start()
+              .child(div().pt(2).child(statusBadge(gh.closedBg, ICON.x, "#ffffff")))
+              .child(v_flex().flex_1().min_w(0).gap(2)
+                .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("This branch has conflicts that must be resolved"))
+                .child(div().text_size(12.5).text_color(gh.fgMuted).child(`Resolve conflicts before merging into ${baseRef}.`))
+                .when(this.conflictFilesLoading, (el) => el.child(
+                  div().pt(6).text_size(12).text_color(gh.fgSubtle).child("Checking conflicting files…")
+                ))
+                .when(!this.conflictFilesLoading && visibleConflictFiles.length > 0, (el) => el.child(
+                  v_flex().pt(8).gap(5)
+                    .children(visibleConflictFiles.map((filePath, ci) => {
+                      const inPrFiles = prFileSet.has(filePath);
+                      const copyKey = `cf-${ci}`;
+                      const isCopied = this.copiedKey === copyKey;
+                      return h_flex().id(`ghv-cf-${ci}`).gap(7).items_center().cursor_pointer()
+                        .tooltip(isCopied ? "Path copied!" : inPrFiles ? "Open in Files changed" : "Copy file path")
+                        .on_click((_e, cx2) => {
+                          if (inPrFiles) {
+                            this.tab = "files";
+                            this.openFiles.add(filePath);
+                            this.loadDiff(cx2);
+                            cx2.notify();
+                          } else {
+                            this.copyWithFeedback(copyKey, filePath, cx2);
+                          }
+                        })
+                        .child(svg(ICON.file).size(14).flex_none().text_color(gh.fgMuted))
+                        .child(div().min_w(0).truncate().font_family(mono).text_size(12.5).text_color(gh.fg)
+                          .hover((s) => s.text_color(gh.link).underline())
+                          .child(filePath));
+                    }))
+                    .when(hiddenConflictCount > 0 || (this.showAllConflictFiles && allConflictFiles.length > maxInlineFiles), (more) => more.child(
+                      div().id("ghv-cf-more").pt(2).text_size(12).font_medium().text_color(gh.link)
+                        .cursor_pointer().hover((s) => s.underline())
+                        .on_click((_e, cx2) => {
+                          this.showAllConflictFiles = !this.showAllConflictFiles;
+                          cx2.notify();
+                        })
+                        .child(this.showAllConflictFiles
+                          ? "Show fewer conflicting files"
+                          : `Show ${hiddenConflictCount} more conflicting file${hiddenConflictCount === 1 ? "" : "s"}`)
+                    ))
+                )))
+              .when(Boolean(resolveBtn), (el) => el.child(resolveBtn)))
         );
       } else if (isUnknown) {
         rows.push(
@@ -2314,6 +2695,7 @@ export default class GhView extends View {
 
   render(cx) {
     if (this.lightbox) return this.lightbox.render(cx);
+    if (this.p?.role === "conflict-agent-menu") return this.renderConflictAgentPopup();
     const gh = ghTheme(theme());
     const mono = settings().font_family ?? "JetBrains Mono";
     const p = this.p;
@@ -2388,6 +2770,25 @@ export default class GhView extends View {
     const picked = ghCompare.pick;
     const branchCopied = this.copiedKey === "hdr-branch";
     const issueAuthor = this.issue?.user?.login ?? "";
+    const prMergeable = String(this.prMeta?.mergeable || this.pr?.mergeable || "UNKNOWN").toUpperCase();
+    const prMergeState = String(this.prMeta?.mergeStateStatus || this.pr?.mergeStateStatus || "UNKNOWN").toUpperCase();
+    const prHasConflicts = isPr && Boolean(this.pr) && state === "OPEN" && (prMergeable === "CONFLICTING" || prMergeState === "DIRTY");
+    const navConflictAgents = prHasConflicts ? this.getConflictAgents() : [];
+    const navConflictFilesHint = this.conflictFiles?.length
+      ? `: ${this.conflictFiles.slice(0, 3).join(", ")}${this.conflictFiles.length > 3 ? ` +${this.conflictFiles.length - 3}` : ""}`
+      : "";
+    const navResolveBtn = prHasConflicts
+      ? h_flex().id("ghv-nav-resolve").flex_none().h(26).px(7).gap(4).items_center().rounded(6)
+          .bg(gh.delBg).border_1().border_color(`${gh.delFg}66`)
+          .cursor_pointer().hover((s) => s.bg(`${gh.delFg}38`))
+          .tooltip(`Resolve conflicts${navConflictFilesHint}`)
+          .on_click((_e, cx2) => {
+            if (navConflictAgents.length > 1) this.openConflictAgentMenu();
+            else this.resolveConflictsWithAgent(navConflictAgents[0], cx2);
+          })
+          .child(svg(ICON.alert).size(13).flex_none().text_color(gh.delFg))
+          .when(navConflictAgents.length > 1, (el) => el.child(svg(ICON.chevronDown).size(11).flex_none().text_color(gh.delFg)))
+      : null;
 
     return v_flex().id("gh-view").size_full().min_h(0).overflow_hidden().bg(gh.canvas).text_color(gh.fg).text_size(14)
       .track_focus(this.handle)
@@ -2473,7 +2874,8 @@ export default class GhView extends View {
             .child(div().text_size(12).text_color(gh.fgMuted).mr(10).child(String(p.repoName ?? "")))
             .child(h_flex().gap(6).text_size(12).font_semibold()
               .child(div().text_color(gh.addFg).child(`+${fmtNum(this.pr.additions)}`))
-              .child(div().text_color(gh.delFg).child(`−${fmtNum(this.pr.deletions)}`))))))
+              .child(div().text_color(gh.delFg).child(`−${fmtNum(this.pr.deletions)}`)))
+            .when(Boolean(navResolveBtn), (rb) => rb.child(div().ml(10).child(navResolveBtn))))))
       // -----------------------------------------------------------------------
       // Main Scrollable Body
       // -----------------------------------------------------------------------

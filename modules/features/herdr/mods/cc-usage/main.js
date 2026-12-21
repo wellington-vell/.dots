@@ -188,9 +188,19 @@ export default class Usage extends View {
     const sysLevel = (hot, warm) => (hot ? t.blocked : warm ? t.working : t.muted);
     const cpuColor = sys ? sysLevel(sys.cpu >= 90, sys.cpu >= 70) : t.muted;
     const ramColor = sys ? sysLevel(sys.pressure >= 4, sys.pressure >= 2) : t.muted;
-    const cpuTip = sys ? `CPU ${sys.cpu}% · All cores, averaged over the last ${sys.window ?? 4} seconds` : "";
+    const hasDisk = Boolean(sys && sys.disk != null);
+    const hasTemp = Boolean(sys && sys.cpuTemp != null);
+    const diskColor = hasDisk ? sysLevel(sys.disk >= 90, sys.disk >= 75) : t.muted;
+    const tempColor = hasTemp ? sysLevel(sys.cpuTemp >= 90, sys.cpuTemp >= 80) : t.muted;
+    const cpuTip = sys
+      ? `CPU ${sys.cpu}%${hasTemp ? ` · ${sys.cpuTemp}°C` : ""} · All cores, averaged over the last ${sys.window ?? 4} seconds`
+      : "";
+    const tempTip = hasTemp ? `CPU temperature ${sys.cpuTemp}°C · package sensor` : "";
     const ramTip = sys
       ? `RAM ${sys.ram}% · ${sys.usedGb.toFixed(1)} of ${Math.round(sys.totalGb)} GB in use · memory pressure ${sys.pressure >= 4 ? "critical" : sys.pressure >= 2 ? "high" : "normal"}`
+      : "";
+    const diskTip = hasDisk
+      ? `Disk ${sys.disk}% · ${sys.diskUsedGb.toFixed(1)} of ${Math.round(sys.diskTotalGb)} GB in use on /`
       : "";
     const stop = (_e, cx) => cx.stop_propagation();
     const statusFor = (agentKey, w) => {
@@ -229,7 +239,7 @@ export default class Usage extends View {
 
     // Resize the layout slot: expand immediately (so inner drawer glides up inside the slot),
     // and shrink after the collapse animation finishes so the drawer glides smoothly down first.
-    const sysRailCount = sys ? 2 : 0;
+    const sysRailCount = sys ? 2 + (hasDisk ? 1 : 0) + (hasTemp ? 1 : 0) : 0;
     const totalRailItems = sysRailCount + shown.length;
     const railSepH = sys && shown.length ? 5 : 0;
     const railHeight = totalRailItems
@@ -263,16 +273,18 @@ export default class Usage extends View {
 
     // Compact icon + percentage rail when the left sidebar is collapsed.
     if (collapsed) {
-      const railSysCell = (id, icon, val, color, tip) => v_flex().id(`urail-sys-${id}`).w(34).h(RAIL_ROW).flex_none().rounded(7)
+      const railSysCell = (id, icon, text, color, tip) => v_flex().id(`urail-sys-${id}`).w(34).h(RAIL_ROW).flex_none().rounded(7)
         .items_center().justify_center().gap(2)
         .tooltip(tip)
         .child(image(icon).size(14).flex_none())
-        .child(div().text_size(9.5).line_height(1).font_medium().text_color(color).child(`${val}%`));
+        .child(div().text_size(9.5).line_height(1).font_medium().text_color(color).child(text));
       return v_flex().id("cc-usage").size_full().overflow_hidden().bg(t.chrome)
         .border_t(1).border_color(t.border).py(RAIL_PAD / 2).gap(RAIL_GAP).items_center().justify_center()
         .when(Boolean(sys), (el) => el
-          .child(railSysCell("cpu", "mods/cc-usage/cpu.svg", sys.cpu, cpuColor, cpuTip))
-          .child(railSysCell("ram", "mods/cc-usage/ram.svg", sys.ram, ramColor, ramTip)))
+          .child(railSysCell("cpu", "mods/cc-usage/cpu.svg", `${sys.cpu}%`, cpuColor, cpuTip))
+          .child(railSysCell("ram", "mods/cc-usage/ram.svg", `${sys.ram}%`, ramColor, ramTip))
+          .when(hasDisk, (e) => e.child(railSysCell("disk", "mods/cc-usage/disk.svg", `${sys.disk}%`, diskColor, diskTip)))
+          .when(hasTemp, (e) => e.child(railSysCell("temp", "mods/cc-usage/temp.svg", `${sys.cpuTemp}°`, tempColor, tempTip))))
         .when(Boolean(sys && shown.length), (el) => el.child(div().w(20).h(1).flex_none().bg(t.border)))
         .children(shown.map((a) => {
           const ws = visibleWindows(a.key, data[a.key]);
@@ -336,6 +348,14 @@ export default class Usage extends View {
           .child(h_flex().id("sys-ram").gap(6).items_center().tooltip(ramTip)
             .child(image("mods/cc-usage/ram.svg").size(15).flex_none())
             .child(div().text_size(11.5).font_medium().text_color(ramColor).child(`${sys.ram}%`)))
+          .when(hasDisk, (e) => e.child(
+            h_flex().id("sys-disk").gap(6).items_center().tooltip(diskTip)
+              .child(image("mods/cc-usage/disk.svg").size(15).flex_none())
+              .child(div().text_size(11.5).font_medium().text_color(diskColor).child(`${sys.disk}%`))))
+          .when(hasTemp, (e) => e.child(
+            h_flex().id("sys-temp").gap(6).items_center().tooltip(tempTip)
+              .child(image("mods/cc-usage/temp.svg").size(15).flex_none())
+              .child(div().text_size(11.5).font_medium().text_color(tempColor).child(`${sys.cpuTemp}°C`))))
       ))
       .child(
         v_flex().w_full().border_t(1).border_color(t.border).bg(t.chrome)

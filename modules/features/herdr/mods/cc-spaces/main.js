@@ -5,7 +5,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand, checking } from "herdr";
+import { spaces, machines, panes, run, openOverlay, exec, hc, notify, theme, shared, setShared, watchFolder, window, layout, nextCommand, checking } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -98,7 +98,10 @@ export default class Spaces extends View {
     this.born = {};
     this.pressed = null;
     this.over = null;
+    this.pressedPin = null;
+    this.overPin = null;
     this.hoveredRow = null;
+    this.gitSyncing = new Map(); // where() -> "pull" | "push"
     this.pendingColors = new Map(); // pinKey -> color to restore when waking a pinned space
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
@@ -175,6 +178,17 @@ export default class Spaces extends View {
     const list = this.pinnedList().filter((p) => pinKey(p.machine, p.folder) !== key);
     setShared("space.pinned", list);
     cx.notify();
+  }
+
+  reorderPinned(fromKey, toKey) {
+    const list = this.pinnedList();
+    const fromIdx = list.findIndex((p) => pinKey(p.machine, p.folder) === fromKey);
+    const toIdx = list.findIndex((p) => pinKey(p.machine, p.folder) === toKey);
+    if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
+    const next = [...list];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    setShared("space.pinned", next);
   }
 
   openPinned(pin) {
@@ -592,11 +606,53 @@ export default class Spaces extends View {
     });
   }
 
+  syncGit(key, action, label, g, cx) {
+    if (!key || this.gitSyncing.has(key)) return;
+    const [on, cwd] = JSON.parse(key);
+    if (!cwd) return;
+    const args = action === "pull" ? ["pull", "--ff-only"] : ["push"];
+    const branch = g?.branch || "branch";
+    const count = action === "pull" ? (g?.behind ?? 0) : (g?.ahead ?? 0);
+    this.gitSyncing.set(key, action);
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec("git", args, { cwd, on, timeout: 60_000 })
+          .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+        if (res.code === 0) {
+          notify({
+            title: `${action === "pull" ? "Pulled" : "Pushed"} ${label}`,
+            body: `${branch}${count > 0 ? ` (${count} commit${count === 1 ? "" : "s"})` : ""}`,
+            level: "success",
+            timeout: 3500,
+          });
+          if (action === "push") setShared("cc.github.request", Date.now());
+        } else {
+          const rawErr = String(res.stderr || res.stdout || `git ${action} failed`).trim();
+          const lines = rawErr.split("\n").map((l) => l.trim()).filter(Boolean);
+          const pick = lines.find((l) => /^(fatal|error):/i.test(l)) ?? lines[0] ?? `git ${action} failed`;
+          notify({
+            title: `${action === "pull" ? "Pull" : "Push"} failed · ${label}`,
+            body: pick.slice(0, 180),
+            level: "error",
+            timeout: 6000,
+          });
+        }
+      } finally {
+        this.gitSyncing.delete(key);
+        const allKeys = new Set([...Object.keys(this.git), key]);
+        this.refreshGit(this.sameRepo(key, allKeys), cx);
+        cx.notify();
+      }
+    });
+  }
+
   // Only what's unusual, after the name: "herdr \u00b7 spike \u21912 \u21931". The repo or
   // branch goes when the name already says it (a worktree is named after its branch),
   // and master/main go: nearly every space is on one. When the row is full, it
   // and the name both start from their text's width and give way in proportion.
-  gitTail(g, tree, name, t) {
+  gitTail(g, tree, name, t, key, rowKey) {
     const raw = g.branch ?? "detached";
     const fullName = name.toLowerCase();
     const emoji = EMOJI.exec(name)?.[0];
@@ -607,18 +663,49 @@ export default class Spaces extends View {
     };
     const branch = same(raw) || raw === "master" || raw === "main" ? "" : raw;
     const repo = tree || same(g.name) ? "" : g.name;
-    const where = [repo, branch].filter(Boolean).join(" \u00b7 ");
+    const whereText = [repo, branch].filter(Boolean).join(" \u00b7 ");
+    const syncing = key ? this.gitSyncing.get(key) : null;
+    const busy = Boolean(syncing);
+    const showAhead = g.ahead > 0 || syncing === "push";
+    const showBehind = g.behind > 0 || syncing === "pull";
+
+    const syncBtn = (action, glyphChar, count, color) => {
+      const active = syncing === action;
+      const tip = active
+        ? `${action === "pull" ? "Pulling" : "Pushing"} ${raw}…`
+        : action === "pull"
+          ? `Pull ${count} commit${count === 1 ? "" : "s"} into ${raw} (git pull --ff-only)`
+          : `Push ${count} commit${count === 1 ? "" : "s"} from ${raw} (git push)`;
+      return div()
+        .id(`git-${action}-${rowKey}`)
+        .flex_none()
+        .px(4)
+        .py(1)
+        .rounded(4)
+        .text_color(color)
+        .tooltip(tip)
+        .when(busy, (el) => el.opacity(0.55))
+        .when(!busy, (el) => el.cursor_pointer().hover((s) => s.bg(t.raised)))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          if (!busy) this.syncGit(key, action, name, g, cx);
+        })
+        .child(active ? `${glyphChar}…` : `${glyphChar}${count}`);
+    };
+
     return h_flex()
       .flex_auto()
-      .min_w(where ? SIDE_MIN : 0)
-      .gap(5)
+      .min_w(whereText ? SIDE_MIN : 0)
+      .gap(3)
       .justify_end()
       .items_center()
       .text_size(11.5)
       .text_color(t.dim)
-      .when(Boolean(where), (el) => el.child(div().min_w(0).truncate().child(where)))
-      .when(g.ahead > 0, (el) => el.child(div().flex_none().text_color(t.ansi2).child(`\u2191${g.ahead}`)))
-      .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
+      .when(Boolean(whereText), (el) => el.child(div().min_w(0).truncate().child(whereText)))
+      .when(showAhead, (el) => el.child(syncBtn("push", "\u2191", g.ahead, t.ansi2)))
+      .when(showBehind, (el) => el.child(syncBtn("pull", "\u2193", g.behind, t.ansi1)));
   }
 
   row({ w, i, g, tree }, t, ps) {
@@ -684,7 +771,7 @@ export default class Spaces extends View {
           .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
           .when(!tree, el => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child(spaceAvatar(w.name))))
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+          .child(g ? this.gitTail(g, tree, w.name, t, where(w, ps), w.id) : div().flex_1())
           .when(showPinBtn, (el) => el.child(
             div().id(`space-pin-${w.id}`).size(20).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
               .text_color(isPinned ? t.accent : t.dim)
@@ -705,7 +792,11 @@ export default class Spaces extends View {
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     const rowId = `pin:${key}`;
     const hovered = this.hoveredRow === rowId;
+    const pinned = this.pinnedList();
+    const fromIdx = this.pressedPin === null ? -1 : pinned.findIndex((p) => pinKey(p.machine, p.folder) === this.pressedPin);
+    const myIdx = this.pressedPin === null ? -1 : pinned.findIndex((p) => pinKey(p.machine, p.folder) === key);
     return v_flex()
+      .relative()
       .id(`pinned-${key}`)
       .px(8)
       .h(30)
@@ -715,6 +806,12 @@ export default class Spaces extends View {
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .tooltip(`Open ${pin.name} (${pin.folder})`)
+      .when(this.pressedPin === key && this.overPin !== key, (el) => el.opacity(0.5))
+      .when(this.pressedPin !== null && this.overPin === key && this.pressedPin !== key, (el) => el.child(
+        div().absolute().left(0).right(0).h(2).bg(t.accent)
+          .when(fromIdx < myIdx, (line) => line.bottom(0))
+          .when(fromIdx > myIdx, (line) => line.top(0)),
+      ))
       .on_hover((over, cx) => {
         const next = over ? rowId : (this.hoveredRow === rowId ? null : this.hoveredRow);
         if (next !== this.hoveredRow) {
@@ -722,7 +819,31 @@ export default class Spaces extends View {
           cx.notify();
         }
       })
-      .on_click(() => this.openPinned(pin))
+      .on_mouse_down("left", () => {
+        this.pressedPin = key;
+        this.overPin = key;
+      })
+      .on_mouse_move((_e, cx) => {
+        if (this.pressedPin === null) return;
+        const source = this.pinnedList().find((p) => pinKey(p.machine, p.folder) === this.pressedPin);
+        const over = source && (source.machine ?? null) === (pin.machine ?? null) ? key : null;
+        if (this.overPin !== over) {
+          this.overPin = over;
+          cx.notify();
+        }
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        const from = this.pressedPin;
+        const over = this.overPin;
+        this.pressedPin = null;
+        this.overPin = null;
+        if (from !== null && over === key && from !== key) {
+          this.reorderPinned(from, key);
+        } else if (from === key) {
+          this.openPinned(pin);
+        }
+        cx.notify();
+      })
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.unpinByKey(key, cx); })
       .child(
         h_flex()
@@ -731,12 +852,13 @@ export default class Spaces extends View {
           .child(h_flex().size(18).flex_none().rounded(5).bg(fill).opacity(hovered ? 1 : 0.6).items_center().justify_center()
             .text_size(10.5).font_bold().text_color("#ffffff").child(spaceAvatar(pin.name)))
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(hovered ? t.foreground : t.muted).child(pin.name))
-          .child(g ? this.gitTail(g, null, pin.name, t) : div().flex_1())
+          .child(g ? this.gitTail(g, null, pin.name, t, key, `pin-${key}`) : div().flex_1())
           .when(hovered, (el) => el.child(
             div().id(`pinned-unpin-${key}`).size(20).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
               .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.blocked))
               .tooltip("Unpin space")
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => { cx.stop_propagation(); this.unpinByKey(key, cx); })
               .child(svg("mods/workspace-chrome/pin-off.svg").size(12)),
           )),
@@ -819,7 +941,7 @@ export default class Spaces extends View {
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).gap(collapsed ? 4 : 3).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
         .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
-        .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
+        .on_mouse_up("left", (_e, cx) => { this.pressed = null; this.over = null; this.pressedPin = null; this.overPin = null; cx.notify(); })
         .children(list));
   }
 }
