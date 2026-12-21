@@ -26,6 +26,8 @@ export class RichView extends View {
     this.expandedCode = new Set();
     this.wrappedCode = new Set();
     this.mermaidSourceMode = new Set();
+    this.tableScrollX = new Map();
+    this.tableDrag = null;
     this.copiedKey = null;
     this.taskError = null;
     this._hiRequested = new Set();
@@ -532,6 +534,33 @@ export class RichView extends View {
         if (this.mermaidSourceMode.has(mmdId)) this.mermaidSourceMode.delete(mmdId);
         else this.mermaidSourceMode.add(mmdId);
         cx2.notify();
+      },
+      zoom: settings().zoom || 1,
+      tableScrollX: this.tableScrollX,
+      tableDrag: this.tableDrag,
+      onSetTableScroll: (tblId, nextX, maxScroll, cx2) => {
+        const clamped = Math.max(0, Math.min(maxScroll, Math.round(nextX)));
+        if ((this.tableScrollX.get(tblId) ?? 0) !== clamped) {
+          this.tableScrollX.set(tblId, clamped);
+          cx2.notify();
+        }
+      },
+      onScrollTableBy: (tblId, deltaX, maxScroll, cx2) => {
+        const cur = this.tableScrollX.get(tblId) ?? 0;
+        const clamped = Math.max(0, Math.min(maxScroll, Math.round(cur + deltaX)));
+        if (clamped !== cur) {
+          this.tableScrollX.set(tblId, clamped);
+          cx2.notify();
+        }
+      },
+      onStartTableDrag: (dragState, cx2) => {
+        this.tableDrag = dragState;
+        if (cx2) cx2.notify();
+      },
+      onEndTableDrag: (cx2) => {
+        if (!this.tableDrag) return;
+        this.tableDrag = null;
+        if (cx2) cx2.notify();
       },
       onOpenMermaidLightbox: (mmd) => {
         if (!mmd?.relPath) return;

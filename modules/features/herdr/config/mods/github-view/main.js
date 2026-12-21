@@ -6,7 +6,7 @@
 // playback via ffmpeg, CI checks, review threads, and PR diff inspection.
 
 import { div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
 import { spaces, panes, exec, run, knownAgents, theme, settings, props, openOverlay, closeOverlay, shared, setShared } from "herdr";
 import { parseRichBody, } from "./lib/rich/media.js";
 import { prewarmBlocks, estimateBlocksHeight } from "./lib/rich/markdown.js";
@@ -15,10 +15,13 @@ import { ghTheme } from "./theme.js";
 import Lightbox from "./lib/rich/lightbox.js";
 import { RichView } from "./lib/rich/view.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
-import { ghTabs, ghTabKey } from "./lib/issue-tabs.js";
+import { ghTabs, ghTabKey, openGhTab } from "./lib/issue-tabs.js";
 
 const ghCompare = globalThis[Symbol.for("herdr.ghComparePick.v1")] ??= { pick: null };
 const ghExpandedComments = globalThis[Symbol.for("herdr.ghExpandedComments.v1")] ??= new Map();
+const ghRepoOptsCache = globalThis[Symbol.for("herdr.ghRepoOpts.v1")] ??= new Map();
+const ghPickerViews = globalThis[Symbol.for("herdr.ghPickerViews.v1")] ??= new Map();
+let ghViewSeq = 1;
 
 const ICON = {
   prOpen: "assets/octicons/git-pull-request.svg",
@@ -39,6 +42,12 @@ const ICON = {
   alert: "assets/octicons/alert.svg",
   x: "assets/octicons/x.svg",
   chevronDown: "assets/octicons/chevron-down.svg",
+  gear: "assets/octicons/gear.svg",
+  bell: "assets/octicons/bell.svg",
+  bellSlash: "assets/octicons/bell-slash.svg",
+  lock: "assets/octicons/lock.svg",
+  unlock: "assets/octicons/unlock.svg",
+  gitBranch: "assets/octicons/git-branch.svg",
 };
 
 const REACTION_MAP = [
@@ -73,6 +82,7 @@ function formatCommitDate(isoOrMs) {
 }
 
 const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
+  viewer { login }
   repository(owner:$owner, name:$name) {
     mergeCommitAllowed
     squashMergeAllowed
@@ -80,6 +90,11 @@ const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
     deleteBranchOnMerge
     viewerPermission
     pullRequest(number:$num) {
+      id
+      locked
+      activeLockReason
+      viewerSubscription
+      viewerCanSubscribe
       mergeable
       mergeStateStatus
       canBeRebased
@@ -90,6 +105,63 @@ const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
       merged
       mergedAt
       mergedBy { login avatarUrl }
+      assignees(first: 20) {
+        nodes { login avatarUrl }
+      }
+      reviewRequests(first: 20) {
+        nodes {
+          requestedReviewer {
+            __typename
+            ... on User { login avatarUrl }
+            ... on Team { name slug avatarUrl }
+            ... on Bot { login avatarUrl }
+          }
+        }
+      }
+      latestReviews(first: 30) {
+        nodes {
+          state
+          author { login avatarUrl }
+        }
+      }
+      suggestedReviewers {
+        isAuthor
+        isCommenter
+        reviewer { login avatarUrl }
+      }
+      milestone {
+        id
+        number
+        title
+        url
+        state
+        progressPercentage
+        openIssueCount
+        closedIssueCount
+      }
+      projectItems(first: 10) {
+        nodes {
+          id
+          project { id title url }
+          fieldValueByName(name: "Status") {
+            ... on ProjectV2ItemFieldSingleSelectValue { name color }
+          }
+        }
+      }
+      closingIssuesReferences(first: 20) {
+        nodes {
+          id
+          number
+          title
+          state
+          url
+          repository { nameWithOwner }
+        }
+      }
+      participants(first: 30) {
+        totalCount
+        nodes { login avatarUrl }
+      }
       commits(first: 100) {
         totalCount
         nodes {
@@ -120,6 +192,134 @@ const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
         }
       }
     }
+  }
+}`;
+
+const ISSUE_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
+  viewer { login }
+  repository(owner:$owner, name:$name) {
+    viewerPermission
+    issue(number:$num) {
+      id
+      locked
+      activeLockReason
+      viewerSubscription
+      viewerCanSubscribe
+      assignees(first: 20) {
+        nodes { login avatarUrl }
+      }
+      milestone {
+        id
+        number
+        title
+        url
+        state
+        progressPercentage
+        openIssueCount
+        closedIssueCount
+      }
+      projectItems(first: 10) {
+        nodes {
+          id
+          project { id title url }
+          fieldValueByName(name: "Status") {
+            ... on ProjectV2ItemFieldSingleSelectValue { name color }
+          }
+        }
+      }
+      closedByPullRequestsReferences(first: 20) {
+        nodes {
+          id
+          number
+          title
+          state
+          isDraft
+          url
+          repository { nameWithOwner }
+        }
+      }
+      linkedBranches(first: 10) {
+        nodes {
+          ref { name }
+        }
+      }
+      participants(first: 30) {
+        totalCount
+        nodes { login avatarUrl }
+      }
+    }
+  }
+}`;
+
+const UPDATE_SUBSCRIPTION_MUTATION = `mutation($id:ID!, $state:SubscriptionState!) {
+  updateSubscription(input:{ subscribableId:$id, state:$state }) {
+    subscribable { viewerSubscription }
+  }
+}`;
+
+const REPO_OPTIONS_QUERY = `query($owner:String!, $name:String!) {
+  repository(owner:$owner, name:$name) {
+    labels(first: 100, orderBy: { field: NAME, direction: ASC }) {
+      nodes { id name color description }
+    }
+    assignableUsers(first: 100) {
+      nodes { id login name avatarUrl }
+    }
+    milestones(first: 50, states: [OPEN], orderBy: { field: DUE_DATE, direction: ASC }) {
+      nodes { id number title url state progressPercentage openIssueCount closedIssueCount }
+    }
+    projectsV2(first: 30, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes { id title url closed }
+    }
+    owner {
+      ... on Organization {
+        projectsV2(first: 30, orderBy: { field: UPDATED_AT, direction: DESC }) {
+          nodes { id title url closed }
+        }
+      }
+    }
+    issues(first: 50, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes { id number title state url repository { nameWithOwner } }
+    }
+    pullRequests(first: 50, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes { id number title state isDraft url repository { nameWithOwner } }
+    }
+  }
+}`;
+
+const ADD_PROJECT_ITEM_MUTATION = `mutation($projectId:ID!, $contentId:ID!) {
+  addProjectV2ItemById(input:{ projectId:$projectId, contentId:$contentId }) {
+    item { id }
+  }
+}`;
+
+const DELETE_PROJECT_ITEM_MUTATION = `mutation($projectId:ID!, $itemId:ID!) {
+  deleteProjectV2Item(input:{ projectId:$projectId, itemId:$itemId }) {
+    deletedItemId
+  }
+}`;
+
+const ADD_CLOSE_ISSUE_REF_MUTATION = `mutation($issueId:ID!, $prId:ID!) {
+  addCloseIssueReferences(input:{ issueId:$issueId, pullRequestIds:[$prId] }) {
+    issue { id }
+  }
+}`;
+
+const REMOVE_CLOSE_ISSUE_REF_MUTATION = `mutation($issueId:ID!, $prId:ID!) {
+  removeCloseIssueReferences(input:{ issueId:$issueId, pullRequestIds:[$prId] }) {
+    issue { id }
+  }
+}`;
+
+const LOCK_LOCKABLE_MUTATION = `mutation($id:ID!, $reason:LockReason) {
+  lockLockable(input:{ lockableId:$id, lockReason:$reason }) {
+    lockedRecord { locked activeLockReason }
+  }
+}`;
+
+const UNLOCK_LOCKABLE_MUTATION = `mutation($id:ID!) {
+  unlockLockable(input:{ lockableId:$id }) {
+    unlockedRecord { locked }
   }
 }`;
 
@@ -209,7 +409,35 @@ export default class GhView extends RichView {
       this.handle.focus();
       return;
     }
+    if (this.p?.role === "sidebar-picker") {
+      this.lightbox = null;
+      this.handle = cx.focus_handle();
+      this.pickerQuery = "";
+      this.lockReason = "";
+      const ph = {
+        labels: "Filter labels…",
+        assignees: "Filter people…",
+        reviewers: "Filter reviewers…",
+        projects: "Filter projects…",
+        milestone: "Filter milestones…",
+        development: this.p?.isPr ? "Filter issues…" : "Filter pull requests…",
+      }[this.p?.kind] || "Filter…";
+      this.pickerInput = InputState.new({ value: "", placeholder: ph });
+      this.pickerInput.on("change", (_e, cx2) => {
+        this.pickerQuery = this.pickerInput.value();
+        cx2.notify();
+      });
+      if (this.p?.kind === "lock") {
+        this.handle.focus();
+      } else {
+        cx.timer.after(15, () => { try { this.pickerInput.focus(); } catch {} });
+      }
+      return;
+    }
     this.lightbox = null;
+    this.viewId = `ghv-${Date.now()}-${ghViewSeq++}`;
+    ghPickerViews.set(this.viewId, this);
+    this._pendingActions = [];
     this.handle = cx.focus_handle();
     this.convScroll = ScrollHandle.new();
     this.commitsScroll = ScrollHandle.new();
@@ -222,6 +450,13 @@ export default class GhView extends RichView {
     this.pr = null;
     this.prMeta = null;
     this.repoMergeMeta = null;
+    this.sidebar = null;
+    this.viewerLogin = "";
+    this.subToggling = false;
+    this.requestingReviewers = new Set();
+    this.pickerBusy = new Set();
+    this.repoOptions = null;
+    this.repoOptionsLoading = false;
     this.commits = [];
     this.commitsTotalCount = 0;
     this.expandedCommits = new Set();
@@ -263,9 +498,30 @@ export default class GhView extends RichView {
   }
 
   close() {
+    if (this.viewId) ghPickerViews.delete(this.viewId);
     this.convScroll?.release();
     this.commitsScroll?.release();
     this.filesScroll?.release();
+    this.pickerInput?.release();
+  }
+
+  bumpSidebarTick(cx) {
+    setShared("hub.ghView.sidebarTick", Date.now());
+    cx?.notify();
+  }
+
+  enqueueSidebarAction(fn) {
+    if (!this._pendingActions) this._pendingActions = [];
+    this._pendingActions.push(fn);
+    setShared("hub.ghView.sidebarTick", Date.now());
+  }
+
+  drainSidebarActions(cx) {
+    if (!this._pendingActions?.length) return;
+    const queue = this._pendingActions.splice(0, this._pendingActions.length);
+    for (const fn of queue) {
+      try { fn(cx); } catch {}
+    }
   }
 
   get rich() { return RICH; }
@@ -365,7 +621,7 @@ export default class GhView extends RichView {
             : Promise.resolve(null),
           isPr
             ? gh(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${repo}`, "-F", `num=${p.number}`, "-f", `query=${PR_DETAILS_QUERY}`]).catch(() => null)
-            : Promise.resolve(null),
+            : gh(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${repo}`, "-F", `num=${p.number}`, "-f", `query=${ISSUE_DETAILS_QUERY}`]).catch(() => null),
         ]);
         if (this.seq !== seq) return;
         if (issueRes.code !== 0) throw new Error((issueRes.stderr || `gh exited ${issueRes.code}`).trim().split("\n")[0]);
@@ -381,12 +637,18 @@ export default class GhView extends RichView {
         let prMeta = null;
         let commits = [];
         let commitsTotalCount = 0;
+        let viewerLogin = "";
+        let gqlNode = null;
 
-        if (detailsRes?.code === 0) {
+        if (detailsRes?.stdout) {
           try {
-            const repoNode = JSON.parse(detailsRes.stdout || "{}")?.data?.repository;
+            const gqlData = JSON.parse(detailsRes.stdout || "{}")?.data;
+            viewerLogin = gqlData?.viewer?.login || "";
+            const repoNode = gqlData?.repository;
             const prNode = repoNode?.pullRequest;
-            if (repoNode) {
+            const issueNode = repoNode?.issue;
+            gqlNode = isPr ? prNode : issueNode;
+            if (repoNode && isPr) {
               repoMergeMeta = {
                 mergeCommitAllowed: repoNode.mergeCommitAllowed !== false,
                 squashMergeAllowed: Boolean(repoNode.squashMergeAllowed),
@@ -447,6 +709,137 @@ export default class GhView extends RichView {
           } catch {}
         }
 
+        // Build right-sidebar metadata (Reviewers, Assignees, Projects, Milestone, Development, Notifications, Participants, Lock)
+        const issueAuthor = issue.user?.login ?? "";
+        const reviewerMap = new Map();
+        if (isPr && gqlNode) {
+          for (const rv of gqlNode.latestReviews?.nodes ?? []) {
+            const login = rv?.author?.login;
+            if (!login || login === issueAuthor) continue;
+            reviewerMap.set(login.toLowerCase(), {
+              login,
+              avatarUrl: rv.author?.avatarUrl || "",
+              state: String(rv.state || "COMMENTED").toUpperCase(),
+              isTeam: false,
+            });
+          }
+          for (const rq of gqlNode.reviewRequests?.nodes ?? []) {
+            const target = rq?.requestedReviewer;
+            if (!target) continue;
+            const isTeam = target.__typename === "Team";
+            const login = isTeam ? (target.name || target.slug || "") : (target.login || "");
+            if (!login) continue;
+            reviewerMap.set((isTeam ? `team:${target.slug || login}` : login).toLowerCase(), {
+              login,
+              avatarUrl: target.avatarUrl || "",
+              state: "PENDING",
+              isTeam,
+            });
+          }
+        }
+        const reviewers = [...reviewerMap.values()];
+        const suggestedReviewers = [];
+        if (isPr && Array.isArray(gqlNode?.suggestedReviewers)) {
+          const seenSug = new Set();
+          for (const s of gqlNode.suggestedReviewers) {
+            const login = s?.reviewer?.login;
+            if (!login || login === issueAuthor) continue;
+            const k = login.toLowerCase();
+            if (reviewerMap.has(k) || seenSug.has(k)) continue;
+            seenSug.add(k);
+            suggestedReviewers.push({
+              login,
+              avatarUrl: s.reviewer?.avatarUrl || "",
+              isAuthor: Boolean(s.isAuthor),
+              isCommenter: Boolean(s.isCommenter),
+            });
+          }
+        }
+        const assignees = (gqlNode?.assignees?.nodes ?? []).length
+          ? gqlNode.assignees.nodes.filter((a) => a?.login).map((a) => ({ login: a.login, avatarUrl: a.avatarUrl || "" }))
+          : (issue.assignees ?? []).filter((a) => a?.login).map((a) => ({ login: a.login, avatarUrl: a.avatar_url || "" }));
+        const projects = (gqlNode?.projectItems?.nodes ?? [])
+          .filter((it) => it?.project?.title)
+          .map((it) => ({
+            id: it.id,
+            projectId: it.project.id || "",
+            title: it.project.title,
+            url: it.project.url || "",
+            status: it.fieldValueByName?.name || "",
+          }));
+        const milestone = gqlNode?.milestone
+          ? {
+              id: gqlNode.milestone.id || "",
+              number: Number(gqlNode.milestone.number || 0),
+              title: gqlNode.milestone.title || "",
+              url: gqlNode.milestone.url || "",
+              state: String(gqlNode.milestone.state || "OPEN").toUpperCase(),
+              progress: Number(gqlNode.milestone.progressPercentage || 0),
+              openCount: Number(gqlNode.milestone.openIssueCount || 0),
+              closedCount: Number(gqlNode.milestone.closedIssueCount || 0),
+            }
+          : issue.milestone?.title
+            ? {
+                id: issue.milestone.node_id || "",
+                number: Number(issue.milestone.number || 0),
+                title: issue.milestone.title,
+                url: issue.milestone.html_url || "",
+                state: String(issue.milestone.state || "open").toUpperCase(),
+                progress: (issue.milestone.open_issues + issue.milestone.closed_issues) > 0
+                  ? Math.round((issue.milestone.closed_issues / (issue.milestone.open_issues + issue.milestone.closed_issues)) * 100)
+                  : 0,
+                openCount: Number(issue.milestone.open_issues || 0),
+                closedCount: Number(issue.milestone.closed_issues || 0),
+              }
+            : null;
+        const closingIssues = isPr
+          ? (gqlNode?.closingIssuesReferences?.nodes ?? []).filter((n) => n?.number).map((n) => ({
+              id: n.id || "",
+              number: n.number,
+              title: n.title || `#${n.number}`,
+              state: String(n.state || "OPEN").toUpperCase(),
+              url: n.url || "",
+              repoName: n.repository?.nameWithOwner || p.repoName,
+            }))
+          : [];
+        const linkedPrs = !isPr
+          ? (gqlNode?.closedByPullRequestsReferences?.nodes ?? []).filter((n) => n?.number).map((n) => ({
+              id: n.id || "",
+              number: n.number,
+              title: n.title || `#${n.number}`,
+              state: String(n.state || "OPEN").toUpperCase(),
+              isDraft: Boolean(n.isDraft),
+              url: n.url || "",
+              repoName: n.repository?.nameWithOwner || p.repoName,
+            }))
+          : [];
+        const linkedBranches = !isPr
+          ? (gqlNode?.linkedBranches?.nodes ?? []).map((n) => n?.ref?.name).filter(Boolean)
+          : [];
+        const participantsList = (gqlNode?.participants?.nodes ?? []).length
+          ? gqlNode.participants.nodes.filter((u) => u?.login).map((u) => ({ login: u.login, avatarUrl: u.avatarUrl || "" }))
+          : issue.user?.login
+            ? [{ login: issue.user.login, avatarUrl: issue.user.avatar_url || "" }]
+            : [];
+        const participantsTotal = Number(gqlNode?.participants?.totalCount || participantsList.length);
+        const sidebar = {
+          nodeId: gqlNode?.id || issue.node_id || "",
+          locked: Boolean(gqlNode?.locked ?? issue.locked),
+          activeLockReason: gqlNode?.activeLockReason || issue.active_lock_reason || "",
+          viewerSubscription: String(gqlNode?.viewerSubscription || "").toUpperCase(),
+          viewerCanSubscribe: gqlNode?.viewerCanSubscribe !== false,
+          reviewers,
+          suggestedReviewers,
+          assignees,
+          projects,
+          milestone,
+          closingIssues,
+          linkedPrs,
+          linkedBranches,
+          participants: participantsList,
+          participantsTotal,
+        };
+
         // Fall back to `gh pr view` commits / mergeability if GraphQL was unavailable
         if (isPr && !prMeta && pr) {
           prMeta = {
@@ -481,10 +874,12 @@ export default class GhView extends RichView {
         }
         if (!commitsTotalCount) commitsTotalCount = commits.length;
 
-        const issueAuthor = issue.user?.login ?? "";
         const avatarUrls = new Set();
         if (issue.user?.avatar_url) avatarUrls.add(issue.user.avatar_url);
         if (prMeta?.mergedBy?.avatarUrl) avatarUrls.add(prMeta.mergedBy.avatarUrl);
+        for (const u of [...sidebar.reviewers, ...sidebar.suggestedReviewers, ...sidebar.assignees, ...sidebar.participants]) {
+          if (u?.avatarUrl) avatarUrls.add(u.avatarUrl);
+        }
         for (const cm of commits) {
           for (const a of cm.authors ?? []) {
             if (a.avatarUrl) avatarUrls.add(a.avatarUrl);
@@ -657,6 +1052,8 @@ export default class GhView extends RichView {
         this.pr = pr;
         this.prMeta = prMeta;
         this.repoMergeMeta = repoMergeMeta;
+        this.sidebar = sidebar;
+        this.viewerLogin = viewerLogin;
         this.commits = commits;
         this.commitsTotalCount = commitsTotalCount;
         const allowedMethods = this.getAllowedMergeMethods();
@@ -1372,9 +1769,9 @@ export default class GhView extends RichView {
             .child(svg(isCopied ? ICON.check : ICON.copy).size(13).text_color(isCopied ? gh.openIcon : gh.fgMuted))
         )))
       // Card body + optional collapse toggle + reactions footer
-      .child(v_flex().flex_none().px(16).py(16).gap(12)
+      .child(v_flex().flex_none().w_full().min_w(0).px(16).py(16).gap(12)
         .child(
-          v_flex().w_full().gap(12)
+          v_flex().w_full().min_w(0).gap(12)
             .when(isTall && !isExpanded, (el) => el.max_h(340).overflow_hidden())
             .children(this.renderBlocks(parsed, cardW - 32, id, gh, cx, taskTarget, blockLimit))
         )
@@ -1481,7 +1878,7 @@ export default class GhView extends RichView {
                     .text_size(11).font_medium().text_color(gh.fgMuted).child(c.badge)
                 )))
               .when(c.parsed.blocks.length > 0, (b) => b.child(
-                v_flex().flex_none().gap(10).children(
+                v_flex().flex_none().w_full().min_w(0).gap(10).children(
                   this.renderBlocks(c.parsed, maxWidth - 72, c.id, gh, cx, c.dbId && this.p?.repoName ? {
                     endpoint: `repos/${this.p.repoName}/pulls/comments/${c.dbId}`,
                     method: "PATCH",
@@ -2088,6 +2485,969 @@ export default class GhView extends RichView {
         .child(card));
   }
 
+  flashSidebarError(msg, cx) {
+    this.taskError = String(msg || "GitHub API error").trim().split("\n")[0].slice(0, 160);
+    cx.notify();
+    cx.timer.after(4500, (cx2) => {
+      if (this.taskError) {
+        this.taskError = null;
+        cx2.notify();
+      }
+    });
+  }
+
+  ensureRepoOptions(cx, force = false) {
+    const slug = this.p?.repoName;
+    if (!slug) return;
+    if (!force) {
+      const cached = ghRepoOptsCache.get(slug);
+      if (cached) {
+        this.repoOptions = cached;
+        return;
+      }
+    }
+    if (this.repoOptionsLoading) return;
+    const [owner, repo] = slug.split("/");
+    if (!owner || !repo) return;
+    this.repoOptionsLoading = true;
+    cx.notify();
+    const seq = this.seq;
+    cx.spawn(async (cx) => {
+      const res = await exec("gh", [
+        "api", "graphql",
+        "-f", `owner=${owner}`,
+        "-f", `name=${repo}`,
+        "-f", `query=${REPO_OPTIONS_QUERY}`,
+      ], { cwd: "/tmp", timeout: 20_000 }).catch(() => null);
+      if (this.seq !== seq) return;
+      this.repoOptionsLoading = false;
+      if (res?.stdout) {
+        try {
+          const r = JSON.parse(res.stdout || "{}")?.data?.repository;
+          if (r) {
+            const projSeen = new Set();
+            const projects = [];
+            for (const pNode of [...(r.projectsV2?.nodes ?? []), ...(r.owner?.projectsV2?.nodes ?? [])]) {
+              if (!pNode?.id || pNode.closed || projSeen.has(pNode.id)) continue;
+              projSeen.add(pNode.id);
+              projects.push({ id: pNode.id, title: pNode.title || "Project", url: pNode.url || "" });
+            }
+            const opts = {
+              labels: (r.labels?.nodes ?? []).filter((l) => l?.name).map((l) => ({
+                id: l.id || "",
+                name: l.name,
+                color: l.color || "",
+                description: l.description || "",
+              })),
+              users: (r.assignableUsers?.nodes ?? []).filter((u) => u?.login).map((u) => ({
+                id: u.id || "",
+                login: u.login,
+                name: u.name || "",
+                avatarUrl: u.avatarUrl || "",
+              })),
+              milestones: (r.milestones?.nodes ?? []).filter((m) => m?.title).map((m) => ({
+                id: m.id || "",
+                number: Number(m.number || 0),
+                title: m.title,
+                url: m.url || "",
+                state: String(m.state || "OPEN").toUpperCase(),
+                progress: Number(m.progressPercentage || 0),
+                openCount: Number(m.openIssueCount || 0),
+                closedCount: Number(m.closedIssueCount || 0),
+              })),
+              projects,
+              issues: (r.issues?.nodes ?? []).filter((i) => i?.id && i?.number).map((i) => ({
+                id: i.id,
+                number: i.number,
+                title: i.title || `#${i.number}`,
+                state: String(i.state || "OPEN").toUpperCase(),
+                url: i.url || "",
+                repoName: i.repository?.nameWithOwner || slug,
+              })),
+              prs: (r.pullRequests?.nodes ?? []).filter((pr) => pr?.id && pr?.number).map((pr) => ({
+                id: pr.id,
+                number: pr.number,
+                title: pr.title || `#${pr.number}`,
+                state: String(pr.state || "OPEN").toUpperCase(),
+                isDraft: Boolean(pr.isDraft),
+                url: pr.url || "",
+                repoName: pr.repository?.nameWithOwner || slug,
+              })),
+            };
+            ghRepoOptsCache.set(slug, opts);
+            this.repoOptions = opts;
+            const userAvatars = opts.users.map((u) => u.avatarUrl).filter(Boolean);
+            if (userAvatars.length) {
+              this.loadAvatars(userAvatars, seq, cx);
+              cx.timer.after(600, () => setShared("hub.ghView.sidebarTick", Date.now()));
+            }
+          }
+        } catch {}
+      }
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  openSidebarPicker(kind, cx) {
+    if (kind !== "lock") this.ensureRepoOptions(cx);
+    const isPr = this.p?.kind === "pr" || Boolean(this.issue?.pull_request);
+    const locked = Boolean(this.sidebar?.locked ?? this.issue?.locked);
+    openOverlay({
+      mod: "github-view",
+      kind: "popup",
+      at: "pointer",
+      width: kind === "lock" ? 290 : 304,
+      height: kind === "lock" ? (locked ? 136 : 210) : 352,
+      props: {
+        role: "sidebar-picker",
+        viewId: this.viewId,
+        kind,
+        isPr,
+      },
+    });
+  }
+
+  toggleLabel(label, cx) {
+    const slug = this.p?.repoName;
+    const num = this.p?.number;
+    if (!slug || !num || !this.issue || !label?.name) return;
+    const busyKey = `lbl:${label.name.toLowerCase()}`;
+    if (this.pickerBusy.has(busyKey)) return;
+    const prevLabels = [...(this.issue.labels ?? [])];
+    const has = prevLabels.some((l) => String(l.name || "").toLowerCase() === label.name.toLowerCase());
+    this.issue.labels = has
+      ? prevLabels.filter((l) => String(l.name || "").toLowerCase() !== label.name.toLowerCase())
+      : [...prevLabels, { name: label.name, color: label.color || "", description: label.description || "" }];
+    this.pickerBusy.add(busyKey);
+    cx.notify();
+    const seq = this.seq;
+    const [owner, repo] = slug.split("/");
+    const args = has
+      ? ["api", "-X", "DELETE", `repos/${owner}/${repo}/issues/${num}/labels/${encodeURIComponent(label.name)}`]
+      : ["api", "-X", "POST", `repos/${owner}/${repo}/issues/${num}/labels`, "-f", `labels[]=${label.name}`];
+    cx.spawn(async (cx) => {
+      const res = await exec("gh", args, { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
+      if (!res || res.code !== 0) {
+        if (this.issue) this.issue.labels = prevLabels;
+        this.flashSidebarError(`Couldn't ${has ? "remove" : "add"} label "${label.name}": ${res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      setShared("hub.github.request", Date.now());
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  toggleAssignee(user, cx) {
+    const slug = this.p?.repoName;
+    const num = this.p?.number;
+    if (!slug || !num || !this.sidebar || !user?.login) return;
+    const login = user.login;
+    const busyKey = `asg:${login.toLowerCase()}`;
+    if (this.pickerBusy.has(busyKey)) return;
+    const prev = [...(this.sidebar.assignees ?? [])];
+    const has = prev.some((a) => a.login.toLowerCase() === login.toLowerCase());
+    this.sidebar.assignees = has
+      ? prev.filter((a) => a.login.toLowerCase() !== login.toLowerCase())
+      : [...prev, { login, avatarUrl: user.avatarUrl || "" }];
+    this.pickerBusy.add(busyKey);
+    cx.notify();
+    const seq = this.seq;
+    const [owner, repo] = slug.split("/");
+    const args = has
+      ? ["api", "-X", "DELETE", `repos/${owner}/${repo}/issues/${num}/assignees`, "-f", `assignees[]=${login}`]
+      : ["api", "-X", "POST", `repos/${owner}/${repo}/issues/${num}/assignees`, "-f", `assignees[]=${login}`];
+    cx.spawn(async (cx) => {
+      const res = await exec("gh", args, { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
+      if (!res || res.code !== 0) {
+        if (this.sidebar) this.sidebar.assignees = prev;
+        this.flashSidebarError(`Couldn't update assignee ${login}: ${res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      setShared("hub.github.request", Date.now());
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  toggleReviewer(user, cx) {
+    const slug = this.p?.repoName;
+    const num = this.p?.number;
+    if (!slug || !num || !this.sidebar || !user?.login) return;
+    const login = user.login;
+    const busyKey = `rev:${login.toLowerCase()}`;
+    if (this.pickerBusy.has(busyKey)) return;
+    const prevRevs = [...(this.sidebar.reviewers ?? [])];
+    const prevSugs = [...(this.sidebar.suggestedReviewers ?? [])];
+    const existing = prevRevs.find((r) => !r.isTeam && r.login.toLowerCase() === login.toLowerCase());
+    const removingPending = existing?.state === "PENDING";
+    if (removingPending) {
+      this.sidebar.reviewers = prevRevs.filter((r) => r.login.toLowerCase() !== login.toLowerCase());
+    } else {
+      this.sidebar.suggestedReviewers = prevSugs.filter((s) => s.login.toLowerCase() !== login.toLowerCase());
+      this.sidebar.reviewers = existing
+        ? prevRevs.map((r) => (r.login.toLowerCase() === login.toLowerCase() ? { ...r, state: "PENDING" } : r))
+        : [...prevRevs, { login, avatarUrl: user.avatarUrl || "", state: "PENDING", isTeam: false }];
+    }
+    this.pickerBusy.add(busyKey);
+    cx.notify();
+    const seq = this.seq;
+    const [owner, repo] = slug.split("/");
+    const args = removingPending
+      ? ["api", "-X", "DELETE", `repos/${owner}/${repo}/pulls/${num}/requested_reviewers`, "-f", `reviewers[]=${login}`]
+      : ["api", "-X", "POST", `repos/${owner}/${repo}/pulls/${num}/requested_reviewers`, "-f", `reviewers[]=${login}`];
+    cx.spawn(async (cx) => {
+      const res = await exec("gh", args, { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
+      if (!res || res.code !== 0) {
+        if (this.sidebar) {
+          this.sidebar.reviewers = prevRevs;
+          this.sidebar.suggestedReviewers = prevSugs;
+        }
+        this.flashSidebarError(`Couldn't ${removingPending ? "remove" : "request"} reviewer ${login}: ${res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  toggleProject(proj, cx) {
+    const sb = this.sidebar;
+    if (!sb?.nodeId || !proj?.id) return;
+    const busyKey = `prj:${proj.id}`;
+    if (this.pickerBusy.has(busyKey)) return;
+    const prev = [...(sb.projects ?? [])];
+    const existing = prev.find((p) => p.projectId === proj.id);
+    if (existing) {
+      sb.projects = prev.filter((p) => p.projectId !== proj.id);
+    } else {
+      sb.projects = [...prev, { id: "", projectId: proj.id, title: proj.title, url: proj.url || "", status: "" }];
+    }
+    this.pickerBusy.add(busyKey);
+    cx.notify();
+    const seq = this.seq;
+    const args = existing
+      ? ["api", "graphql", "-f", `projectId=${proj.id}`, "-f", `itemId=${existing.id}`, "-f", `query=${DELETE_PROJECT_ITEM_MUTATION}`]
+      : ["api", "graphql", "-f", `projectId=${proj.id}`, "-f", `contentId=${sb.nodeId}`, "-f", `query=${ADD_PROJECT_ITEM_MUTATION}`];
+    cx.spawn(async (cx) => {
+      const res = await exec("gh", args, { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
+      if (!res || res.code !== 0) {
+        sb.projects = prev;
+        this.flashSidebarError(`Couldn't ${existing ? "remove from" : "add to"} project "${proj.title}": ${res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      if (!existing) {
+        try {
+          const itemId = JSON.parse(res.stdout || "{}")?.data?.addProjectV2ItemById?.item?.id;
+          if (itemId) {
+            sb.projects = sb.projects.map((p) => (p.projectId === proj.id ? { ...p, id: itemId } : p));
+          }
+        } catch {}
+      }
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  selectMilestone(ms, cx) {
+    const slug = this.p?.repoName;
+    const num = this.p?.number;
+    if (!slug || !num || !this.sidebar) return;
+    const busyKey = "ms";
+    if (this.pickerBusy.has(busyKey)) return;
+    const prev = this.sidebar.milestone;
+    const clearing = !ms || (prev && prev.number === ms.number);
+    this.sidebar.milestone = clearing ? null : ms;
+    this.pickerBusy.add(busyKey);
+    this.bumpSidebarTick(cx);
+    const seq = this.seq;
+    const [owner, repo] = slug.split("/");
+    cx.spawn(async (cx) => {
+      const res = clearing
+        ? await exec("sh", ["-c", 'printf \'{"milestone":null}\' | gh api -X PATCH "$1" --input - >/dev/null', "sh", `repos/${owner}/${repo}/issues/${num}`], { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }))
+        : await exec("gh", ["api", "-X", "PATCH", `repos/${owner}/${repo}/issues/${num}`, "-F", `milestone=${ms.number}`], { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
+      if (!res || res.code !== 0) {
+        if (this.sidebar) this.sidebar.milestone = prev;
+        this.flashSidebarError(`Couldn't update milestone: ${res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  toggleDevelopmentLink(target, isPr, cx) {
+    const sb = this.sidebar;
+    if (!sb?.nodeId || !target?.id) return;
+    const busyKey = `dev:${target.id}`;
+    if (this.pickerBusy.has(busyKey)) return;
+    const listKey = isPr ? "closingIssues" : "linkedPrs";
+    const prev = [...(sb[listKey] ?? [])];
+    const has = prev.some((x) => x.number === target.number && x.repoName === target.repoName);
+    sb[listKey] = has
+      ? prev.filter((x) => !(x.number === target.number && x.repoName === target.repoName))
+      : [...prev, target];
+    this.pickerBusy.add(busyKey);
+    this.bumpSidebarTick(cx);
+    const seq = this.seq;
+    const issueId = isPr ? target.id : sb.nodeId;
+    const prId = isPr ? sb.nodeId : target.id;
+    const query = has ? REMOVE_CLOSE_ISSUE_REF_MUTATION : ADD_CLOSE_ISSUE_REF_MUTATION;
+    cx.spawn(async (cx) => {
+      const res = await exec("gh", [
+        "api", "graphql",
+        "-f", `issueId=${issueId}`,
+        "-f", `prId=${prId}`,
+        "-f", `query=${query}`,
+      ], { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
+      if (!res || res.code !== 0) {
+        sb[listKey] = prev;
+        this.flashSidebarError(`Couldn't ${has ? "unlink" : "link"} #${target.number}: ${res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  toggleLockConversation(lockReason, cx) {
+    const sb = this.sidebar;
+    if (!sb?.nodeId || this.pickerBusy.has("lock")) return;
+    const prevLocked = Boolean(sb.locked);
+    const prevReason = sb.activeLockReason || "";
+    const nextLocked = !prevLocked;
+    const reason = nextLocked ? (lockReason || "") : "";
+    sb.locked = nextLocked;
+    sb.activeLockReason = reason;
+    this.pickerBusy.add("lock");
+    this.bumpSidebarTick(cx);
+    const seq = this.seq;
+    const args = nextLocked
+      ? (reason
+          ? ["api", "graphql", "-f", `id=${sb.nodeId}`, "-f", `reason=${reason}`, "-f", `query=${LOCK_LOCKABLE_MUTATION}`]
+          : ["api", "graphql", "-f", `id=${sb.nodeId}`, "-f", `query=${LOCK_LOCKABLE_MUTATION}`])
+      : ["api", "graphql", "-f", `id=${sb.nodeId}`, "-f", `query=${UNLOCK_LOCKABLE_MUTATION}`];
+    cx.spawn(async (cx) => {
+      const res = await exec("gh", args, { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete("lock");
+      if (!res || res.code !== 0) {
+        sb.locked = prevLocked;
+        sb.activeLockReason = prevReason;
+        this.flashSidebarError(`Couldn't ${nextLocked ? "lock" : "unlock"} conversation: ${res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  toggleSubscription(cx) {
+    const sb = this.sidebar;
+    if (!sb?.nodeId || this.subToggling) return;
+    const prev = sb.viewerSubscription || "SUBSCRIBED";
+    const next = prev === "SUBSCRIBED" ? "UNSUBSCRIBED" : "SUBSCRIBED";
+    sb.viewerSubscription = next;
+    this.subToggling = true;
+    cx.notify();
+    const seq = this.seq;
+    cx.spawn(async (cx) => {
+      const res = await exec("gh", [
+        "api", "graphql",
+        "-f", `id=${sb.nodeId}`,
+        "-f", `state=${next}`,
+        "-f", `query=${UPDATE_SUBSCRIPTION_MUTATION}`,
+      ], { cwd: "/tmp", timeout: 15_000 }).catch(() => null);
+      if (this.seq !== seq) return;
+      this.subToggling = false;
+      if (!res || res.code !== 0) {
+        sb.viewerSubscription = prev;
+        this.flashSidebarError("Couldn't update notification subscription", cx);
+        return;
+      }
+      try {
+        const updated = JSON.parse(res.stdout || "{}")?.data?.updateSubscription?.subscribable?.viewerSubscription;
+        if (updated) sb.viewerSubscription = String(updated).toUpperCase();
+      } catch {}
+      cx.notify();
+    });
+  }
+
+  requestSuggestedReviewer(sug, cx) {
+    const login = sug?.login;
+    if (!login || !this.p?.repoName || !this.p?.number || this.requestingReviewers.has(login)) return;
+    this.requestingReviewers.add(login);
+    cx.notify();
+    const seq = this.seq;
+    cx.spawn(async (cx) => {
+      const res = await exec("gh", [
+        "pr", "edit", String(this.p.number),
+        "--repo", this.p.repoName,
+        "--add-reviewer", login,
+      ], { cwd: "/tmp", timeout: 20_000 }).catch(() => null);
+      if (this.seq !== seq) return;
+      this.requestingReviewers.delete(login);
+      if (!res || res.code !== 0) {
+        this.flashSidebarError(`Couldn't request review from ${login}`, cx);
+        return;
+      }
+      if (this.sidebar) {
+        this.sidebar.suggestedReviewers = (this.sidebar.suggestedReviewers ?? []).filter((s) => s.login !== login);
+        if (!(this.sidebar.reviewers ?? []).some((r) => r.login.toLowerCase() === login.toLowerCase())) {
+          this.sidebar.reviewers = [
+            ...(this.sidebar.reviewers ?? []),
+            { login, avatarUrl: sug.avatarUrl || "", state: "PENDING", isTeam: false },
+          ];
+        }
+      }
+      cx.notify();
+    });
+  }
+
+  renderSidebarPickerPopup(cx) {
+    shared("hub.ghView.sidebarTick");
+    const gh = ghTheme(theme());
+    const host = ghPickerViews.get(this.p?.viewId);
+    const kind = this.p?.kind;
+    const isPr = Boolean(this.p?.isPr);
+    const closeMe = () => closeOverlay(this.p?.overlay ?? props()?.overlay);
+
+    if (!host) {
+      return v_flex().id("ghsb-pop-empty").size_full().p(14).bg(gh.surface).text_size(12).text_color(gh.fgMuted)
+        .child("Panel closed.");
+    }
+
+    const q = String(this.pickerQuery || "").trim().toLowerCase();
+    const opts = host.repoOptions;
+    const sb = host.sidebar;
+    const issueAuthor = String(host.issue?.user?.login || "").toLowerCase();
+
+    // Lock / Unlock confirmation floating popup
+    if (kind === "lock") {
+      const locked = Boolean(sb?.locked ?? host.issue?.locked);
+      const lockReasons = [
+        ["", "No reason"],
+        ["OFF_TOPIC", "Off-topic"],
+        ["TOO_HEATED", "Too heated"],
+        ["RESOLVED", "Resolved"],
+        ["SPAM", "Spam"],
+      ];
+      return v_flex().id("ghsb-pop-lock").size_full().bg(gh.surface).text_color(gh.fg)
+        .track_focus(this.handle)
+        .on_key_down((ev, cx2) => {
+          if (ev.key === "escape") { closeMe(); cx2.stop_propagation(); }
+        })
+        .child(h_flex().flex_none().w_full().px(12).py(8).gap(6).items_center()
+          .bg(gh.raised).border_b(1).border_color(gh.borderSubtle)
+          .child(svg(locked ? ICON.unlock : ICON.lock).size(13).flex_none().text_color(gh.fgMuted))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(gh.fgStrong)
+            .child(locked ? "Unlock conversation" : "Lock conversation"))
+          .child(div().id("ghsb-pop-lock-x").size(20).rounded(4).flex().items_center().justify_center()
+            .cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => closeMe())
+            .child(svg(ICON.x).size(12).text_color(gh.fgMuted))))
+        .child(v_flex().flex_1().w_full().p(12).gap(10)
+          .when(!locked, (rEl) => rEl
+            .child(div().text_size(11.5).text_color(gh.fgMuted).child("Optionally choose a reason for locking:"))
+            .child(h_flex().w_full().gap(5).flex_wrap().children(lockReasons.map(([val, lbl]) => {
+              const on = this.lockReason === val;
+              return div().id(`ghsb-lr-${val || "none"}`).px(8).py(3).rounded(5).border_1()
+                .border_color(on ? gh.accent : gh.border)
+                .bg(on ? gh.branchBg : gh.raised)
+                .text_size(11.5).font_medium().text_color(on ? gh.link : gh.fgMuted)
+                .cursor_pointer().hover((s) => s.bg(gh.hover))
+                .on_click((_e, cx2) => { this.lockReason = val; cx2.notify(); })
+                .child(lbl);
+            }))))
+          .when(locked, (uEl) => uEl.child(
+            div().text_size(12).line_height(1.4).text_color(gh.fgMuted)
+              .child("Everyone will be able to comment on this thread again.")
+          ))
+          .child(div().flex_1())
+          .child(h_flex().w_full().gap(8).items_center().justify_end()
+            .child(div().id("ghsb-lock-cancel").px(10).py(5).rounded(5)
+              .bg(gh.raised).border_1().border_color(gh.border)
+              .text_size(12).font_medium().text_color(gh.fg)
+              .cursor_pointer().hover((s) => s.bg(gh.hover))
+              .on_click(() => closeMe())
+              .child("Cancel"))
+            .child(div().id("ghsb-lock-go").px(12).py(5).rounded(5)
+              .bg(locked ? gh.openBg : gh.closedBg)
+              .text_size(12).font_semibold().text_color("#ffffff")
+              .cursor_pointer().hover((s) => s.opacity(0.9))
+              .on_click(() => {
+                const reason = this.lockReason;
+                host.enqueueSidebarAction((hCx) => host.toggleLockConversation(reason, hCx));
+                closeMe();
+              })
+              .child(locked ? "Unlock" : "Lock"))));
+    }
+
+    const pickerFrame = (headerTitle, rows, emptyMsg) =>
+      v_flex().id(`ghsb-pop-${kind}`).size_full().min_h(0).bg(gh.surface).text_color(gh.fg)
+        .track_focus(this.handle)
+        .on_key_down((ev, cx2) => {
+          if (ev.key === "escape") { closeMe(); cx2.stop_propagation(); }
+        })
+        // Header + refresh + close
+        .child(h_flex().flex_none().w_full().px(12).py(8).gap(6).items_center()
+          .border_b(1).border_color(gh.borderSubtle).bg(gh.raised)
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(gh.fgStrong).child(headerTitle))
+          .child(div().id(`ghsb-pop-${kind}-ref`).size(22).rounded(4).flex().items_center().justify_center()
+            .cursor_pointer().hover((s) => s.bg(gh.hover)).tooltip("Refresh options")
+            .text_size(12).text_color(gh.fgMuted)
+            .on_click(() => host.enqueueSidebarAction((hCx) => host.ensureRepoOptions(hCx, true)))
+            .child("↻"))
+          .child(div().id(`ghsb-pop-${kind}-x`).size(22).rounded(4).flex().items_center().justify_center()
+            .cursor_pointer().hover((s) => s.bg(gh.hover)).tooltip("Close (Esc)")
+            .on_click(() => closeMe())
+            .child(svg(ICON.x).size(12).text_color(gh.fgMuted))))
+        // Filter input
+        .child(div().flex_none().w_full().p(8).border_b(1).border_color(gh.borderSubtle)
+          .child(div().w_full().h(28).px(8).rounded(6).bg(gh.canvas).border_1().border_color(gh.border)
+            .flex().items_center()
+            .on_mouse_down("left", (_e, cx2) => { try { this.pickerInput.focus(); } catch {} cx2.stop_propagation(); })
+            .child(Input.new(this.pickerInput).flex_1().min_w(0).h_full().text_size(12).text_color(gh.fg))))
+        // Full-height scrollable options list
+        .child(
+          rows.length > 0
+            ? v_flex().id(`ghsb-pop-${kind}-list`).flex_1().min_h(0).w_full().overflow_y_scrollbar().py(4)
+                .children(rows)
+            : div().flex_1().w_full().px(12).py(16).text_size(12).text_color(gh.fgMuted)
+                .child(host.repoOptionsLoading && !opts ? "Loading from GitHub…" : emptyMsg)
+        );
+
+    if (kind === "labels") {
+      const activeSet = new Set((host.issue?.labels ?? []).map((l) => String(l.name || "").toLowerCase()));
+      const list = (opts?.labels ?? [])
+        .filter((l) => !q || l.name.toLowerCase().includes(q) || l.description.toLowerCase().includes(q))
+        .sort((a, b) => Number(activeSet.has(b.name.toLowerCase())) - Number(activeSet.has(a.name.toLowerCase())));
+      const rows = list.map((l, idx) => {
+        const selected = activeSet.has(l.name.toLowerCase());
+        const busy = host.pickerBusy.has(`lbl:${l.name.toLowerCase()}`);
+        const hex = l.color && /^[0-9a-f]{6}$/i.test(l.color) ? `#${l.color}` : gh.fgMuted;
+        return h_flex().id(`ghsb-pkl-${idx}`).flex_none().w_full().px(12).py(7).gap(8).items_start()
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .when(busy, (el) => el.opacity(0.55))
+          .on_click(() => host.enqueueSidebarAction((hCx) => host.toggleLabel(l, hCx)))
+          .child(div().flex_none().w(14).pt(2).when(selected, (c) => c.child(svg(ICON.check).size(12).text_color(gh.fgStrong))))
+          .child(div().flex_none().mt(3).size(11).rounded(6).bg(hex))
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(div().truncate().text_size(12.5).font_semibold().text_color(gh.fgStrong).child(l.name))
+            .when(Boolean(l.description), (d) => d.child(div().truncate().text_size(11).text_color(gh.fgMuted).child(l.description))));
+      });
+      return pickerFrame("Apply labels to this thread", rows, q ? "No matching labels" : "No labels in repository");
+    }
+
+    if (kind === "assignees") {
+      const activeSet = new Set((sb?.assignees ?? []).map((a) => a.login.toLowerCase()));
+      const list = (opts?.users ?? [])
+        .filter((u) => !q || u.login.toLowerCase().includes(q) || u.name.toLowerCase().includes(q))
+        .sort((a, b) => Number(activeSet.has(b.login.toLowerCase())) - Number(activeSet.has(a.login.toLowerCase())));
+      const rows = list.map((u, idx) => {
+        const selected = activeSet.has(u.login.toLowerCase());
+        const busy = host.pickerBusy.has(`asg:${u.login.toLowerCase()}`);
+        return h_flex().id(`ghsb-pka-${idx}`).flex_none().w_full().px(12).py(7).gap(8).items_center()
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .when(busy, (el) => el.opacity(0.55))
+          .on_click(() => host.enqueueSidebarAction((hCx) => host.toggleAssignee(u, hCx)))
+          .child(div().flex_none().w(14).when(selected, (c) => c.child(svg(ICON.check).size(12).text_color(gh.fgStrong))))
+          .child(host.renderAvatar(u.login, u.avatarUrl, gh, 20))
+          .child(v_flex().flex_1().min_w(0).gap(0.5)
+            .child(div().truncate().text_size(12.5).font_semibold().text_color(gh.fgStrong).child(u.login))
+            .when(Boolean(u.name && u.name !== u.login), (n) => n.child(div().truncate().text_size(11).text_color(gh.fgMuted).child(u.name))));
+      });
+      return pickerFrame("Assign up to 10 people", rows, q ? "No matching users" : "No assignable users");
+    }
+
+    if (kind === "reviewers") {
+      const revByLogin = new Map((sb?.reviewers ?? []).filter((r) => !r.isTeam).map((r) => [r.login.toLowerCase(), r]));
+      const list = (opts?.users ?? [])
+        .filter((u) => u.login.toLowerCase() !== issueAuthor)
+        .filter((u) => !q || u.login.toLowerCase().includes(q) || u.name.toLowerCase().includes(q))
+        .sort((a, b) => Number(revByLogin.has(b.login.toLowerCase())) - Number(revByLogin.has(a.login.toLowerCase())));
+      const rows = list.map((u, idx) => {
+        const rev = revByLogin.get(u.login.toLowerCase());
+        const isPending = rev?.state === "PENDING";
+        const busy = host.pickerBusy.has(`rev:${u.login.toLowerCase()}`);
+        return h_flex().id(`ghsb-pkr-${idx}`).flex_none().w_full().px(12).py(7).gap(8).items_center()
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .when(busy, (el) => el.opacity(0.55))
+          .on_click(() => host.enqueueSidebarAction((hCx) => host.toggleReviewer(u, hCx)))
+          .child(div().flex_none().w(14).when(isPending, (c) => c.child(svg(ICON.check).size(12).text_color(gh.fgStrong))))
+          .child(host.renderAvatar(u.login, u.avatarUrl, gh, 20))
+          .child(v_flex().flex_1().min_w(0).gap(0.5)
+            .child(div().truncate().text_size(12.5).font_semibold().text_color(gh.fgStrong).child(u.login))
+            .when(Boolean(u.name && u.name !== u.login), (n) => n.child(div().truncate().text_size(11).text_color(gh.fgMuted).child(u.name))))
+          .when(Boolean(rev && !isPending), (el) => el.child(
+            div().flex_none().text_size(10.5).text_color(gh.fgMuted).child("Re-request")
+          ));
+      });
+      return pickerFrame("Request reviewers", rows, q ? "No matching reviewers" : "No eligible reviewers");
+    }
+
+    if (kind === "projects") {
+      const activeSet = new Set((sb?.projects ?? []).map((p) => p.projectId));
+      const list = (opts?.projects ?? [])
+        .filter((p) => !q || p.title.toLowerCase().includes(q))
+        .sort((a, b) => Number(activeSet.has(b.id)) - Number(activeSet.has(a.id)));
+      const rows = list.map((p, idx) => {
+        const selected = activeSet.has(p.id);
+        const busy = host.pickerBusy.has(`prj:${p.id}`);
+        return h_flex().id(`ghsb-pkp-${idx}`).flex_none().w_full().px(12).py(7).gap(8).items_center()
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .when(busy, (el) => el.opacity(0.55))
+          .on_click(() => host.enqueueSidebarAction((hCx) => host.toggleProject(p, hCx)))
+          .child(div().flex_none().w(14).when(selected, (c) => c.child(svg(ICON.check).size(12).text_color(gh.fgStrong))))
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(gh.fgStrong).child(p.title));
+      });
+      return pickerFrame("Projects", rows, q ? "No matching projects" : "No open projects");
+    }
+
+    if (kind === "milestone") {
+      const activeNum = sb?.milestone?.number || 0;
+      const list = (opts?.milestones ?? []).filter((m) => !q || m.title.toLowerCase().includes(q));
+      const rows = [];
+      if (activeNum && !q) {
+        rows.push(
+          h_flex().id("ghsb-pkm-clear").flex_none().w_full().px(12).py(7).gap(8).items_center()
+            .border_b(1).border_color(gh.borderSubtle)
+            .cursor_pointer().hover((s) => s.bg(gh.hover))
+            .on_click(() => {
+              host.enqueueSidebarAction((hCx) => host.selectMilestone(null, hCx));
+              closeMe();
+            })
+            .child(div().flex_none().w(14).child(svg(ICON.x).size(12).text_color(gh.fgMuted)))
+            .child(div().text_size(12).text_color(gh.fgMuted).child("Clear milestone"))
+        );
+      }
+      list.forEach((m, idx) => {
+        const selected = m.number === activeNum;
+        rows.push(
+          h_flex().id(`ghsb-pkm-${idx}`).flex_none().w_full().px(12).py(7).gap(8).items_center()
+            .cursor_pointer().hover((s) => s.bg(gh.hover))
+            .on_click(() => {
+              host.enqueueSidebarAction((hCx) => host.selectMilestone(m, hCx));
+              closeMe();
+            })
+            .child(div().flex_none().w(14).when(selected, (c) => c.child(svg(ICON.check).size(12).text_color(gh.fgStrong))))
+            .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(gh.fgStrong).child(m.title))
+            .child(div().flex_none().text_size(11).text_color(gh.fgMuted).child(`${Math.round(m.progress)}%`))
+        );
+      });
+      return pickerFrame("Set milestone", rows, q ? "No matching milestones" : "No open milestones");
+    }
+
+    if (kind === "development") {
+      const existing = isPr ? (sb?.closingIssues ?? []) : (sb?.linkedPrs ?? []);
+      const linkedNums = new Set(existing.map((x) => `${x.repoName}#${x.number}`));
+      const poolMap = new Map();
+      for (const x of existing) if (x.id) poolMap.set(`${x.repoName}#${x.number}`, x);
+      for (const x of (isPr ? (opts?.issues ?? []) : (opts?.prs ?? []))) {
+        const k = `${x.repoName}#${x.number}`;
+        if (!poolMap.has(k)) poolMap.set(k, x);
+      }
+      const list = [...poolMap.values()]
+        .filter((x) => !q || String(x.number).includes(q) || x.title.toLowerCase().includes(q))
+        .sort((a, b) => Number(linkedNums.has(`${b.repoName}#${b.number}`)) - Number(linkedNums.has(`${a.repoName}#${a.number}`)));
+      const rows = list.map((item, idx) => {
+        const selected = linkedNums.has(`${item.repoName}#${item.number}`);
+        const busy = host.pickerBusy.has(`dev:${item.id}`);
+        const icon = isPr
+          ? (item.state === "CLOSED" ? ICON.issueClosed : ICON.issueOpen)
+          : (item.isDraft ? ICON.prDraft : item.state === "MERGED" ? ICON.prMerged : item.state === "CLOSED" ? ICON.prClosed : ICON.prOpen);
+        const color = isPr
+          ? (item.state === "CLOSED" ? gh.mergedIcon : gh.openIcon)
+          : (item.isDraft ? gh.draftIcon : item.state === "MERGED" ? gh.mergedIcon : item.state === "CLOSED" ? gh.closedIcon : gh.openIcon);
+        return h_flex().id(`ghsb-pkd-${idx}`).flex_none().w_full().px(12).py(7).gap(7).items_start()
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .when(busy, (el) => el.opacity(0.55))
+          .on_click(() => host.enqueueSidebarAction((hCx) => host.toggleDevelopmentLink(item, isPr, hCx)))
+          .child(div().flex_none().w(14).pt(1).when(selected, (c) => c.child(svg(ICON.check).size(12).text_color(gh.fgStrong))))
+          .child(div().flex_none().pt(1).child(svg(icon).size(13.5).text_color(color)))
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(div().truncate().text_size(12.5).font_semibold().text_color(gh.fgStrong).child(item.title))
+            .child(div().text_size(11).text_color(gh.fgMuted).child(`#${item.number}`)));
+      });
+      return pickerFrame(isPr ? "Link an issue" : "Link a pull request", rows, q ? "No matches" : (isPr ? "No open issues" : "No open pull requests"));
+    }
+
+    return div();
+  }
+
+  renderSidebar(isPr, gh, mono, cx, stacked = false) {
+    const sb = this.sidebar;
+    const url = this.issue?.html_url || this.p?.url || "";
+    const labels = this.issue?.labels ?? [];
+    const issueAuthor = this.issue?.user?.login ?? "";
+    const reviewers = sb?.reviewers ?? [];
+    const suggested = sb?.suggestedReviewers ?? [];
+    const assignees = sb?.assignees ?? (this.issue?.assignees ?? []).map((a) => ({ login: a.login, avatarUrl: a.avatar_url || "" }));
+    const projects = sb?.projects ?? [];
+    const milestone = sb?.milestone ?? null;
+    const closingIssues = sb?.closingIssues ?? [];
+    const linkedPrs = sb?.linkedPrs ?? [];
+    const linkedBranches = sb?.linkedBranches ?? [];
+    const participants = sb?.participants ?? (issueAuthor ? [{ login: issueAuthor, avatarUrl: this.issue?.user?.avatar_url || "" }] : []);
+    const participantsTotal = sb?.participantsTotal || participants.length;
+    const locked = Boolean(sb?.locked ?? this.issue?.locked);
+    const lockReason = sb?.activeLockReason || this.issue?.active_lock_reason || "";
+    const subState = sb?.viewerSubscription || "";
+    const isSubscribed = subState === "SUBSCRIBED";
+    const isAuthorViewer = Boolean(this.viewerLogin && issueAuthor && this.viewerLogin.toLowerCase() === issueAuthor.toLowerCase());
+    const lockBusy = this.pickerBusy.has("lock");
+
+    const section = (id, title, bodyEl, opts = {}) => {
+      const { first = false, last = false, rightEl = null, pickerKind = null } = opts;
+      return v_flex().id(`ghsb-${id}`).flex_none().w_full()
+        .pt(first ? 0 : 14).pb(last ? 0 : 14).gap(8)
+        .when(!last, (el) => el.border_b(1).border_color(gh.borderMuted))
+        .child(h_flex().id(`ghsb-${id}-hdr`).w_full().items_center().justify_between().gap(8)
+          .when(Boolean(pickerKind), (el) => el.cursor_pointer().on_click((_e, cx2) => this.openSidebarPicker(pickerKind, cx2)))
+          .child(div().text_size(12).font_semibold().text_color(gh.fgMuted)
+            .when(Boolean(pickerKind), (el) => el.hover((s) => s.text_color(gh.link)))
+            .child(title))
+          .when(Boolean(rightEl), (el) => el.child(rightEl))
+          .when(!rightEl && Boolean(pickerKind), (el) => el.child(
+            div().id(`ghsb-${id}-gear`).size(20).rounded(4).flex().items_center().justify_center()
+              .hover((s) => s.bg(gh.hover))
+              .tooltip(`Edit ${title.toLowerCase()}`)
+              .child(svg(ICON.gear).size(14).text_color(gh.fgMuted))
+          )))
+        .child(bodyEl);
+    };
+
+    const labelPill = (l, key) => {
+      const hex = l.color && /^[0-9a-f]{6}$/i.test(l.color) ? `#${l.color}` : null;
+      return div().id(key).px(8).py(1.5).rounded(12).text_size(11.5).font_medium()
+        .bg(hex ? `${hex}26` : gh.raised).border_1().border_color(hex ? `${hex}66` : gh.border).text_color(hex ?? gh.fgMuted)
+        .child(l.name);
+    };
+
+    const reviewStateIcon = (st) => {
+      if (st === "APPROVED") return div().flex_none().tooltip("Approved").child(svg(ICON.check).size(14).text_color(gh.addFg));
+      if (st === "CHANGES_REQUESTED") return div().flex_none().tooltip("Changes requested").child(svg(ICON.x).size(14).text_color(gh.delFg));
+      if (st === "PENDING") return div().flex_none().size(8).rounded(4).bg(gh.warnFg).tooltip("Awaiting requested review");
+      return div().flex_none().tooltip("Commented").child(svg(ICON.discussion).size(13).text_color(gh.fgMuted));
+    };
+
+    const userRow = (id, u, rightEl = null) =>
+      h_flex().id(id).w_full().gap(8).items_center()
+        .child(h_flex().flex_1().min_w(0).gap(8).items_center()
+          .when(!u.isTeam, (el) => el.cursor_pointer().on_click(() => openUrl(`https://github.com/${u.login}`)))
+          .child(this.renderAvatar(u.login, u.avatarUrl, gh, 20))
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(gh.fgStrong)
+            .when(!u.isTeam, (el) => el.hover((s) => s.text_color(gh.link)))
+            .child(u.login)))
+        .when(Boolean(rightEl), (el) => el.child(rightEl));
+
+    const devItemIcon = (item, kind) => {
+      if (kind === "issue") {
+        const closed = item.state === "CLOSED";
+        return svg(closed ? ICON.issueClosed : ICON.issueOpen).size(15).flex_none()
+          .text_color(closed ? gh.mergedIcon : gh.openIcon);
+      }
+      const icon = item.isDraft ? ICON.prDraft : item.state === "MERGED" ? ICON.prMerged : item.state === "CLOSED" ? ICON.prClosed : ICON.prOpen;
+      const color = item.isDraft ? gh.draftIcon : item.state === "MERGED" ? gh.mergedIcon : item.state === "CLOSED" ? gh.closedIcon : gh.openIcon;
+      return svg(icon).size(15).flex_none().text_color(color);
+    };
+
+    const openLinkedItem = (kind, item) => {
+      openGhTab(kind, {
+        repo: item.repoName === this.p?.repoName ? this.p?.repo : null,
+        repoName: item.repoName,
+        number: item.number,
+        title: item.title,
+        url: item.url,
+      });
+    };
+
+    const subReason = isSubscribed
+      ? (isAuthorViewer
+          ? "You're receiving notifications because you authored the thread."
+          : "You're receiving notifications because you're subscribed to this thread.")
+      : "You're not receiving notifications from this thread.";
+
+    return v_flex().id("gh-sidebar")
+      .when(!stacked, (el) => el.w(280).flex_none())
+      .when(stacked, (el) => el.w_full().pt(16).mt(8).border_t(1).border_color(gh.borderMuted))
+      // 1. Reviewers (PRs only)
+      .when(isPr, (el) => el.child(section("reviewers", "Reviewers",
+        v_flex().w_full().gap(8)
+          .when(reviewers.length > 0, (rEl) => rEl.child(
+            v_flex().w_full().gap(7).children(reviewers.map((r, ri) =>
+              userRow(`ghsb-rev-${ri}`, r, reviewStateIcon(r.state))
+            ))
+          ))
+          .when(suggested.length > 0, (sEl) => sEl.child(
+            v_flex().w_full().gap(6).when(reviewers.length > 0, (x) => x.pt(4))
+              .child(div().text_size(11.5).text_color(gh.fgMuted).child("Suggestions"))
+              .children(suggested.slice(0, 5).map((sug, si) => {
+                const busy = this.requestingReviewers.has(sug.login);
+                return userRow(`ghsb-sug-${si}`, sug,
+                  div().id(`ghsb-req-${si}`).flex_none().text_size(12).font_medium()
+                    .text_color(busy ? gh.fgMuted : gh.link)
+                    .when(!busy, (b) => b.cursor_pointer().hover((s) => s.underline())
+                      .on_click((_e, cx2) => this.requestSuggestedReviewer(sug, cx2)))
+                    .child(busy ? "Requesting…" : "Request")
+                );
+              }))
+          ))
+          .when(reviewers.length === 0 && suggested.length === 0, (empty) => empty.child(
+            div().text_size(12).text_color(gh.fgMuted).child("No reviews")
+          )),
+        { first: true, pickerKind: "reviewers" }
+      )))
+      // 2. Assignees
+      .child(section("assignees", "Assignees",
+        assignees.length > 0
+          ? v_flex().w_full().gap(7).children(assignees.map((a, ai) => userRow(`ghsb-asg-${ai}`, a)))
+          : h_flex().gap(0).items_center().text_size(12).text_color(gh.fgMuted)
+              .child(div().child(this.viewerLogin ? "No one—" : "No one assigned"))
+              .when(Boolean(this.viewerLogin), (el) => el.child(
+                div().id("ghsb-assign-self").cursor_pointer().text_color(gh.fgMuted)
+                  .hover((s) => s.text_color(gh.link).underline())
+                  .on_click((_e, cx2) => this.toggleAssignee({ login: this.viewerLogin, avatarUrl: "" }, cx2))
+                  .child("assign yourself")
+              )),
+        { first: !isPr, pickerKind: "assignees" }
+      ))
+      // 3. Labels
+      .child(section("labels", "Labels",
+        labels.length > 0
+          ? h_flex().w_full().gap(6).flex_wrap().children(labels.map((l, li) => labelPill(l, `ghsb-lbl-${li}`)))
+          : div().text_size(12).text_color(gh.fgMuted).child("None yet"),
+        { pickerKind: "labels" }
+      ))
+      // 4. Projects
+      .child(section("projects", "Projects",
+        projects.length > 0
+          ? v_flex().w_full().gap(6).children(projects.map((pr, pi) =>
+              h_flex().id(`ghsb-prj-${pi}`).w_full().px(8).py(6).gap(6).items_center().rounded(6)
+                .bg(gh.surface).border_1().border_color(gh.borderSubtle)
+                .when(Boolean(pr.url), (x) => x.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => openUrl(pr.url)))
+                .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(gh.fgStrong).child(pr.title))
+                .when(Boolean(pr.status), (x) => x.child(
+                  div().flex_none().px(6).py(1).rounded(10).bg(gh.raised).border_1().border_color(gh.border)
+                    .text_size(10.5).text_color(gh.fgMuted).child(pr.status)
+                ))
+            ))
+          : div().text_size(12).text_color(gh.fgMuted).child("None yet"),
+        { pickerKind: "projects" }
+      ))
+      // 5. Milestone
+      .child(section("milestone", "Milestone",
+        milestone
+          ? v_flex().w_full().gap(6)
+              .child(div().w_full().h(6).rounded(3).bg(gh.raised).overflow_hidden()
+                .child(div().h_full().w(`${Math.max(0, Math.min(100, Math.round(milestone.progress)))}%`).bg(gh.openBg)))
+              .child(div().id("ghsb-ms-link").text_size(12.5).font_semibold().text_color(gh.fgStrong)
+                .when(Boolean(milestone.url), (x) => x.cursor_pointer().hover((s) => s.text_color(gh.link).underline()).on_click(() => openUrl(milestone.url)))
+                .child(milestone.title))
+          : div().text_size(12).text_color(gh.fgMuted).child("No milestone"),
+        { pickerKind: "milestone" }
+      ))
+      // 6. Development
+      .child(section("development", "Development",
+        isPr
+          ? v_flex().w_full().gap(8)
+              .child(div().w_full().text_size(12).line_height(1.4).text_color(gh.fgMuted)
+                .child("Successfully merging this pull request may close these issues."))
+              .when(closingIssues.length > 0, (list) => list.child(
+                v_flex().w_full().gap(6).children(closingIssues.map((ci, idx) =>
+                  h_flex().id(`ghsb-dev-i-${idx}`).w_full().gap(7).items_start().cursor_pointer()
+                    .tooltip(`${ci.repoName}#${ci.number}`)
+                    .on_click(() => openLinkedItem("issue", ci))
+                    .child(div().pt(1).flex_none().child(devItemIcon(ci, "issue")))
+                    .child(div().flex_1().min_w(0).text_size(12.5).font_semibold().line_height(1.35).text_color(gh.fgStrong)
+                      .hover((s) => s.text_color(gh.link).underline())
+                      .child(ci.title))
+                ))
+              ))
+              .when(closingIssues.length === 0, (empty) => empty.child(
+                div().text_size(12).text_color(gh.fgMuted).child("None yet")
+              ))
+          : v_flex().w_full().gap(7)
+              .when(linkedPrs.length > 0, (list) => list.child(
+                v_flex().w_full().gap(6).children(linkedPrs.map((lp, idx) =>
+                  h_flex().id(`ghsb-dev-p-${idx}`).w_full().gap(7).items_start().cursor_pointer()
+                    .tooltip(`${lp.repoName}#${lp.number}`)
+                    .on_click(() => openLinkedItem("pr", lp))
+                    .child(div().pt(1).flex_none().child(devItemIcon(lp, "pr")))
+                    .child(div().flex_1().min_w(0).text_size(12.5).font_semibold().line_height(1.35).text_color(gh.fgStrong)
+                      .hover((s) => s.text_color(gh.link).underline())
+                      .child(lp.title))
+                ))
+              ))
+              .when(linkedBranches.length > 0, (list) => list.child(
+                v_flex().w_full().gap(5).children(linkedBranches.map((br, idx) =>
+                  h_flex().id(`ghsb-dev-b-${idx}`).w_full().gap(6).items_center()
+                    .child(svg(ICON.gitBranch).size(13).flex_none().text_color(gh.fgMuted))
+                    .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(11.5).text_color(gh.fg).child(br))
+                ))
+              ))
+              .when(linkedPrs.length === 0 && linkedBranches.length === 0, (empty) => empty.child(
+                div().text_size(12).text_color(gh.fgMuted).child("No branches or pull requests")
+              )),
+        { pickerKind: "development" }
+      ))
+      // 7. Notifications
+      .child(section("notifications", "Notifications",
+        v_flex().w_full().gap(8)
+          .child(h_flex().id("ghsb-sub-btn").w_full().h(30).px(12).gap(6).items_center().justify_center().rounded(6)
+            .bg(gh.raised).border_1().border_color(gh.border)
+            .text_size(12.5).font_semibold().text_color(gh.fgStrong)
+            .when(Boolean(sb?.nodeId) && sb?.viewerCanSubscribe !== false && !this.subToggling, (b) =>
+              b.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click((_e, cx2) => this.toggleSubscription(cx2))
+            )
+            .when(this.subToggling, (b) => b.opacity(0.6))
+            .child(svg(isSubscribed ? ICON.bellSlash : ICON.bell).size(14).text_color(gh.fgMuted))
+            .child(this.subToggling ? "Updating…" : isSubscribed ? "Unsubscribe" : "Subscribe"))
+          .child(div().w_full().text_size(11.5).line_height(1.4).text_color(gh.fgMuted).child(subReason)),
+        {
+          rightEl: url
+            ? div().id("ghsb-notif-custom").text_size(11.5).text_color(gh.fgMuted)
+                .cursor_pointer().hover((s) => s.text_color(gh.link))
+                .on_click(() => openUrl(url))
+                .child("Customize")
+            : null,
+        }
+      ))
+      // 8. Participants
+      .child(section("participants", `${participantsTotal} participant${participantsTotal === 1 ? "" : "s"}`,
+        h_flex().w_full().gap(6).flex_wrap().items_center().children(
+          participants.slice(0, 24).map((u, idx) =>
+            div().id(`ghsb-part-${idx}`).cursor_pointer().tooltip(u.login)
+              .on_click(() => openUrl(`https://github.com/${u.login}`))
+              .child(this.renderAvatar(u.login, u.avatarUrl, gh, 26))
+          )
+        )
+      ))
+      // 9. Lock conversation footer (opens floating confirm popup)
+      .child(v_flex().id("ghsb-lock-wrap").flex_none().w_full().pt(14).gap(6)
+        .child(h_flex().id("ghsb-lock").gap(7).items_center()
+          .when(Boolean(sb?.nodeId) && !lockBusy, (x) => x.cursor_pointer().on_click((_e, cx2) => this.openSidebarPicker("lock", cx2)))
+          .when(lockBusy, (x) => x.opacity(0.6))
+          .child(svg(locked ? ICON.unlock : ICON.lock).size(14).flex_none().text_color(gh.fgMuted))
+          .child(div().text_size(12.5).font_semibold().text_color(gh.fgStrong)
+            .hover((s) => s.text_color(gh.link))
+            .child(lockBusy ? "Updating…" : locked ? "Unlock conversation" : "Lock conversation")))
+        .when(locked && Boolean(lockReason), (el) => el.child(
+          div().text_size(11.5).text_color(gh.fgMuted).child(`Locked as ${String(lockReason).toLowerCase().replace(/_/g, " ")}`)
+        )));
+  }
+
   renderFilesTab(gh, cx) {
     const files = this.pr?.files ?? [];
     if (!files.length) return div().p(24).text_color(gh.fgMuted).child("No changed files");
@@ -2134,6 +3494,9 @@ export default class GhView extends RichView {
   render(cx) {
     if (this.lightbox) return this.lightbox.render(cx);
     if (this.p?.role === "conflict-agent-menu") return this.renderConflictAgentPopup();
+    if (this.p?.role === "sidebar-picker") return this.renderSidebarPickerPopup(cx);
+    shared("hub.ghView.sidebarTick");
+    this.drainSidebarActions(cx);
     const gh = ghTheme(theme());
     const mono = settings().font_family ?? "JetBrains Mono";
     const p = this.p;
@@ -2150,8 +3513,13 @@ export default class GhView extends RichView {
         ? { label: "Closed", bg: gh.mergedBg, fg: gh.mergedFg, icon: ICON.issueClosed }
         : { label: "Open", bg: gh.openBg, fg: gh.openFg, icon: ICON.issueOpen });
 
-    const maxPageW = 1012;
-    const contentW = Math.min(Math.max(360, this.width - 48), maxPageW);
+    const showSidebar = this.tab === "conversation" && Boolean(this.issue);
+    const wideSidebar = showSidebar && this.width >= 900;
+    const sidebarW = 280;
+    const sidebarGap = 24;
+    const maxPageW = wideSidebar ? 1280 : 1012;
+    const availPageW = Math.min(Math.max(360, this.width - 48), maxPageW);
+    const contentW = wideSidebar ? Math.max(360, availPageW - sidebarW - sidebarGap) : availPageW;
     const showAvatars = contentW >= 640;
     const title = this.issue?.title ?? p.title ?? `#${p.number ?? ""}`;
     const labels = this.issue?.labels ?? [];
@@ -2333,10 +3701,12 @@ export default class GhView extends RichView {
             .child(h_flex().w_full().gap(8).flex_wrap().items_baseline()
               .child(div().text_size(24).font_semibold().line_height(1.25).text_color(gh.fgStrong).child(title))
               .child(div().text_size(24).text_color(gh.fgMuted).child(`#${p.number ?? ""}`)))
-            .when(labels.length > 0, (x) => x.child(h_flex().gap(6).flex_wrap().children(labels.map((l, i) => labelPill(l, `ghvl-${i}`))))))
-          // Conversation tab
-          .when(this.tab === "conversation", (conv) => conv
-            .child(v_flex().flex_none().w_full().max_w(maxPageW).gap(0)
+            .when(labels.length > 0 && !wideSidebar, (x) => x.child(h_flex().gap(6).flex_wrap().children(labels.map((l, i) => labelPill(l, `ghvl-${i}`))))))
+          // Conversation tab (two-column with GitHub sidebar when wide, stacked when narrow)
+          .when(this.tab === "conversation", (conv) => {
+            const timelineCol = v_flex().min_w(0).w_full().gap(0)
+              .when(wideSidebar, (el) => el.flex_1())
+              .when(!wideSidebar, (el) => el.flex_none())
             // Issue / PR description card
             .child(div().flex_none().w_full().child(
               this.renderCommentCard({
@@ -2463,7 +3833,21 @@ export default class GhView extends RichView {
             // PR Mergeability, Conflicts, CI Checks, and Merge Action Box
             .when(isPr && Boolean(this.pr), (el) => el.child(
               this.renderMergeBox(gh, mono, showAvatars, checks, failedChecks, pendingChecks, cx)
-            ))))
+            ));
+
+            if (wideSidebar) {
+              return conv.child(
+                h_flex().flex_none().w_full().max_w(maxPageW).gap(sidebarGap).items_start()
+                  .child(timelineCol)
+                  .child(this.renderSidebar(isPr, gh, mono, cx, false))
+              );
+            }
+            return conv.child(
+              v_flex().flex_none().w_full().max_w(maxPageW).gap(0)
+                .child(timelineCol)
+                .child(this.renderSidebar(isPr, gh, mono, cx, true))
+            );
+          })
           // Commits tab
           .when(this.tab === "commits", (cm) => cm.child(this.renderCommitsTab(gh, cx)))
           // Files Changed tab
