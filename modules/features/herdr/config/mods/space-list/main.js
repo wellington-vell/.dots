@@ -4,7 +4,7 @@
 // switch, right-click for its menu, drag to reorder.
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle, HoverCard } from "gpui-base";
 import { spaces, machines, panes, agents, terminals, focused, props, run, openOverlay, exec, hc, notify, theme, shared, setShared, setAgentOrder, watchFolder, window, nextCommand, checking } from "herdr";
 import { narrow, tipWithKey, sidebarKey, toggleSidebar } from "./lib/workspace.js";
 import {
@@ -76,6 +76,7 @@ export function tone(t, status) {
 
 const RAIL_SAYS = { working: "working", blocked: "needs you", done: "done", idle: "idle" };
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
+const STACK_RANK = { blocked: 4, working: 3, done: 2, idle: 1 };
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const cleanAgentTitle = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
@@ -183,6 +184,10 @@ export default class Spaces extends View {
     this.overPin = null;
     this.hoveredRow = null;
     this.hoveredAgent = null;
+    this.hoveredStackTrigger = null;
+    this.hoveredStackCard = null;
+    this.stackFront = new Map(); // spaceId -> { address, at }
+    this.stackWheelState = new Map(); // spaceId -> { accum, at, dir }
     this.gitSyncing = new Map(); // where() -> "pull" | "push"
     this.pendingColors = new Map(); // pinKey -> color to restore when waking a pinned space
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
@@ -1579,30 +1584,410 @@ export default class Spaces extends View {
       }));
   }
 
-  renderRail(t, sp, ps, colors) {
-    const rows = this.ordered();
-    const allAgents = agents();
-    const pinnedAgents = allAgents.filter((a) => a.pinned);
-    const pinAddr = new Set(pinnedAgents.map((a) => a.address));
-    const bySpace = new Map();
-    for (const a of allAgents) {
-      if (pinAddr.has(a.address)) continue;
-      if (!bySpace.has(a.space)) bySpace.set(a.space, []);
-      bySpace.get(a.space).push(a);
+  handleStackScroll(spaceId, flat, frontIdx, curFocusedAddr, focusEntry, e, cx) {
+    cx.stop_propagation();
+    const lines = e.delta_lines;
+    const rawY = lines ? lines.y : (e.delta?.y ?? 0);
+    const rawX = lines ? lines.x : (e.delta?.x ?? 0);
+    const primary = Math.abs(rawY) >= Math.abs(rawX) ? rawY : rawX;
+    if (!primary) return;
+
+    let step = 0;
+    const now = Date.now();
+    if (lines) {
+      const prev = this.stackWheelState.get(spaceId);
+      if (prev && now - prev.at < 50 && Math.sign(prev.dir) === Math.sign(primary)) return;
+      step = primary < 0 ? 1 : -1;
+      this.stackWheelState.set(spaceId, { accum: 0, at: now, dir: primary });
+    } else {
+      const prev = this.stackWheelState.get(spaceId);
+      const stale = !prev || now - prev.at > 220 || e.touch_phase === "started";
+      let accum = (stale ? 0 : prev.accum) + primary;
+      if (Math.abs(accum) >= 28) {
+        step = accum < 0 ? 1 : -1;
+        accum = 0;
+      }
+      this.stackWheelState.set(spaceId, { accum, at: now, dir: primary });
     }
 
-    const leads = leadPanesByTab(ps);
-    const tabs = new Map(sp.flatMap((s) => s.tabs ?? []).map((tab) => [tab.id, tab]));
-    const tabCounts = new Map();
-    for (const a of allAgents) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
-    const agentLabel = (a) => {
-      const tab = tabs.get(a.tab);
-      const many = (tabCounts.get(a.tab) ?? 0) > 1;
-      const raw = tab
-        ? agentTabTitle(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab))
-        : (a.title || a.program?.name || "");
-      return /^\d+$/.test(raw) ? (a.program?.name || raw) : raw;
+    if (!step) return;
+    const nextIdx = (frontIdx + step + flat.length) % flat.length;
+    const next = flat[nextIdx];
+    if (!next) return;
+    const openInHerdr = Boolean(e.modifiers?.alt);
+    if (openInHerdr) {
+      this.stackFront.set(spaceId, { address: next.address, at: now, preview: false, baseFocused: next.address });
+      focusEntry(next);
+    } else {
+      this.stackFront.set(spaceId, { address: next.address, at: now, preview: true, baseFocused: curFocusedAddr });
+    }
+    cx.notify();
+  }
+
+  railAgentStack({ w, g }, topList, flat, ctx, ps, colors, t, now) {
+    const total = flat.length;
+    const workingCount = flat.filter((x) => x.status === "working").length;
+    const needCount = flat.filter((x) => x.status === "blocked").length;
+    const doneCount = flat.filter((x) => x.status === "done").length;
+    const hovered = this.hoveredStackTrigger === w.id || this.hoveredStackCard === w.id;
+
+    // Pick front card in natural space order (matching hover card): recent Alt+scroll or active
+    // plain-scroll preview first (until focus changes externally), then focused agent, else urgency.
+    const saved = this.stackFront.get(w.id);
+    const savedIdx = saved ? flat.findIndex((x) => x.address === saved.address) : -1;
+    const focusedIdx = flat.findIndex((x) => x.focused);
+    const curFocusedAddr = focusedIdx >= 0 ? flat[focusedIdx].address : null;
+    const recentFocusScroll = savedIdx >= 0 && !saved.preview && now - saved.at < 400;
+    const activePreview = savedIdx >= 0 && Boolean(saved.preview) && saved.baseFocused === curFocusedAddr;
+    let frontIdx = (recentFocusScroll || activePreview)
+      ? savedIdx
+      : focusedIdx >= 0
+        ? focusedIdx
+        : savedIdx;
+    if (frontIdx < 0) {
+      let best = 0;
+      for (let i = 1; i < flat.length; i++) {
+        if ((STACK_RANK[flat[i].status] ?? 0) > (STACK_RANK[flat[best].status] ?? 0)) best = i;
+      }
+      frontIdx = best;
+    }
+
+    const layers = Math.min(3, total);
+    const visible = [];
+    for (let d = 0; d < layers; d++) visible.push(flat[(frontIdx + d) % total]);
+
+    const specs = layers >= 3
+      ? [
+          { size: 21, icon: 13, radius: 6, rest: { x: 7, y: 8, op: 1 }, hover: { x: 9, y: 12, op: 1 } },
+          { size: 18, icon: 11, radius: 5, rest: { x: 4, y: 4, op: 0.88 }, hover: { x: 4, y: 5, op: 0.96 } },
+          { size: 16, icon: 10, radius: 5, rest: { x: 1, y: 1, op: 0.72 }, hover: { x: 0, y: 0, op: 0.90 } },
+        ]
+      : [
+          { size: 21, icon: 13, radius: 6, rest: { x: 7, y: 6, op: 1 }, hover: { x: 9, y: 9, op: 1 } },
+          { size: 18, icon: 11, radius: 5, rest: { x: 2, y: 1, op: 0.82 }, hover: { x: 0, y: 0, op: 0.96 } },
+        ];
+
+    const focusEntry = (entry) => {
+      if (!entry) return;
+      if (entry.kind === "agent") run("pane.focus", { pane: entry.pane });
+      else if (ctx.listed.has(entry.address)) run("pane.focus", { terminal: entry.address });
+      else run("terminal.peek", { terminal: entry.address });
     };
+
+    const cardEls = [];
+    for (let depth = layers - 1; depth >= 0; depth--) {
+      const entry = visible[depth];
+      const spec = specs[depth];
+      const pos = hovered ? spec.hover : spec.rest;
+      const isFrontFocused = depth === 0 && (entry.focused || recentFocusScroll);
+      const isFrontPreview = depth === 0 && activePreview && !isFrontFocused;
+      const bg = depth === 0
+        ? (isFrontFocused ? t.selected : (hovered ? t.hover : t.raised))
+        : t.raised;
+      const borderColor = entry.status === "blocked"
+        ? t.blocked
+        : entry.status === "working"
+          ? t.working
+          : (isFrontFocused || isFrontPreview)
+            ? t.accent
+            : t.input;
+
+      cardEls.push(
+        div()
+          .id(`rail-stack-card-${w.id}-${entry.address}`)
+          .absolute()
+          .left(pos.x)
+          .top(pos.y)
+          .w(spec.size)
+          .h(spec.size)
+          .rounded(spec.radius)
+          .bg(bg)
+          .border_1()
+          .border_color(borderColor)
+          .when(depth === 0, (el) => el.shadow_sm())
+          .opacity(pos.op)
+          .spring("left", { response: 210, damping: 0.8 })
+          .spring("top", { response: 210, damping: 0.8 })
+          .spring("width", { response: 210, damping: 0.84 })
+          .spring("height", { response: 210, damping: 0.84 })
+          .transition("opacity", 140)
+          .flex()
+          .items_center()
+          .justify_center()
+          .child(
+            div()
+              .when(depth === 0 && (entry.status === "idle" || !entry.status) && !isFrontFocused && !isFrontPreview, (el) => el.opacity(0.84))
+              .child(agentProgramIcon(entry.program, spec.icon, t.foreground, t.dim)),
+          ),
+      );
+    }
+
+    const countBadge = div()
+      .absolute()
+      .top(0)
+      .right(0)
+      .min_w(13)
+      .h(13)
+      .px(3)
+      .rounded(7)
+      .flex()
+      .items_center()
+      .justify_center()
+      .text_size(8.5)
+      .font_bold()
+      .when(needCount > 0, (el) => el.bg(t.blocked).text_color("#ffffff"))
+      .when(needCount === 0 && workingCount > 0, (el) => el.bg(t.chrome).border_1().border_color(t.working).text_color(t.working))
+      .when(needCount === 0 && workingCount === 0 && doneCount > 0, (el) => el.bg(t.done).text_color("#ffffff"))
+      .when(needCount === 0 && workingCount === 0 && doneCount === 0, (el) => el.bg(t.chrome).border_1().border_color(t.input).text_color(t.muted))
+      .child(total > 9 ? "9+" : String(total));
+
+    const onScroll = (e, cx) => this.handleStackScroll(w.id, flat, frontIdx, curFocusedAddr, focusEntry, e, cx);
+
+    const trigger = div()
+      .id(`rail-stack-${w.id}`)
+      .relative()
+      .w(30)
+      .h(layers >= 3 ? 34 : 30)
+      .flex_none()
+      .cursor_pointer()
+      .on_hover((over, cx) => {
+        const next = over ? w.id : (this.hoveredStackTrigger === w.id ? null : this.hoveredStackTrigger);
+        if (next !== this.hoveredStackTrigger) {
+          this.hoveredStackTrigger = next;
+          cx.notify();
+        }
+      })
+      .on_scroll_wheel(onScroll)
+      .on_click((_e, cx) => {
+        const front = flat[frontIdx];
+        const target = (activePreview && front && !front.focused)
+          ? front
+          : focusedIdx >= 0
+            ? flat[(focusedIdx + 1) % flat.length]
+            : front;
+        if (!target) return;
+        this.stackFront.set(w.id, { address: target.address, at: Date.now(), preview: false, baseFocused: target.address });
+        focusEntry(target);
+        cx.notify();
+      })
+      .children(cardEls)
+      .child(countBadge)
+      .when(workingCount > 1, (el) => el.child(
+        h_flex()
+          .absolute()
+          .bottom(0)
+          .right(0)
+          .h(13)
+          .px(3)
+          .gap(2)
+          .rounded(7)
+          .bg(t.chrome)
+          .border_1()
+          .border_color(t.working)
+          .items_center()
+          .justify_center()
+          .child(svg("mods/workspace-chrome/spinner.svg").size(7).flex_none().text_color(t.working).spin(900))
+          .child(div().text_size(8).font_bold().text_color(t.working).child(String(workingCount))),
+      ))
+      .when(workingCount === 1, (el) => el.child(
+        this.railCorner(t, "right").child(svg("mods/workspace-chrome/spinner.svg").size(8).flex_none().text_color(t.working).spin(900)),
+      ))
+      .when(workingCount === 0 && needCount > 0, (el) => el.child(
+        div().absolute().bottom(1).right(1).size(7).rounded(4).bg(t.blocked),
+      ))
+      .when(workingCount === 0 && needCount === 0 && doneCount > 0, (el) => el.child(
+        div().absolute().bottom(1).right(1).size(7).rounded(4).bg(t.done),
+      ));
+
+    const activeAddr = flat[frontIdx]?.address ?? null;
+    const cardRows = [];
+    for (const a of topList) {
+      const label = ctx.labelOf(a) || a.program?.name || "Agent";
+      const when = this.since(a);
+      const isLit = a.focused || (recentFocusScroll && a.address === activeAddr);
+      const isPreview = activePreview && !isLit && a.address === activeAddr;
+      const idle = a.status === "idle" && !isLit && !isPreview;
+      const pic = agentProgramIcon(a.program, 14, t.foreground, t.dim);
+      cardRows.push(
+        h_flex()
+          .id(`rail-hc-ag-${a.address}`)
+          .relative()
+          .h(28)
+          .px(6)
+          .flex_none()
+          .rounded(7)
+          .items_center()
+          .gap(7)
+          .text_size(12.5)
+          .cursor_pointer()
+          .when(isLit, (el) => el.bg(t.selected))
+          .when(isPreview, (el) => el.bg(t.raised).child(div().absolute().left(0).top(5).bottom(5).w(2).rounded(1).bg(t.accent)))
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            this.stackFront.set(w.id, { address: a.address, at: Date.now(), preview: false, baseFocused: a.address });
+            run("pane.focus", { pane: a.pane });
+            cx.notify();
+          })
+          .child(div().flex_none().when(idle, (el) => el.opacity(0.82)).child(pic))
+          .child(div().flex_1().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(label))
+          .when(Boolean(when), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(duration(now - when))))
+          .child(this.agentStatusBadge(t, a.status, true)),
+      );
+
+      for (const s of subAgentTree(ctx.allTerms, a.address)) {
+        const k = s.t;
+        const st = kidStatus(k, ctx.listed);
+        const on = k.address === ctx.shownAgent || (recentFocusScroll && k.address === activeAddr);
+        const isSubPreview = activePreview && !on && k.address === activeAddr;
+        const subPic = k.program?.icon ? agentProgramIcon(k.program, 12, t.foreground, t.dim) : null;
+        cardRows.push(
+          h_flex()
+            .id(`rail-hc-sub-${k.address}`)
+            .relative()
+            .h(24)
+            .pl(14)
+            .pr(6)
+            .flex_none()
+            .rounded(7)
+            .items_center()
+            .gap(0)
+            .text_size(12)
+            .cursor_pointer()
+            .when(on, (el) => el.bg(t.selected))
+            .when(isSubPreview, (el) => el.bg(t.raised).child(div().absolute().left(0).top(4).bottom(4).w(2).rounded(1).bg(t.accent)))
+            .hover((el) => el.bg(t.hover))
+            .on_click((_e, cx) => {
+              this.stackFront.set(w.id, { address: k.address, at: Date.now(), preview: false, baseFocused: k.address });
+              if (ctx.listed.has(k.address)) run("pane.focus", { terminal: k.address });
+              else run("terminal.peek", { terminal: k.address });
+              cx.notify();
+            })
+            .children(s.lines.map((l) => div().self_start().mt(-4).w(9).h(16).mr(4).flex_none()
+              .when(Boolean(l), (el) => el.border_l(1.5).border_color(t.input))
+              .when(l === "└" || l === "├", (el) => el.border_b(1.5).rounded_bl(6))))
+            .when(Boolean(subPic), (el) => el.child(div().mr(6).child(subPic)))
+            .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
+            .child(this.agentStatusBadge(t, st, true)),
+        );
+      }
+    }
+
+    const canScrollCardList = cardRows.length > 10;
+    const hoverCardBody = div()
+      .id(`rail-stack-bridge-${w.id}`)
+      .pl(8)
+      .on_hover((over, cx) => {
+        const next = over ? w.id : (this.hoveredStackCard === w.id ? null : this.hoveredStackCard);
+        if (next !== this.hoveredStackCard) {
+          this.hoveredStackCard = next;
+          cx.notify();
+        }
+      })
+      .when(!canScrollCardList, (el) => el.on_scroll_wheel(onScroll))
+      .child(
+        v_flex()
+          .w(252)
+          .rounded(10)
+          .bg(t.popover)
+          .border_1()
+          .border_color(t.border)
+          .shadow_lg()
+          .p(6)
+          .gap(2)
+          .child(
+            h_flex()
+              .id(`rail-stack-hc-head-${w.id}`)
+              .px(6)
+              .py(3)
+              .gap(6)
+              .items_center()
+              .when(canScrollCardList, (el) => el.on_scroll_wheel(onScroll))
+              .child(this.markForSpace(w, g, ps, colors, { size: 16, radius: 4, fontSize: 9.5 }, t))
+              .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(w.name))
+              .when(workingCount > 0, (el) => el.child(
+                h_flex()
+                  .flex_none()
+                  .h(17)
+                  .px(5)
+                  .gap(4)
+                  .rounded(5)
+                  .bg(t.working + "22")
+                  .items_center()
+                  .child(svg("mods/workspace-chrome/spinner.svg").size(9).flex_none().text_color(t.working).spin(900))
+                  .child(div().text_size(10).font_semibold().text_color(t.working).child(`${workingCount} running`)),
+              ))
+              .when(needCount > 0, (el) => el.child(
+                div()
+                  .flex_none()
+                  .h(17)
+                  .px(5)
+                  .rounded(5)
+                  .bg(t.blocked + "26")
+                  .flex()
+                  .items_center()
+                  .text_size(10)
+                  .font_semibold()
+                  .text_color(t.blocked)
+                  .child(`${needCount} needs you`),
+              ))
+              .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(total))),
+          )
+          .child(div().h(1).mx(4).my(1).bg(t.border))
+          .child(
+            v_flex()
+              .id(`rail-stack-list-${w.id}`)
+              .max_h(320)
+              .gap(1)
+              .overflow_y_scrollbar()
+              .children(cardRows),
+          ),
+      );
+
+    return HoverCard.new(`rail-stack-hc-${w.id}`)
+      .anchor("left_center")
+      .open_delay(100)
+      .close_delay(240)
+      .trigger(trigger)
+      .content(hoverCardBody);
+  }
+
+  renderRail(t, sp, ps, colors, now) {
+    const rows = this.ordered();
+    const ctx = this.agentContext(sp, ps, now);
+    const pinnedAgents = ctx.pinnedAgents;
+
+    // Flatten each space's top-level agents + live subagents so badges, stacking, and focus stay accurate.
+    const flatBySpace = new Map();
+    for (const r of rows) {
+      const topList = ctx.bySpace.get(r.w.id) ?? [];
+      const flat = [];
+      for (const a of topList) {
+        flat.push({
+          kind: "agent",
+          address: a.address,
+          pane: a.pane,
+          program: a.program,
+          status: a.status,
+          focused: Boolean(a.focused),
+          label: ctx.labelOf(a),
+          agent: a,
+        });
+        for (const s of subAgentTree(ctx.allTerms, a.address)) {
+          const k = s.t;
+          flat.push({
+            kind: "sub",
+            address: k.address,
+            pane: null,
+            program: k.program,
+            status: kidStatus(k, ctx.listed),
+            focused: k.address === ctx.shownAgent,
+            label: k.name || k.template || k.program?.name || k.address,
+            agent: k,
+          });
+        }
+      }
+      flatBySpace.set(r.w.id, flat);
+    }
 
     const pinnedSpaces = this.pinnedList();
     const openKeys = new Set(rows.map((r) => where(r.w, ps)));
@@ -1638,7 +2023,7 @@ export default class Spaces extends View {
         .text_color(t.dim)
         .tooltip("Pinned agents")
         .child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none());
-      cards.push(this.railCard(t, "pinned", pinHead, pinnedAgents.map((a) => this.railAgent(a, agentLabel(a), t))));
+      cards.push(this.railCard(t, "pinned", pinHead, pinnedAgents.map((a) => this.railAgent(a, ctx.labelOf(a), t))));
     }
 
     for (const m of machineNames) {
@@ -1652,11 +2037,17 @@ export default class Spaces extends View {
       const items = [];
       if (!folded) {
         for (const r of mine) {
-          const list = bySpace.get(r.w.id) ?? [];
-          items.push(this.railSpace(r, list, ps, colors, gh, t));
-          for (const a of list) {
-            order.push(a.address);
-            items.push(this.railAgent(a, agentLabel(a), t));
+          const topList = ctx.bySpace.get(r.w.id) ?? [];
+          const flat = flatBySpace.get(r.w.id) ?? [];
+          items.push(this.railSpace(r, flat, ps, colors, gh, t));
+          for (const entry of flat) {
+            if (ctx.listed.has(entry.address)) order.push(entry.address);
+          }
+          if (flat.length === 1 && topList.length === 1) {
+            const a = topList[0];
+            items.push(this.railAgent(a, ctx.labelOf(a), t));
+          } else if (flat.length >= 2) {
+            items.push(this.railAgentStack(r, topList, flat, ctx, ps, colors, t, now));
           }
         }
         if (sleeping.length) {
@@ -1686,8 +2077,14 @@ export default class Spaces extends View {
               .child(busy ? "…" : "+"),
           );
         }
+      } else {
+        for (const r of mine) {
+          for (const entry of flatBySpace.get(r.w.id) ?? []) {
+            if (ctx.listed.has(entry.address)) order.push(entry.address);
+          }
+        }
       }
-      const head = this.railMachineHead(m, mine, bySpace, folded, connected, machine, login, t);
+      const head = this.railMachineHead(m, mine, flatBySpace, folded, connected, machine, login, t);
       cards.push(this.railCard(t, m ?? "local", head, items, connected));
     }
 
@@ -1780,8 +2177,7 @@ export default class Spaces extends View {
     }
     if (changed) setShared("space.colors", kept);
     if (collapsed) {
-      this.trackAgents(agents(), now);
-      return this.renderRail(t, sp, ps, kept);
+      return this.renderRail(t, sp, ps, kept, now);
     }
     const list = this.grouped(t, sp, ps, shared("hub.github"), now);
     // Bring the active space (or focused agent) into view when it changes; a row already in view stays put.
