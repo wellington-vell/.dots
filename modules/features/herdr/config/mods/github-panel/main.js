@@ -53,6 +53,7 @@ function mapPrNode(p, space, entry) {
     additions: Number(p.additions) || 0, deletions: Number(p.deletions) || 0,
     updatedAt: p.updatedAt ? Date.parse(p.updatedAt) : 0,
     review: p.reviewDecision ?? "",
+    stack: p.stack?.size ? { number: Number(p.stack.number || 0), size: Number(p.stack.size), position: Number(p.stackEntry?.position || 0) } : null,
     ...countChecks(contexts),
   };
 }
@@ -981,6 +982,13 @@ export default class GitHub extends View {
         .child(h_flex().gap(6).items_center()
           .child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(9.5).font_semibold()
             .text_color(badge[1]).child(badge[0]))
+          .when(Boolean(p.stack?.size), (el) => el.child(
+            h_flex().flex_none().px(5).py(1).gap(3).items_center().rounded(4).bg(t.raised)
+              .text_size(9.5).font_semibold().text_color(t.muted)
+              .tooltip(p.stack.number ? `Stack #${p.stack.number} (${p.stack.position || "?"}/${p.stack.size})` : `Stack (${p.stack.position || "?"}/${p.stack.size})`)
+              .child(svg("assets/octicons/stack.svg").size(10).flex_none().text_color(t.muted))
+              .child(`${p.stack.position || "?"}/${p.stack.size}`)
+          ))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(`#${p.number}`))
           .child(div().flex_1().min_w(0).truncate().font_medium().child(p.title))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(ago(p.updatedAt))))

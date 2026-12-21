@@ -42,12 +42,14 @@ const ICON = {
   alert: "assets/octicons/alert.svg",
   x: "assets/octicons/x.svg",
   chevronDown: "assets/octicons/chevron-down.svg",
+  chevronUp: "assets/octicons/chevron-up.svg",
   gear: "assets/octicons/gear.svg",
   bell: "assets/octicons/bell.svg",
   bellSlash: "assets/octicons/bell-slash.svg",
   lock: "assets/octicons/lock.svg",
   unlock: "assets/octicons/unlock.svg",
   gitBranch: "assets/octicons/git-branch.svg",
+  stack: "assets/octicons/stack.svg",
 };
 
 const REACTION_MAP = [
@@ -189,6 +191,54 @@ const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
           id isResolved isOutdated startLine line
           resolvedBy { login }
           comments(first:1) { nodes { databaseId } }
+        }
+      }
+      stackEntry { position }
+      stack {
+        id
+        number
+        size
+        baseRefName
+        entries(first: 50) {
+          nodes {
+            position
+            pullRequest {
+              number
+              title
+              state
+              isDraft
+              headRefName
+              baseRefName
+              mergeable
+              mergeStateStatus
+              reviewDecision
+              url
+              commits(last: 1) {
+                nodes {
+                  commit {
+                    statusCheckRollup { state }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      timelineItems(first: 50, itemTypes: [ADDED_TO_STACK_EVENT, REMOVED_FROM_STACK_EVENT]) {
+        nodes {
+          __typename
+          ... on AddedToStackEvent {
+            id
+            createdAt
+            stackNumber
+            actor { login avatarUrl }
+          }
+          ... on RemovedFromStackEvent {
+            id
+            createdAt
+            stackNumber
+            actor { login avatarUrl }
+          }
         }
       }
     }
@@ -403,7 +453,7 @@ export default class GhView extends RichView {
       this.lightbox.init(this.p, cx);
       return;
     }
-    if (this.p?.role === "conflict-agent-menu") {
+    if (this.p?.role === "conflict-agent-menu" || this.p?.role === "stack-menu") {
       this.lightbox = null;
       this.handle = cx.focus_handle();
       this.handle.focus();
@@ -449,6 +499,9 @@ export default class GhView extends RichView {
     this.issue = null;
     this.pr = null;
     this.prMeta = null;
+    this.prStack = null;
+    this.stackExpanded = true;
+    this.stackMergeStatus = "";
     this.repoMergeMeta = null;
     this.sidebar = null;
     this.viewerLogin = "";
@@ -635,6 +688,8 @@ export default class GhView extends RichView {
         const threadMeta = new Map();
         let repoMergeMeta = null;
         let prMeta = null;
+        let prStack = null;
+        const stackEvents = [];
         let commits = [];
         let commitsTotalCount = 0;
         let viewerLogin = "";
@@ -704,6 +759,54 @@ export default class GhView extends RichView {
                     line: n.line ?? null,
                   });
                 }
+              }
+              if (prNode.stack?.entries?.nodes?.length) {
+                const entries = (prNode.stack.entries.nodes ?? [])
+                  .filter((e) => e?.pullRequest?.number)
+                  .map((e) => {
+                    const prItem = e.pullRequest;
+                    const rollupState = prItem.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state;
+                    return {
+                      position: Number(e.position || 0),
+                      number: Number(prItem.number),
+                      title: prItem.title || `#${prItem.number}`,
+                      state: String(prItem.state || "OPEN").toUpperCase(),
+                      isDraft: Boolean(prItem.isDraft),
+                      headRefName: prItem.headRefName || "",
+                      baseRefName: prItem.baseRefName || "",
+                      mergeable: String(prItem.mergeable || "UNKNOWN").toUpperCase(),
+                      mergeStateStatus: String(prItem.mergeStateStatus || "UNKNOWN").toUpperCase(),
+                      reviewDecision: String(prItem.reviewDecision || "").toUpperCase(),
+                      statusState: rollupState ? String(rollupState).toUpperCase() : null,
+                      url: prItem.url || `https://github.com/${p.repoName}/pull/${prItem.number}`,
+                    };
+                  })
+                  .sort((a, b) => a.position - b.position);
+                if (entries.length) {
+                  const curPos = Number(prNode.stackEntry?.position)
+                    || entries.find((e) => e.number === Number(p.number))?.position
+                    || entries.length;
+                  prStack = {
+                    id: prNode.stack.id || "",
+                    number: Number(prNode.stack.number || 0),
+                    size: Number(prNode.stack.size || entries.length),
+                    position: curPos,
+                    baseRefName: prNode.stack.baseRefName || entries[0]?.baseRefName || "main",
+                    entries,
+                  };
+                }
+              }
+              for (const ev of prNode.timelineItems?.nodes ?? []) {
+                if (ev?.__typename !== "AddedToStackEvent" && ev?.__typename !== "RemovedFromStackEvent") continue;
+                stackEvents.push({
+                  id: `sev-${ev.id || `${ev.__typename}-${ev.createdAt}`}`,
+                  kind: "stack_event",
+                  action: ev.__typename === "AddedToStackEvent" ? "added" : "removed",
+                  stackNumber: Number(ev.stackNumber || prStack?.number || 0),
+                  actor: ev.actor?.login || "unknown",
+                  avatarUrl: ev.actor?.avatarUrl || "",
+                  at: Date.parse(ev.createdAt || "") || 0,
+                });
               }
             }
           } catch {}
@@ -885,6 +988,9 @@ export default class GhView extends RichView {
             if (a.avatarUrl) avatarUrls.add(a.avatarUrl);
           }
         }
+        for (const ev of stackEvents) {
+          if (ev.avatarUrl) avatarUrls.add(ev.avatarUrl);
+        }
 
         const bodyParsed = parseRichBody(issue.body || "", issue.body_html || "", p.repoName);
         const allMedia = new Map();
@@ -1025,6 +1131,9 @@ export default class GhView extends RichView {
             at: cm.at,
           });
         }
+        for (const ev of stackEvents) {
+          timeline.push(ev);
+        }
         timeline.sort((a, b) => a.at - b.at);
 
         // Collapse consecutive commits in the timeline into GitHub-style commit groups.
@@ -1051,6 +1160,7 @@ export default class GhView extends RichView {
         this.issue = issue;
         this.pr = pr;
         this.prMeta = prMeta;
+        this.prStack = prStack;
         this.repoMergeMeta = repoMergeMeta;
         this.sidebar = sidebar;
         this.viewerLogin = viewerLogin;
@@ -1104,7 +1214,7 @@ export default class GhView extends RichView {
         prewarmBlocks(bodyParsed.blocks, ctxFor(bodyParsed));
         collectCode(bodyParsed.blocks);
         for (const item of groupedTimeline) {
-          if (item.kind === "commit_group") continue;
+          if (item.kind === "commit_group" || item.kind === "stack_event") continue;
           await yieldTick();
           if (this.seq !== seq) return;
           if (item.parsed) {
@@ -1320,6 +1430,254 @@ export default class GhView extends RichView {
       setShared("hub.github.request", now);
       this.load(cx);
     });
+  }
+
+  getStackEntryVisual(entry, gh) {
+    const st = String(entry.state || "OPEN").toUpperCase();
+    const isDraft = Boolean(entry.isDraft);
+    const hasConflicts = entry.mergeable === "CONFLICTING" || entry.mergeStateStatus === "DIRTY";
+    const isBlocked = entry.mergeStateStatus === "BLOCKED";
+    const isUnknown = entry.mergeable === "UNKNOWN" && !hasConflicts;
+    const checksFailed = entry.statusState === "FAILURE" || entry.statusState === "ERROR";
+    const checksPending = entry.statusState === "PENDING" || entry.statusState === "EXPECTED";
+    const changesReq = entry.reviewDecision === "CHANGES_REQUESTED";
+    const reviewReq = entry.reviewDecision === "REVIEW_REQUIRED";
+    const approved = entry.reviewDecision === "APPROVED";
+
+    const icon = st === "MERGED" ? ICON.prMerged
+      : st === "CLOSED" ? ICON.prClosed
+      : isDraft ? ICON.prDraft
+      : ICON.prOpen;
+    const iconColor = st === "MERGED" ? gh.mergedIcon
+      : st === "CLOSED" ? gh.closedIcon
+      : isDraft ? gh.draftIcon
+      : gh.openIcon;
+
+    let pill = null;
+    if (st === "MERGED") pill = { label: "Merged", fg: gh.mergedIcon, bg: `${gh.mergedBg}26`, border: `${gh.mergedBg}66` };
+    else if (st === "CLOSED") pill = { label: "Closed", fg: gh.closedIcon, bg: gh.delBg, border: `${gh.delFg}66` };
+    else if (isDraft) pill = { label: "Draft", fg: gh.fgMuted, bg: gh.raised, border: gh.border };
+    else if (hasConflicts) pill = { label: "Conflicts", fg: gh.delFg, bg: gh.delBg, border: `${gh.delFg}66` };
+    else if (changesReq) pill = { label: "Changes requested", fg: gh.delFg, bg: gh.delBg, border: `${gh.delFg}66` };
+    else if (checksFailed) pill = { label: "Checks failed", fg: gh.delFg, bg: gh.delBg, border: `${gh.delFg}66` };
+    else if (reviewReq) pill = { label: "Review required", fg: gh.warnFg, bg: gh.warnBg, border: `${gh.warnFg}66` };
+    else if (isBlocked) pill = { label: "Blocked", fg: gh.delFg, bg: gh.delBg, border: `${gh.delFg}66` };
+    else if (checksPending) pill = { label: "Checks pending", fg: gh.warnFg, bg: gh.warnBg, border: `${gh.warnFg}66` };
+    else if (isUnknown) pill = { label: "Checking", fg: gh.warnFg, bg: gh.warnBg, border: `${gh.warnFg}66` };
+    else if (approved) pill = { label: "Approved", fg: gh.addFg, bg: gh.addBg, border: `${gh.addFg}66` };
+    else pill = { label: "Open", fg: gh.addFg, bg: gh.addBg, border: `${gh.addFg}66` };
+
+    const blocksMerge = st === "CLOSED" || (st === "OPEN" && (
+      isDraft || hasConflicts || changesReq || reviewReq || isBlocked || checksFailed
+    ));
+    const checkingMerge = st === "OPEN" && !blocksMerge && isUnknown;
+    return { icon, iconColor, pill, blocksMerge, checkingMerge };
+  }
+
+  mergeStack(cx) {
+    if (this.merging || !this.p?.repoName || !this.p?.number || !this.prStack) return;
+    const allowed = this.getAllowedMergeMethods();
+    const method = allowed.find((m) => m.id === this.mergeMethod) ?? allowed[0];
+    if (!method) return;
+
+    this.merging = true;
+    this.stackMergeStatus = "Submitting stack merge…";
+    this.mergeError = null;
+    this.showMergeMenu = false;
+    cx.notify();
+
+    const seq = this.seq;
+    const [owner, repo] = this.p.repoName.split("/");
+    const num = String(this.p.number);
+    const repoName = this.p.repoName;
+    const sleep = (ms) => new Promise((r) => cx.timer.after(ms, () => r()));
+
+    cx.spawn(async (cx) => {
+      const putRes = await exec("gh", [
+        "api", "-X", "PUT",
+        `repos/${owner}/${repo}/pulls/${num}/merge-async`,
+        "-f", `merge_method=${method.id}`,
+      ], { cwd: "/tmp", timeout: 30_000 })
+        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e), stdout: "" }));
+      if (this.seq !== seq) return;
+
+      let parsed = null;
+      try { parsed = JSON.parse(putRes?.stdout || "null"); } catch {}
+
+      let uuid = parsed?.uuid || "";
+      let finalStatus = String(parsed?.status || "").toLowerCase();
+
+      if ((!putRes || putRes.code !== 0) && !uuid) {
+        const msg = parsed?.message || (putRes?.stderr || putRes?.stdout || "Failed to merge stack").trim().split("\n")[0];
+        this.merging = false;
+        this.stackMergeStatus = "";
+        this.mergeError = String(msg).slice(0, 220);
+        cx.notify();
+        return;
+      }
+
+      if (uuid && finalStatus !== "merged" && finalStatus !== "enqueued" && finalStatus !== "failed") {
+        this.stackMergeStatus = "Merging stack…";
+        cx.notify();
+        for (let i = 0; i < 40; i++) {
+          await sleep(1500);
+          if (this.seq !== seq) return;
+          const pollRes = await exec("gh", [
+            "api", `repos/${owner}/${repo}/pulls/${num}/merge-async/${encodeURIComponent(uuid)}`,
+          ], { cwd: "/tmp", timeout: 20_000 }).catch(() => null);
+          if (this.seq !== seq) return;
+          if (!pollRes || pollRes.code !== 0) continue;
+          let st = null;
+          try { st = JSON.parse(pollRes.stdout || "null"); } catch {}
+          if (!st) continue;
+          finalStatus = String(st.status || "").toLowerCase();
+          if (finalStatus === "merged" || finalStatus === "enqueued") {
+            parsed = st;
+            break;
+          }
+          if (finalStatus === "failed") {
+            const msg = st.message || st.error || st.failure_reason || "Stack merge failed";
+            this.merging = false;
+            this.stackMergeStatus = "";
+            this.mergeError = String(msg).slice(0, 220);
+            cx.notify();
+            return;
+          }
+        }
+      }
+
+      if (finalStatus === "failed") {
+        const msg = parsed?.message || parsed?.error || "Stack merge failed";
+        this.merging = false;
+        this.stackMergeStatus = "";
+        this.mergeError = String(msg).slice(0, 220);
+        cx.notify();
+        return;
+      }
+
+      if (finalStatus === "merged") {
+        if (this.pr) this.pr.state = "MERGED";
+        if (this.issue) this.issue.state = "closed";
+        if (this.prMeta) {
+          this.prMeta.merged = true;
+          this.prMeta.mergedAt = new Date().toISOString();
+        }
+      }
+      this.merging = false;
+      this.stackMergeStatus = "";
+      this.mergeConfirming = false;
+      this.mergeAdminBypass = false;
+      this.mergeDeleteBranch = false;
+      const now = Date.now();
+      setShared("hub.github.mutated", {
+        at: now,
+        repoName,
+        repo: this.p?.repo || null,
+        number: Number(this.p.number),
+        kind: "pr",
+        state: finalStatus === "merged" ? "MERGED" : "OPEN",
+      });
+      setShared("hub.github.request", now);
+      this.load(cx);
+    });
+  }
+
+  openStackMenu() {
+    const stack = this.prStack;
+    if (!stack?.entries?.length) return;
+    const count = stack.entries.length;
+    const height = Math.min(420, 74 + count * 46);
+    openOverlay({
+      mod: "github-view",
+      kind: "popup",
+      at: "pointer",
+      width: 380,
+      height,
+      props: {
+        role: "stack-menu",
+        repoName: this.p?.repoName || "",
+        repo: this.p?.repo || null,
+        currentNumber: Number(this.p?.number || 0),
+        stack,
+      },
+    });
+  }
+
+  renderStackMenuPopup() {
+    const gh = ghTheme(theme());
+    const mono = settings().font_family ?? "JetBrains Mono";
+    const stack = this.p?.stack;
+    const repoName = this.p?.repoName || "";
+    const repo = this.p?.repo || null;
+    const currentNumber = Number(this.p?.currentNumber || 0);
+    const closeMe = () => closeOverlay(this.p?.overlay ?? props()?.overlay);
+    const ordered = [...(stack?.entries ?? [])].sort((a, b) => b.position - a.position);
+
+    return v_flex()
+      .id("ghv-stack-menu-popup")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          closeMe();
+          cx.stop_propagation();
+        }
+      })
+      .size_full()
+      .bg(gh.surface)
+      .text_color(gh.fg)
+      .child(h_flex().flex_none().w_full().px(12).py(8).gap(6).items_center()
+        .bg(gh.raised).border_b(1).border_color(gh.borderSubtle)
+        .child(svg(ICON.stack).size(13).flex_none().text_color(gh.fgMuted))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(gh.fgStrong)
+          .child(stack?.number ? `Stack #${stack.number}` : "Pull request stack"))
+        .when(Boolean(stack?.number && repoName), (el) => el.child(
+          div().id("ghv-sm-ext").size(22).rounded(4).flex().items_center().justify_center()
+            .cursor_pointer().hover((s) => s.bg(gh.hover)).tooltip("Open stack on GitHub")
+            .on_click(() => {
+              closeMe();
+              openUrl(`https://github.com/${repoName}/stacks/${stack.number}`);
+            })
+            .child(svg(ICON.external).size(12).text_color(gh.fgMuted))
+        )))
+      .child(v_flex().flex_1().min_h(0).w_full().overflow_y_scrollbar()
+        .children(ordered.map((entry) => {
+          const isCur = entry.number === currentNumber;
+          const vis = this.getStackEntryVisual(entry, gh);
+          return h_flex().id(`ghv-sm-${entry.number}`).flex_none().w_full().px(12).py(8).gap(8).items_start()
+            .border_l(3).border_color(isCur ? gh.accent : "#00000000")
+            .when(isCur, (el) => el.bg(`${gh.raised}cc`))
+            .when(!isCur, (el) => el.cursor_pointer().hover((s) => s.bg(gh.hover))
+              .on_click(() => {
+                closeMe();
+                openGhTab("pr", {
+                  repoName,
+                  repo,
+                  number: entry.number,
+                  title: entry.title,
+                  url: entry.url,
+                });
+              }))
+            .child(div().flex_none().pt(2).child(svg(vis.icon).size(14).text_color(vis.iconColor)))
+            .child(v_flex().flex_1().min_w(0).gap(2)
+              .child(div().truncate().text_size(12.5).font_semibold().text_color(isCur ? gh.fgStrong : gh.fg).child(entry.title))
+              .child(h_flex().gap(5).items_center().text_size(11).text_color(gh.fgMuted)
+                .child(div().flex_none().child(`#${entry.number}`))
+                .when(Boolean(entry.headRefName), (b) => b
+                  .child(div().flex_none().child("·"))
+                  .child(div().min_w(0).truncate().font_family(mono).text_size(10.5).child(entry.headRefName)))))
+            .when(Boolean(vis.pill), (el) => el.child(
+              div().flex_none().px(6).py(1).rounded(10).border_1()
+                .bg(vis.pill.bg).border_color(vis.pill.border)
+                .text_size(10.5).font_medium().text_color(vis.pill.fg)
+                .child(vis.pill.label)
+            ));
+        }))
+        .child(h_flex().flex_none().w_full().px(15).py(7).gap(8).items_center()
+          .border_t(1).border_color(gh.borderSubtle)
+          .child(div().size(8).rounded(4).border_1().border_color(gh.fgMuted))
+          .child(div().px(6).py(1).rounded(5).bg(gh.raised).border_1().border_color(gh.borderMuted)
+            .font_family(mono).text_size(11).text_color(gh.fgMuted)
+            .child(stack?.baseRefName || "main"))));
   }
 
   markReadyForReview(cx) {
@@ -1910,6 +2268,36 @@ export default class GhView extends RichView {
       .children(list.map((a) => this.renderAvatar(a.login || a.name, a.avatarUrl, gh, size)));
   }
 
+  renderStackEvent(ev, showAvatars, gh) {
+    const iconColPad = showAvatars ? 51 : 11;
+    const repoName = this.p?.repoName || "";
+    const verb = ev.action === "removed"
+      ? "removed this pull request from"
+      : "added this pull request to";
+    const stackUrl = ev.stackNumber && repoName
+      ? `https://github.com/${repoName}/stacks/${ev.stackNumber}`
+      : "";
+    return h_flex().id(ev.id).flex_none().w_full().pl(iconColPad).pr(4).py(4).gap(10).items_center()
+      .child(div().flex_none().size(28).rounded(14).bg(gh.raised).border_1().border_color(gh.borderMuted)
+        .flex().items_center().justify_center()
+        .child(svg(ICON.stack).size(14).text_color(gh.fgMuted)))
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap().text_size(13).text_color(gh.fgMuted)
+        .child(this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20))
+        .child(div().font_semibold().text_color(gh.fgStrong)
+          .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
+          .on_click(() => openUrl(`https://github.com/${ev.actor}`))
+          .child(ev.actor))
+        .child(div().child(verb))
+        .when(Boolean(ev.stackNumber), (el) => el.child(
+          div().font_medium().text_color(gh.fg).underline()
+            .when(Boolean(stackUrl), (u) => u.cursor_pointer().hover((s) => s.text_color(gh.link))
+              .on_click(() => openUrl(stackUrl)))
+            .child(`stack #${ev.stackNumber}`)
+        ))
+        .when(!ev.stackNumber, (el) => el.child(div().child("a stack")))
+        .when(Boolean(ev.at), (el) => el.child(div().child(ago(ev.at)))));
+  }
+
   renderCommitGroup(group, showAvatars, gh, mono, cx) {
     const commits = group.commits ?? [];
     if (!commits.length) return div();
@@ -2109,11 +2497,30 @@ export default class GhView extends RichView {
     const isBehind = mergeStateStatus === "BEHIND";
     const isBlocked = mergeStateStatus === "BLOCKED";
     const isUnstable = mergeStateStatus === "UNSTABLE";
-    const isReadyClean = state === "OPEN" && !isDraft && mergeable === "MERGEABLE" && !hasConflicts && !isBlocked && failedChecks.length === 0 && reviewDecision !== "CHANGES_REQUESTED";
+    const stack = this.prStack;
+    const isInStack = Boolean(stack?.entries?.length);
+    const currentNum = Number(this.p?.number || 0);
+    const downstackAll = isInStack ? stack.entries.filter((e) => e.position <= stack.position) : [];
+    const downstackOpen = downstackAll.filter((e) => e.state === "OPEN");
+    const stackVisuals = isInStack ? stack.entries.map((e) => ({ entry: e, vis: this.getStackEntryVisual(e, gh) })) : [];
+    const downstackBlocked = isInStack && (
+      isDraft || hasConflicts || isBlocked || failedChecks.length > 0 || reviewDecision === "CHANGES_REQUESTED" || reviewDecision === "REVIEW_REQUIRED"
+      || downstackAll.some((e) => this.getStackEntryVisual(e, gh).blocksMerge)
+    );
+    const downstackChecking = isInStack && !downstackBlocked && (
+      isUnknown || downstackAll.some((e) => this.getStackEntryVisual(e, gh).checkingMerge)
+    );
+    const stackReadyClean = isInStack && state === "OPEN" && !downstackBlocked && !downstackChecking && downstackOpen.length > 0;
+
+    const isReadyClean = isInStack
+      ? stackReadyClean
+      : (state === "OPEN" && !isDraft && mergeable === "MERGEABLE" && !hasConflicts && !isBlocked && failedChecks.length === 0 && reviewDecision !== "CHANGES_REQUESTED");
 
     const allowedMethods = this.getAllowedMergeMethods();
     const activeMethod = allowedMethods.find((m) => m.id === this.mergeMethod) ?? allowedMethods[0];
-    const canMerge = state === "OPEN" && !isDraft && !hasConflicts && !isUnknown && !this.merging && hasWriteAccess && (!isBlocked || this.mergeAdminBypass);
+    const canMerge = isInStack
+      ? (stackReadyClean && !this.merging && hasWriteAccess)
+      : (state === "OPEN" && !isDraft && !hasConflicts && !isUnknown && !this.merging && hasWriteAccess && (!isBlocked || this.mergeAdminBypass));
 
     const gutterBg = state === "MERGED" ? gh.mergedBg
       : state === "CLOSED" ? gh.closedBg
@@ -2283,7 +2690,7 @@ export default class GhView extends RichView {
                 )))
               .when(Boolean(resolveBtn), (el) => el.child(resolveBtn)))
         );
-      } else if (isUnknown) {
+      } else if (!isInStack && isUnknown) {
         rows.push(
           h_flex().id("ghv-mb-checking").w_full().px(16).py(12).gap(12).items_center()
             .child(div().flex_none().size(28).rounded(14).bg(gh.warnBg).border_1().border_color(`${gh.warnFg}66`)
@@ -2293,7 +2700,7 @@ export default class GhView extends RichView {
               .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("Checking for ability to merge automatically…"))
               .child(div().text_size(12.5).text_color(gh.fgMuted).child("Hang in there while we check the branch's status.")))
         );
-      } else {
+      } else if (!isInStack) {
         const sub = isBehind
           ? `This branch is out-of-date with ${baseRef}.`
           : isBlocked
@@ -2339,21 +2746,150 @@ export default class GhView extends RichView {
       );
     }
 
+    // 4b. Stacked PRs status & stack tree row (GitHub native Stacks)
+    if (isInStack) {
+      const orderedStack = [...stackVisuals].sort((a, b) => b.entry.position - a.entry.position);
+      const repoName = this.p?.repoName || "";
+      const stackUrl = stack.number && repoName ? `https://github.com/${repoName}/stacks/${stack.number}` : "";
+      const stHeader = state !== "OPEN"
+        ? {
+            badge: statusBadge(state === "MERGED" ? gh.mergedBg : gh.raised, ICON.stack, state === "MERGED" ? "#ffffff" : gh.fgMuted, state === "MERGED" ? null : gh.border),
+            title: stack.number ? `Stack #${stack.number}` : "Pull request stack",
+            sub: `${stack.size} pull request${stack.size === 1 ? "" : "s"} targeting ${stack.baseRefName}.`,
+          }
+        : downstackBlocked
+          ? {
+              badge: statusBadge(gh.closedBg, ICON.stack, "#ffffff"),
+              title: "Unable to merge as a stack",
+              sub: "Some of the pull requests in this stack cannot be merged.",
+            }
+          : downstackChecking
+            ? {
+                badge: div().flex_none().size(28).rounded(14).bg(gh.warnBg).border_1().border_color(`${gh.warnFg}66`)
+                  .flex().items_center().justify_center()
+                  .child(svg(ICON.stack).size(15).text_color(gh.warnFg)),
+                title: "Checking stack mergeability…",
+                sub: "Hang in there while we check the pull requests in this stack.",
+              }
+            : {
+                badge: statusBadge(gh.openBg, ICON.stack, "#ffffff"),
+                title: "Ready to merge as a stack",
+                sub: downstackOpen.length === stack.size
+                  ? `All ${downstackOpen.length} pull request${downstackOpen.length === 1 ? "" : "s"} in this stack can be merged.`
+                  : `${downstackOpen.length} pull request${downstackOpen.length === 1 ? "" : "s"} up to #${currentNum} can be merged as a stack.`,
+              };
+
+      rows.push(
+        v_flex().id("ghv-mb-stack").w_full()
+          .child(h_flex().id("ghv-mb-stack-toggle").w_full().px(16).py(12).gap(12).items_center()
+            .cursor_pointer().hover((s) => s.bg(gh.surface))
+            .on_click((_e, cx2) => { this.stackExpanded = !this.stackExpanded; cx2.notify(); })
+            .child(stHeader.badge)
+            .child(v_flex().flex_1().min_w(0).gap(2)
+              .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child(stHeader.title))
+              .child(div().text_size(12.5).text_color(gh.fgMuted).child(stHeader.sub)))
+            .when(state === "OPEN" && isBehind && Boolean(this.prMeta?.viewerCanUpdateBranch), (el) => el.child(
+              div().id("ghv-mb-update").flex_none().px(12).py(6).rounded(6)
+                .bg(gh.raised).border_1().border_color(gh.border)
+                .text_size(12.5).font_semibold().text_color(gh.fg)
+                .when(!this.updatingBranch, (b) => b.cursor_pointer().hover((s) => s.bg(gh.hover))
+                  .on_click((e, cx2) => { cx2.stop_propagation(); this.updatePrBranch(cx2); }))
+                .when(this.updatingBranch, (b) => b.opacity(0.6))
+                .child(this.updatingBranch ? "Updating…" : "Update branch")
+            ))
+            .child(div().flex_none().size(24).rounded(4).flex().items_center().justify_center()
+              .child(svg(this.stackExpanded ? ICON.chevronDown : ICON.chevronUp).size(14).text_color(gh.fgMuted))))
+          .when(this.stackExpanded, (body) => body.child(
+            v_flex().w_full().px(16).pb(14).gap(8)
+              .when(Boolean(stack.number), (lbl) => lbl.child(
+                div().id("ghv-mb-stack-link").text_size(12).font_medium().text_color(gh.fgMuted).underline()
+                  .when(Boolean(stackUrl), (u) => u.cursor_pointer().hover((s) => s.text_color(gh.link))
+                    .on_click(() => openUrl(stackUrl)))
+                  .child(`Stack #${stack.number}`)
+              ))
+              .child(v_flex().w_full().rounded(6).border_1().border_color(gh.borderMuted).bg(gh.canvas).overflow_hidden()
+                .children(orderedStack.map(({ entry, vis }) => {
+                  const isCur = entry.number === currentNum;
+                  const inMergeRange = entry.position <= stack.position && entry.state === "OPEN";
+                  return h_flex().id(`ghv-st-${entry.number}`).w_full().items_stretch()
+                    .border_l(3).border_color(isCur ? gh.accent : "#00000000")
+                    .when(isCur, (el) => el.bg(gh.surface))
+                    .when(!isCur, (el) => el.cursor_pointer().hover((s) => s.bg(gh.hover))
+                      .on_click(() => openGhTab("pr", {
+                        repoName,
+                        repo: this.p?.repo || null,
+                        number: entry.number,
+                        title: entry.title,
+                        url: entry.url,
+                      })))
+                    // Vertical stack rail (icon + connector line to lower PR / base branch)
+                    .child(v_flex().flex_none().w(34).pt(10).items_center()
+                      .child(svg(vis.icon).size(15).flex_none().text_color(vis.iconColor))
+                      .child(div().flex_1().w(1.5).mt(4).bg(gh.borderMuted)))
+                    // PR title + #number · head branch
+                    .child(v_flex().flex_1().min_w(0).py(9).pr(10).gap(2)
+                      .child(div().truncate().text_size(13)
+                        .when(isCur, (t) => t.font_semibold().text_color(gh.fgStrong))
+                        .when(!isCur, (t) => t.font_medium().text_color(inMergeRange ? gh.fgStrong : gh.fg))
+                        .child(entry.title))
+                      .child(h_flex().gap(5).items_center().text_size(11.5).text_color(gh.fgMuted)
+                        .child(div().flex_none().child(`#${entry.number}`))
+                        .when(Boolean(entry.headRefName), (b) => b
+                          .child(div().flex_none().child("·"))
+                          .child(div().min_w(0).truncate().font_family(mono).text_size(11).child(entry.headRefName)))))
+                    // Status pill on the right
+                    .when(Boolean(vis.pill), (el) => el.child(
+                      h_flex().flex_none().pr(12).items_center()
+                        .child(div().px(8).py(2).rounded(6).border_1()
+                          .bg(vis.pill.bg).border_color(vis.pill.border)
+                          .text_size(11).font_medium().text_color(vis.pill.fg)
+                          .child(vis.pill.label))
+                    ));
+                }))
+                // Base branch row at bottom of stack (○ main)
+                .child(h_flex().id("ghv-st-base").w_full().pl(3).py(8).items_center()
+                  .child(div().flex_none().w(34).flex().items_center().justify_center()
+                    .child(div().size(8).rounded(4).border_1().border_color(gh.fgMuted)))
+                  .child(div().px(6).py(1).rounded(5).bg(gh.raised).border_1().border_color(gh.borderMuted)
+                    .font_family(mono).text_size(11.5).text_color(gh.fgMuted)
+                    .child(stack.baseRefName || baseRef))))
+          ))
+      );
+    }
+
     // 5. Merge action footer (for OPEN PRs)
     if (state === "OPEN") {
-      const disabledReason = isDraft ? "Mark as ready for review to merge."
-        : hasConflicts ? "Resolve conflicts to enable merging."
-        : isUnknown ? "Waiting for mergeability check…"
-        : !hasWriteAccess ? "Only those with write access can merge pull requests."
-        : isBlocked && !this.mergeAdminBypass ? "Merging is blocked by repository rules."
-        : "You can also merge this with the command line.";
+      const stackMergeCount = downstackOpen.length;
+      const disabledReason = isInStack
+        ? (downstackBlocked ? "Some pull requests in this stack cannot be merged."
+          : downstackChecking ? "Waiting for stack mergeability check…"
+          : !hasWriteAccess ? "Only those with write access can merge pull requests."
+          : `Merges ${stackMergeCount} pull request${stackMergeCount === 1 ? "" : "s"} into ${stack.baseRefName || baseRef} atomically.`)
+        : (isDraft ? "Mark as ready for review to merge."
+          : hasConflicts ? "Resolve conflicts to enable merging."
+          : isUnknown ? "Waiting for mergeability check…"
+          : !hasWriteAccess ? "Only those with write access can merge pull requests."
+          : isBlocked && !this.mergeAdminBypass ? "Merging is blocked by repository rules."
+          : "You can also merge this with the command line.");
 
-      const canDeleteRemote = Boolean(headRef && !this.repoMergeMeta?.deleteBranchOnMerge && !this.prMeta?.isCrossRepository);
+      const canDeleteRemote = Boolean(!isInStack && headRef && !this.repoMergeMeta?.deleteBranchOnMerge && !this.prMeta?.isCrossRepository);
+      const mergeBtnLabel = isInStack
+        ? (activeMethod.id === "squash" ? "Squash and merge stack"
+          : activeMethod.id === "rebase" ? "Rebase and merge stack"
+          : "Merge stack")
+        : activeMethod.label;
+      const mergeConfirmTitle = isInStack
+        ? `Confirm ${mergeBtnLabel.toLowerCase()} #${stack.number || currentNum}`
+        : `${activeMethod.confirmLabel} #${this.p?.number ?? ""}`;
+      const mergeTargetRef = isInStack ? (stack.baseRefName || baseRef) : baseRef;
+      const stackMergeListHint = isInStack
+        ? `Will atomically merge ${downstackOpen.map((e) => `#${e.number}`).join(" → ")} into ${mergeTargetRef}.`
+        : activeMethod.desc;
 
       rows.push(
         v_flex().id("ghv-mb-actions").w_full().px(16).py(14).gap(10).bg(gh.surface)
-          // Admin bypass option when branch protections block normal merge
-          .when(isBlocked && isAdmin && !isDraft && !hasConflicts, (el) => el.child(
+          // Admin bypass option when branch protections block normal merge (not supported for stacks)
+          .when(!isInStack && isBlocked && isAdmin && !isDraft && !hasConflicts, (el) => el.child(
             h_flex().id("ghv-mb-admin").gap(8).items_center()
               .when(!this.merging, (b) => b.cursor_pointer().on_click((_e, cx2) => { this.mergeAdminBypass = !this.mergeAdminBypass; cx2.notify(); }))
               .when(this.merging, (b) => b.opacity(0.6))
@@ -2370,7 +2906,7 @@ export default class GhView extends RichView {
               .child(h_flex().w_full().gap(12).items_center().flex_wrap()
                 .child(h_flex().flex_none().rounded(6).overflow_hidden()
                   .border_1().border_color(canMerge ? gh.openBg : gh.border)
-                  .child(div().id("ghv-merge-btn").px(14).h(32).flex().items_center().justify_center()
+                  .child(h_flex().id("ghv-merge-btn").px(14).h(32).gap(7).items_center().justify_center()
                     .bg(canMerge ? gh.openBg : gh.raised)
                     .text_size(13).font_semibold().text_color(canMerge ? "#ffffff" : gh.fgSubtle)
                     .when(canMerge, (b) => b.cursor_pointer().hover((s) => s.opacity(0.9))
@@ -2381,7 +2917,13 @@ export default class GhView extends RichView {
                         cx2.notify();
                       }))
                     .when(!canMerge, (b) => b.tooltip(disabledReason))
-                    .child(activeMethod.label))
+                    .child(div().child(mergeBtnLabel))
+                    .when(isInStack, (c) => c.child(
+                      div().px(6).py(0.5).rounded(10)
+                        .bg(canMerge ? "#ffffff29" : gh.counterBg)
+                        .text_size(11).font_semibold().text_color(canMerge ? "#ffffff" : gh.fgSubtle)
+                        .child(String(stackMergeCount))
+                    )))
                   .when(allowedMethods.length > 1, (sp) => sp.child(
                     div().id("ghv-merge-dd").w(28).h(32).flex().items_center().justify_center()
                       .border_l(1).border_color(canMerge ? "#ffffff33" : gh.border)
@@ -2390,7 +2932,9 @@ export default class GhView extends RichView {
                         .on_click((_e, cx2) => { this.showMergeMenu = !this.showMergeMenu; cx2.notify(); }))
                       .child(svg(ICON.chevronDown).size(14).text_color(canMerge ? "#ffffff" : gh.fgSubtle))
                   )))
-                .child(div().flex_1().min_w(0).text_size(12.5).text_color(gh.fgMuted).child(disabledReason)))
+                .when(!isInStack || canMerge || !downstackBlocked, (hint) => hint.child(
+                  div().flex_1().min_w(0).text_size(12.5).text_color(gh.fgMuted).child(disabledReason)
+                )))
               // Inline merge strategy selector when dropdown is open
               .when(this.showMergeMenu && allowedMethods.length > 1, (menu) => menu.child(
                 v_flex().id("ghv-merge-menu").w_full().max_w(420).rounded(6).border_1().border_color(gh.border).bg(gh.canvas).overflow_hidden()
@@ -2417,10 +2961,10 @@ export default class GhView extends RichView {
             v_flex().id("ghv-merge-confirm").w_full().p(12).gap(10).rounded(6).bg(gh.canvas).border_1().border_color(gh.border)
               .child(v_flex().gap(2)
                 .child(h_flex().gap(6).items_center().flex_wrap().text_size(13).font_semibold().text_color(gh.fgStrong)
-                  .child(div().child(`${activeMethod.confirmLabel} #${this.p?.number ?? ""}`))
+                  .child(div().child(mergeConfirmTitle))
                   .child(div().text_color(gh.fgMuted).font_normal().child("into"))
-                  .child(div().px(6).py(1).rounded(5).bg(gh.branchBg).font_family(mono).text_size(11.5).text_color(gh.branchFg).child(baseRef)))
-                .child(div().text_size(12).text_color(gh.fgMuted).child(activeMethod.desc)))
+                  .child(div().px(6).py(1).rounded(5).bg(gh.branchBg).font_family(mono).text_size(11.5).text_color(gh.branchFg).child(mergeTargetRef)))
+                .child(div().text_size(12).text_color(gh.fgMuted).child(stackMergeListHint)))
               .when(canDeleteRemote, (del) => del.child(
                 h_flex().id("ghv-mb-delbr").gap(8).items_center()
                   .when(!this.merging, (b) => b.cursor_pointer().on_click((_e, cx2) => { this.mergeDeleteBranch = !this.mergeDeleteBranch; cx2.notify(); }))
@@ -2432,16 +2976,17 @@ export default class GhView extends RichView {
                     .when(this.mergeDeleteBranch, (c) => c.child(svg(ICON.check).size(11).text_color("#ffffff"))))
                   .child(div().text_size(12).text_color(gh.fgMuted).child(`Delete branch ${headRef} after merging`))
               ))
-              .when(Boolean(this.repoMergeMeta?.deleteBranchOnMerge), (note) => note.child(
+              .when(!isInStack && Boolean(this.repoMergeMeta?.deleteBranchOnMerge), (note) => note.child(
                 div().text_size(11.5).text_color(gh.fgMuted).child("Head branch will be deleted automatically by repository settings.")
               ))
               .child(h_flex().gap(8).items_center()
                 .child(div().id("ghv-merge-go").px(14).h(32).rounded(6).flex().items_center().justify_center()
                   .bg(gh.openBg).border_1().border_color(gh.openBg)
                   .text_size(13).font_semibold().text_color("#ffffff")
-                  .when(!this.merging, (b) => b.cursor_pointer().hover((s) => s.opacity(0.9)).on_click((_e, cx2) => this.mergePr(cx2)))
+                  .when(!this.merging, (b) => b.cursor_pointer().hover((s) => s.opacity(0.9))
+                    .on_click((_e, cx2) => (isInStack ? this.mergeStack(cx2) : this.mergePr(cx2))))
                   .when(this.merging, (b) => b.opacity(0.65))
-                  .child(this.merging ? "Merging…" : activeMethod.confirmLabel))
+                  .child(this.merging ? (this.stackMergeStatus || "Merging…") : (isInStack ? `Confirm ${mergeBtnLabel.toLowerCase()}` : activeMethod.confirmLabel)))
                 .child(div().id("ghv-merge-cancel").px(12).h(32).rounded(6).flex().items_center().justify_center()
                   .bg(gh.raised).border_1().border_color(gh.border)
                   .text_size(13).font_medium().text_color(gh.fg)
@@ -3494,6 +4039,7 @@ export default class GhView extends RichView {
   render(cx) {
     if (this.lightbox) return this.lightbox.render(cx);
     if (this.p?.role === "conflict-agent-menu") return this.renderConflictAgentPopup();
+    if (this.p?.role === "stack-menu") return this.renderStackMenuPopup();
     if (this.p?.role === "sidebar-picker") return this.renderSidebarPickerPopup(cx);
     shared("hub.ghView.sidebarTick");
     this.drainSidebarActions(cx);
@@ -3530,7 +4076,7 @@ export default class GhView extends RichView {
     const commitCount = this.commitsTotalCount || (Array.isArray(this.pr?.commits) ? this.pr.commits.length : 0);
 
     const convCount = this.timeline.reduce((n, item) => {
-      if (item.kind === "commit_group") return n;
+      if (item.kind === "commit_group" || item.kind === "stack_event") return n;
       if (item.kind === "review") return n + (item.parsed.blocks.length > 0 ? 1 : 0) + (item.threads ?? []).reduce((s, th) => s + th.comments.length, 0);
       if (item.kind === "thread") return n + item.comments.length;
       return n + 1;
@@ -3632,6 +4178,15 @@ export default class GhView extends RichView {
               .child(div().min_w(0).truncate().text_size(14.5).font_semibold().text_color(gh.fgStrong).child(title))
               .child(div().flex_none().text_size(14.5).text_color(gh.fgMuted).child(`#${p.number ?? ""}`)))
             .child(h_flex().w_full().gap(6).items_center().flex_wrap().text_size(12).text_color(gh.fgMuted)
+              .when(isPr && Boolean(this.prStack), (el) => el
+                .child(h_flex().id("ghv-hdr-stack").flex_none().px(6).py(1).gap(4).items_center().rounded(5)
+                  .cursor_pointer().hover((s) => s.bg(gh.hover).text_color(gh.fgStrong))
+                  .tooltip(`Stack #${this.prStack.number} (${this.prStack.position} of ${this.prStack.size}) — click to view stack`)
+                  .on_click(() => this.openStackMenu())
+                  .child(svg(ICON.stack).size(12).flex_none().text_color(gh.fgMuted))
+                  .child(div().font_medium().text_color(gh.fg).child(`${this.prStack.position}/${this.prStack.size}`))
+                  .child(svg(ICON.chevronDown).size(11).flex_none().text_color(gh.fgMuted)))
+                .child(div().text_color(gh.border).child("|")))
               .when(checks.length > 0, (el) => el.child(
                 h_flex().id("ghv-hdr-chk").flex_none().gap(4).items_center().cursor_pointer()
                   .text_color(failedChecks.length ? gh.delFg : pendingChecks.length ? gh.warnFg : gh.fgMuted)
@@ -3742,6 +4297,11 @@ export default class GhView extends RichView {
                 return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
                   .child(connector)
                   .child(this.renderCommitGroup(item, showAvatars, gh, mono, cx));
+              }
+              if (item.kind === "stack_event") {
+                return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
+                  .child(connector)
+                  .child(this.renderStackEvent(item, showAvatars, gh));
               }
               if (item.kind === "thread") {
                 return v_flex().id(`${item.id}-wrap`).flex_none().w_full()

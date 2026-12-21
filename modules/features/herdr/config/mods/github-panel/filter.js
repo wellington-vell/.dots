@@ -17,6 +17,8 @@ export const GH_META_QUERY = `query($owner:String!, $name:String!) {
 // (orders of magnitude faster and smaller on GitHub's GraphQL API).
 const PR_NODE_FIELDS = `
   number title url state isDraft headRefName baseRefName additions deletions updatedAt reviewDecision
+  stackEntry { position }
+  stack { number size }
   author { login }
   assignees(first:10) { nodes { login } }
   reviewRequests(first:10) { nodes { requestedReviewer { ... on User { login } } } }

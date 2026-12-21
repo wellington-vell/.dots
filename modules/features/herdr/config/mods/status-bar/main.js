@@ -36,6 +36,8 @@ const GH_REPO_QUERY = `query($owner:String!, $name:String!, $first:Int!) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number title url isDraft headRefName baseRefName additions deletions updatedAt reviewDecision
+        stackEntry { position }
+        stack { number size }
         author { login }
         assignees(first:10) { nodes { login } }
         reviewRequests(first:10) { nodes { requestedReviewer { ... on User { login } } } }
@@ -569,6 +571,7 @@ export default class CcStatus extends View {
               additions: Number(p.additions) || 0, deletions: Number(p.deletions) || 0,
               updatedAt: p.updatedAt ? Date.parse(p.updatedAt) : 0,
               review: p.reviewDecision ?? "",
+              stack: p.stack?.size ? { number: Number(p.stack.number || 0), size: Number(p.stack.size), position: Number(p.stackEntry?.position || 0) } : null,
               ...ciState(rollup),
             };
           });
