@@ -119,12 +119,18 @@ jobs:
 
           existing="$(gh pr list --head "$BRANCH" --base "${{ github.event.repository.default_branch }}" --state open --json number --jq '.[0].number // ""')"
           if [ -n "$existing" ]; then
-            gh pr edit "$existing" --title "$title" --body-file /tmp/pr-body.md
+            gh pr edit "$existing" \
+              --title "$title" \
+              --body-file /tmp/pr-body.md \
+              --add-reviewer "${{ github.repository_owner }}" \
+              --add-assignee "${{ github.repository_owner }}"
             echo "Updated PR #$existing"
           else
             gh pr create \
               --base "${{ github.event.repository.default_branch }}" \
               --head "$BRANCH" \
               --title "$title" \
-              --body-file /tmp/pr-body.md
+              --body-file /tmp/pr-body.md \
+              --reviewer "${{ github.repository_owner }}" \
+              --assignee "${{ github.repository_owner }}"
           fi
