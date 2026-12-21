@@ -162,6 +162,8 @@ export default class GitHub extends View {
     this.showTop = false;
     this.scrollCheckPending = false;
     this.lastFocusTs = shared("cc.github.focus") ?? 0;
+    this.lastMutatedAt = shared("cc.github.mutated")?.at ?? 0;
+    this.lastGhReq = shared("cc.github.request") ?? 0;
     this._lastEntry = null;
     this._lastSpace = null;
     this._lastState = null;
@@ -512,8 +514,69 @@ export default class GitHub extends View {
         prev.issue.cursors.length = 2;
         prev.issue.hasMore = Boolean(entry.issuePageInfo?.hasNextPage);
       }
+      // Mark cached remote searches stale so active filters (e.g. `-is:draft`) revalidate on sync.
+      for (const sb of prev.searches.values()) {
+        sb.fetchedAt = 0;
+        sb.invalidatedAt = syncAt || Date.now();
+      }
     }
     return prev;
+  }
+
+  applyMutation(mut, gh) {
+    if (!mut || mut.number == null) return;
+    const num = Number(mut.number);
+    const slug = String(mut.repoName || "").toLowerCase();
+    const isClosedOrMerged = mut.state === "MERGED" || mut.state === "CLOSED";
+    const matchRepos = new Set();
+    if (mut.repo) matchRepos.add(mut.repo);
+    if (slug && gh?.repos) {
+      for (const [repoPath, entry] of Object.entries(gh.repos)) {
+        if (String(entry?.name || "").toLowerCase() === slug) matchRepos.add(repoPath);
+      }
+    }
+    for (const [repoPath, st] of this.cache.entries()) {
+      if (matchRepos.size > 0 && !matchRepos.has(repoPath)) continue;
+      if (mut.kind === "pr") {
+        let removedFromPr = 0;
+        for (let pi = 0; pi < st.pr.pages.length; pi++) {
+          const before = st.pr.pages[pi].length;
+          if (isClosedOrMerged) {
+            st.pr.pages[pi] = st.pr.pages[pi].filter((item) => Number(item?.number) !== num);
+            removedFromPr += before - st.pr.pages[pi].length;
+          } else if (typeof mut.draft === "boolean") {
+            st.pr.pages[pi] = st.pr.pages[pi].map((item) =>
+              Number(item?.number) === num ? { ...item, draft: mut.draft } : item,
+            );
+          }
+        }
+        if (removedFromPr > 0) st.pr.total = Math.max(0, st.pr.total - removedFromPr);
+
+        for (const [sKey, sb] of st.searches.entries()) {
+          if (!sKey.startsWith("prs:")) continue;
+          const expectsOpen = /(?:^|\s)is:open\b/i.test(sKey) && !/(?:^|\s)is:(?:closed|merged)\b/i.test(sKey);
+          let removedFromSearch = 0;
+          for (let pi = 0; pi < sb.pages.length; pi++) {
+            const before = sb.pages[pi].length;
+            if (isClosedOrMerged && expectsOpen) {
+              sb.pages[pi] = sb.pages[pi].filter((item) => Number(item?.number) !== num);
+              removedFromSearch += before - sb.pages[pi].length;
+            } else if (isClosedOrMerged) {
+              sb.pages[pi] = sb.pages[pi].map((item) =>
+                Number(item?.number) === num ? { ...item, state: mut.state } : item,
+              );
+            } else if (typeof mut.draft === "boolean") {
+              sb.pages[pi] = sb.pages[pi].map((item) =>
+                Number(item?.number) === num ? { ...item, draft: mut.draft } : item,
+              );
+            }
+          }
+          if (removedFromSearch > 0) sb.total = Math.max(0, sb.total - removedFromSearch);
+          sb.fetchedAt = 0;
+          sb.invalidatedAt = mut.at || Date.now();
+        }
+      }
+    }
   }
 
   // Pool of locally known items for instant 0ms client-side filtering while typing or waiting on GitHub.
@@ -551,7 +614,7 @@ export default class GitHub extends View {
     const fullQ = buildSearchQuery(entry.name, tab, rawQuery);
     const sKey = `${tab}:${fullQ}`;
     let bucket = state.searches.get(sKey);
-    const stale = Boolean(bucket && bucket.fetchedAt && Date.now() - bucket.fetchedAt > SEARCH_TTL_MS);
+    const stale = Boolean(bucket && bucket.pages.length > 0 && (!bucket.fetchedAt || Date.now() - bucket.fetchedAt > SEARCH_TTL_MS));
 
     if (!bucket) {
       bucket = {
@@ -719,7 +782,9 @@ export default class GitHub extends View {
     if (this._lastState) {
       this._lastState.searches.clear();
     }
-    setShared("cc.github.request", Date.now());
+    const now = Date.now();
+    this.lastGhReq = now;
+    setShared("cc.github.request", now);
     if (!isDefaultView(this.query[this.tab])) {
       this.triggerRemoteSearch(1, cx, { force: true });
     }
@@ -808,6 +873,24 @@ export default class GitHub extends View {
     this._lastState = state;
     if (entry) this.ensureMeta(entry, cx);
 
+    const mut = shared("cc.github.mutated");
+    const hasNewMut = Boolean(mut && typeof mut.at === "number" && mut.at > this.lastMutatedAt);
+    if (hasNewMut) {
+      this.lastMutatedAt = mut.at;
+      this.applyMutation(mut, gh);
+    }
+    const ghReq = shared("cc.github.request") ?? 0;
+    const hasExtReq = typeof ghReq === "number" && ghReq > this.lastGhReq;
+    if (hasExtReq) {
+      this.lastGhReq = ghReq;
+      if (state) {
+        for (const s of state.searches.values()) {
+          s.fetchedAt = 0;
+          s.invalidatedAt = ghReq;
+        }
+      }
+    }
+
     const tab = this.tab;
     const rawQuery = this.query[tab] ?? "";
     const isFiltered = !isDefaultView(rawQuery);
@@ -827,14 +910,16 @@ export default class GitHub extends View {
     if (isFiltered && entry?.name && state) {
       searchKey = `${tab}:${buildSearchQuery(entry.name, tab, rawQuery)}`;
       sb = state.searches.get(searchKey) ?? null;
-      const stale = Boolean(sb && sb.fetchedAt && Date.now() - sb.fetchedAt > SEARCH_TTL_MS);
-      const ensureId = `${entry.repo}|${searchKey}|${stale ? "stale" : "fresh"}`;
+      const stale = Boolean(sb && sb.pages.length > 0 && (!sb.fetchedAt || Date.now() - sb.fetchedAt > SEARCH_TTL_MS));
+      const ensureId = `${entry.repo}|${searchKey}|${stale ? `stale:${state.syncAt}:${sb?.invalidatedAt ?? 0}` : "fresh"}`;
       if (((repoChanged && !sb) || stale) && !checking() && this._scheduledEnsureKey !== ensureId) {
         this._scheduledEnsureKey = ensureId;
         const capTab = tab, capQ = rawQuery;
-        cx.timer.after(0, (cx2) => {
+        // Brief delay after mutations so GitHub's search index reflects the merged/updated PR.
+        const delayMs = hasNewMut ? 1200 : 0;
+        cx.timer.after(delayMs, (cx2) => {
           if (this._lastEntry?.repo === entry.repo && this.tab === capTab && this.query[capTab] === capQ) {
-            this.fetchSearchPage(1, capTab, capQ, entry, state, space, cx2);
+            this.fetchSearchPage(1, capTab, capQ, entry, state, space, cx2, { force: stale });
           }
         });
       }

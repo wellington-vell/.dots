@@ -159,6 +159,24 @@
             "media.js"
           ]
       );
+
+      # Share canonical viewer-material tab opener/registry with every mod that opens files.
+      viewerTabMods = [
+        "files-material"
+        "changes-material"
+        "quick-open"
+        "search-material"
+      ];
+
+      viewerTabSharedFiles = lib.listToAttrs (
+        map (
+          mod:
+          lib.nameValuePair "herdr-app/mods/${mod}/viewer-tabs.js" {
+            source = ./mods/viewer-material/viewer-tabs.js;
+            type = "copy";
+          }
+        ) viewerTabMods
+      );
       # Sync edited Herdr keys/layouts/mods from ~/.dots directly into ~/.config/herdr-app
       # for instant hot reload while iterating, without a full nixos-rebuild switch.
       herdrSync = pkgs.writeShellApplication {
@@ -198,6 +216,10 @@
             sync_file "$src/mods/cc-gh-view/$f" "$dst/mods/cc-linear-view/$f"
           done
 
+          for mod in files-material changes-material quick-open search-material; do
+            sync_file "$src/mods/viewer-material/viewer-tabs.js" "$dst/mods/$mod/viewer-tabs.js"
+          done
+
           if [ "$changed" -eq 0 ]; then
             echo "herdr-sync: already up to date"
           else
@@ -221,6 +243,7 @@
             // (copyTree "herdr-app/mods" ./mods)
             // materialIconFiles
             // ccLinearViewSharedFiles
+            // viewerTabSharedFiles
             // {
               "herdr-app/keys.json" = {
                 source = ./keys.json;

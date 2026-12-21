@@ -16,10 +16,10 @@ function publishChanges(contextKey, root, count) {
   }
 }
 import { isLightTheme, fileIcon } from "./icons.js";
+import { openViewerTab } from "./viewer-tabs.js";
 
 const repoScans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
 const spaceCwd = globalThis[Symbol.for("herdr.spaceCwd.v1")] ??= new Map();
-const viewerTabs = globalThis[Symbol.for("herdr.viewerTabs.v1")] ??= new Map();
 
 function location() {
   const space = spaces().find((s) => s.active), f = focused();
@@ -34,24 +34,6 @@ const key = () => JSON.stringify(location());
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie):
 // the folder watch would see it, and every refresh would start the next one.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
-
-function openViewerTab(name, tabKey, viewerProps) {
-  const space = spaces().find((s) => s.active);
-  const spaceTabs = space?.tabs ?? [];
-  const existingId = viewerTabs.get(tabKey);
-  if (existingId && spaceTabs.some((t) => t.id === existingId)) {
-    run("tab.select", { id: existingId });
-    return;
-  }
-  const allPanes = panes();
-  const byName = spaceTabs.find((t) => t.name === name && allPanes.some((p) => p.tab === t.id && p.mod === "viewer-material"));
-  if (byName) {
-    viewerTabs.set(tabKey, byName.id);
-    run("tab.select", { id: byName.id });
-    return;
-  }
-  run("tab.new", { name, space: space?.id, mod: "viewer-material", props: viewerProps });
-}
 
 function parsePorcelain(stdout) {
   const tokens = stdout.split("\0");
@@ -550,10 +532,8 @@ export default class Changes extends View {
 
   openFileTab(f) {
     if (!this.root || !f?.path) return;
-    const space = spaces().find((s) => s.active);
     const name = f.path.split("/").pop();
-    const tabKey = `${space?.id ?? ""}:file:${this.root}:${f.path}`;
-    openViewerTab(name, tabKey, {
+    void openViewerTab(name, {
       kind: "file",
       root: this.root,
       path: f.path,
@@ -563,11 +543,9 @@ export default class Changes extends View {
 
   openDiffTab(f) {
     if (!this.root || !f?.path) return;
-    const space = spaces().find((s) => s.active);
     const base = f.path.split("/").pop();
     const name = `${base} (${f.staged ? "Staged" : "Diff"})`;
-    const tabKey = `${space?.id ?? ""}:diff:${this.root}:${f.path}:${f.staged ? 1 : 0}`;
-    openViewerTab(name, tabKey, {
+    void openViewerTab(name, {
       kind: "diff",
       root: this.root,
       path: f.path,
@@ -581,10 +559,8 @@ export default class Changes extends View {
 
   openCommitTab(c, color) {
     if (!this.root || !c?.fullHash || c.isWork) return;
-    const space = spaces().find((s) => s.active);
     const name = `${c.hash} · ${c.subject.slice(0, 22)}`;
-    const tabKey = `${space?.id ?? ""}:commit:${this.root}:${c.fullHash}`;
-    openViewerTab(name, tabKey, {
+    void openViewerTab(name, {
       kind: "commit",
       root: this.root,
       hash: c.hash,
@@ -687,11 +663,9 @@ export default class Changes extends View {
   }
   openStashTab(s) {
     if (!this.root || !s?.fullHash) return;
-    const space = spaces().find((sp) => sp.active);
     const label = s.msg ? s.msg.slice(0, 22) : s.ref;
     const name = `${s.ref} · ${label}`;
-    const tabKey = `${space?.id ?? ""}:commit:${this.root}:${s.fullHash}`;
-    openViewerTab(name, tabKey, {
+    void openViewerTab(name, {
       kind: "commit",
       root: this.root,
       hash: s.ref,

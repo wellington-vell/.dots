@@ -5,8 +5,9 @@
 import * as fs from "fs/promises";
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, Scrollbar, v_virtual_list, VirtualListScrollHandle, InputState, Input } from "gpui-base";
-import { panes, exec, readTextFile, watchFolder, theme, settings, props, run, spaces, nextCommand, shared, appHome } from "herdr";
+import { exec, readTextFile, watchFolder, theme, settings, props, spaces, nextCommand, shared, appHome, checking } from "herdr";
 import { isLightTheme, fileIcon } from "./icons.js";
+import { viewerResourceKey, openViewerTab, hydrateViewerTabs } from "./viewer-tabs.js";
 
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
@@ -410,15 +411,6 @@ function applyMatchHighlights(spans, text, rowMatches, charStart, charEnd, activ
   return out;
 }
 
-function viewerKey(spaceId, p) {
-  if (!p) return null;
-  if (p.kind === "commit") return `${spaceId}:commit:${p.root}:${p.fullHash}`;
-  if (p.kind === "diff") return `${spaceId}:diff:${p.root}:${p.path}:${p.staged ? 1 : 0}`;
-  return `${spaceId}:file:${p.root}:${p.path}`;
-}
-
-const viewerTabs = globalThis[Symbol.for("herdr.viewerTabs.v1")] ??= new Map();
-
 export default class Viewer extends View {
   init(initialProps, cx) {
     this.p = initialProps ?? props() ?? {};
@@ -503,14 +495,9 @@ export default class Viewer extends View {
   }
 
   registerTab() {
-    const space = spaces().find((s) => s.active);
-    const activeTab = space?.tabs?.find((t) => t.active);
-    const k = viewerKey(space?.id ?? "", this.p);
-    this.myKey = k;
-    if (k && activeTab) {
-      const hasMod = panes().some((pn) => pn.tab === activeTab.id && pn.mod === "viewer-material");
-      if (hasMod) viewerTabs.set(k, activeTab.id);
-    }
+    const spaceId = this.p?.space || spaces().find((s) => s.active)?.id || "";
+    this.myKey = viewerResourceKey(spaceId, this.p);
+    if (!checking()) void hydrateViewerTabs();
   }
 
   startWatch(cx) {
@@ -1207,20 +1194,8 @@ export default class Viewer extends View {
   openSourceFile() {
     const p = this.p;
     if (!p?.root || !p?.path) return;
-    const space = spaces().find((s) => s.active);
     const name = p.path.split("/").pop();
-    const k = `${space?.id ?? ""}:file:${p.root}:${p.path}`;
-    const existing = viewerTabs.get(k);
-    if (existing && space?.tabs?.some((t) => t.id === existing)) {
-      run("tab.select", { id: existing });
-      return;
-    }
-    run("tab.new", {
-      name,
-      space: space?.id,
-      mod: "viewer-material",
-      props: { kind: "file", root: p.root, path: p.path, on: p.on },
-    });
+    void openViewerTab(name, { kind: "file", root: p.root, path: p.path, on: p.on }, p.space ? { space: p.space } : {});
   }
 
   gutter(size) { return Math.ceil(this.gutterChars * charWidth(size)) + 14; }

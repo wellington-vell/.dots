@@ -3,13 +3,13 @@
 // and opening files in new Herdr tabs via viewer-material.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, run, home } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, home } from "herdr";
 import { isLightTheme, folderIcon, fileIcon } from "./icons.js";
+import { openViewerTab } from "./viewer-tabs.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
 const spaceCwd = globalThis[Symbol.for("herdr.spaceCwd.v1")] ??= new Map();
-const viewerTabs = globalThis[Symbol.for("herdr.viewerTabs.v1")] ??= new Map();
 
 // VS Code's built-in default explorer.fileNesting.patterns (overridden by User & Workspace settings).
 const DEFAULT_NESTING_PATTERNS = {
@@ -287,24 +287,6 @@ const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`
 const PER_FOLDER = 500, TOTAL = 5000;
 const MARK_LABEL = { A: "Added", M: "Modified", D: "Deleted", U: "Conflict" };
 
-function openViewerTab(name, tabKey, viewerProps) {
-  const space = spaces().find((s) => s.active);
-  const spaceTabs = space?.tabs ?? [];
-  const existingId = viewerTabs.get(tabKey);
-  if (existingId && spaceTabs.some((t) => t.id === existingId)) {
-    run("tab.select", { id: existingId });
-    return;
-  }
-  const allPanes = panes();
-  const byName = spaceTabs.find((t) => t.name === name && allPanes.some((p) => p.tab === t.id && p.mod === "viewer-material"));
-  if (byName) {
-    viewerTabs.set(tabKey, byName.id);
-    run("tab.select", { id: byName.id });
-    return;
-  }
-  run("tab.new", { name, space: space?.id, mod: "viewer-material", props: viewerProps });
-}
-
 async function directory(path, on) {
   const windowsDirectory = async () => {
     const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
@@ -541,10 +523,8 @@ export default class Files extends View {
 
   openFileTab(path) {
     if (!this.root || !path) return;
-    const space = spaces().find((s) => s.active);
     const name = path.split("/").pop();
-    const tabKey = `${space?.id ?? ""}:file:${this.root}:${path}`;
-    openViewerTab(name, tabKey, { kind: "file", root: this.root, path, on: this.on });
+    void openViewerTab(name, { kind: "file", root: this.root, path, on: this.on });
   }
 
   renderRow(entry, prefix, depth, out, t, light) {

@@ -2,11 +2,11 @@
 // Groups results by file with Material Icon Theme icons and opens matches at the exact line in viewer-material.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, exec, theme, props, run, nextCommand, shared, setShared } from "herdr";
+import { spaces, panes, focused, exec, theme, props, nextCommand, shared } from "herdr";
 import { isLightTheme, fileIcon } from "./icons.js";
+import { openViewerTab } from "./viewer-tabs.js";
 
 const spaceCwd = globalThis[Symbol.for("herdr.spaceCwd.v1")] ??= new Map();
-const viewerTabs = globalThis[Symbol.for("herdr.viewerTabs.v1")] ??= new Map();
 
 const MAX_MATCHES = 500;
 const MAX_FILES = 200;
@@ -91,32 +91,12 @@ function parseRgJson(stdout) {
 
 function openMatchInViewer(root, on, path, line, query) {
   if (!root || !path) return;
-  const space = spaces().find((s) => s.active);
-  const spaceTabs = space?.tabs ?? [];
   const name = path.split("/").pop();
-  const tabKey = `${space?.id ?? ""}:file:${root}:${path}`;
-  const ts = Date.now();
-
-  setShared("viewer.jump", { key: tabKey, line, query, ts });
-
-  const existingId = viewerTabs.get(tabKey);
-  if (existingId && spaceTabs.some((t) => t.id === existingId)) {
-    run("tab.select", { id: existingId });
-    return;
-  }
-  const allPanes = panes();
-  const byName = spaceTabs.find((t) => t.name === name && allPanes.some((p) => p.tab === t.id && p.mod === "viewer-material"));
-  if (byName) {
-    viewerTabs.set(tabKey, byName.id);
-    run("tab.select", { id: byName.id });
-    return;
-  }
-  run("tab.new", {
+  void openViewerTab(
     name,
-    space: space?.id,
-    mod: "viewer-material",
-    props: { kind: "file", root, path, on, line, query },
-  });
+    { kind: "file", root, path, on, line, query },
+    { jump: { line, query } },
+  );
 }
 
 function renderHighlightedSnippet(text, ranges, t) {

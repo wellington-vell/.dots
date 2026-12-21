@@ -3,11 +3,11 @@
 // supports `file:line` jump syntax, and opens matches in viewer-material tabs.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, exec, theme, props, run, closeOverlay, setShared } from "herdr";
+import { spaces, panes, focused, exec, theme, props, closeOverlay } from "herdr";
 import { isLightTheme, fileIcon } from "./icons.js";
+import { openViewerTab } from "./viewer-tabs.js";
 
 const spaceCwd = globalThis[Symbol.for("herdr.spaceCwd.v1")] ??= new Map();
-const viewerTabs = globalThis[Symbol.for("herdr.viewerTabs.v1")] ??= new Map();
 const MAX_SHOWN = 60;
 
 function location() {
@@ -95,33 +95,12 @@ function parseQuery(raw) {
 function openFileInViewer(root, on, path, line) {
   if (!root || !path) return;
   recordRecent(root, path);
-  const space = spaces().find((s) => s.active);
-  const spaceTabs = space?.tabs ?? [];
   const name = path.split("/").pop();
-  const tabKey = `${space?.id ?? ""}:file:${root}:${path}`;
-
-  if (line) {
-    setShared("viewer.jump", { key: tabKey, line, query: "", ts: Date.now() });
-  }
-
-  const existingId = viewerTabs.get(tabKey);
-  if (existingId && spaceTabs.some((t) => t.id === existingId)) {
-    run("tab.select", { id: existingId });
-    return;
-  }
-  const allPanes = panes();
-  const byName = spaceTabs.find((t) => t.name === name && allPanes.some((p) => p.tab === t.id && p.mod === "viewer-material"));
-  if (byName) {
-    viewerTabs.set(tabKey, byName.id);
-    run("tab.select", { id: byName.id });
-    return;
-  }
-  run("tab.new", {
+  void openViewerTab(
     name,
-    space: space?.id,
-    mod: "viewer-material",
-    props: { kind: "file", root, path, on, ...(line ? { line } : {}) },
-  });
+    { kind: "file", root, path, on, ...(line ? { line } : {}) },
+    line ? { jump: { line, query: "" } } : {},
+  );
 }
 
 function renderMatchedText(text, indexSet, offset, baseColor, hiColor) {

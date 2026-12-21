@@ -1048,11 +1048,27 @@ export default class GhView extends View {
         }).catch(() => null);
       }
       if (this.seq !== seq) return;
+      // Optimistically mark merged before load(cx) so the Merge button never flashes back enabled while reloading.
+      if (this.pr) this.pr.state = "MERGED";
+      if (this.issue) this.issue.state = "closed";
+      if (this.prMeta) {
+        this.prMeta.merged = true;
+        this.prMeta.mergedAt = new Date().toISOString();
+      }
       this.merging = false;
       this.mergeConfirming = false;
       this.mergeAdminBypass = false;
       this.mergeDeleteBranch = false;
-      setShared("cc.github.request", Date.now());
+      const now = Date.now();
+      setShared("cc.github.mutated", {
+        at: now,
+        repoName,
+        repo: this.p?.repo || null,
+        number: Number(this.p.number),
+        kind: "pr",
+        state: "MERGED",
+      });
+      setShared("cc.github.request", now);
       this.load(cx);
     });
   }
@@ -1075,7 +1091,17 @@ export default class GhView extends View {
         cx.notify();
         return;
       }
-      setShared("cc.github.request", Date.now());
+      if (this.pr) this.pr.isDraft = false;
+      const now = Date.now();
+      setShared("cc.github.mutated", {
+        at: now,
+        repoName: this.p.repoName,
+        repo: this.p?.repo || null,
+        number: Number(this.p.number),
+        kind: "pr",
+        draft: false,
+      });
+      setShared("cc.github.request", now);
       this.load(cx);
     });
   }
@@ -2280,7 +2306,7 @@ export default class GhView extends View {
 
     const allowedMethods = this.getAllowedMergeMethods();
     const activeMethod = allowedMethods.find((m) => m.id === this.mergeMethod) ?? allowedMethods[0];
-    const canMerge = state === "OPEN" && !isDraft && !hasConflicts && !isUnknown && hasWriteAccess && (!isBlocked || this.mergeAdminBypass);
+    const canMerge = state === "OPEN" && !isDraft && !hasConflicts && !isUnknown && !this.merging && hasWriteAccess && (!isBlocked || this.mergeAdminBypass);
 
     const gutterBg = state === "MERGED" ? gh.mergedBg
       : state === "CLOSED" ? gh.closedBg
@@ -2521,8 +2547,9 @@ export default class GhView extends View {
         v_flex().id("ghv-mb-actions").w_full().px(16).py(14).gap(10).bg(gh.surface)
           // Admin bypass option when branch protections block normal merge
           .when(isBlocked && isAdmin && !isDraft && !hasConflicts, (el) => el.child(
-            h_flex().id("ghv-mb-admin").gap(8).items_center().cursor_pointer()
-              .on_click((_e, cx2) => { this.mergeAdminBypass = !this.mergeAdminBypass; cx2.notify(); })
+            h_flex().id("ghv-mb-admin").gap(8).items_center()
+              .when(!this.merging, (b) => b.cursor_pointer().on_click((_e, cx2) => { this.mergeAdminBypass = !this.mergeAdminBypass; cx2.notify(); }))
+              .when(this.merging, (b) => b.opacity(0.6))
               .child(div().flex_none().size(15).rounded(3).border_1()
                 .border_color(this.mergeAdminBypass ? gh.accent : gh.border)
                 .bg(this.mergeAdminBypass ? gh.accent : gh.canvas)
@@ -2588,8 +2615,9 @@ export default class GhView extends View {
                   .child(div().px(6).py(1).rounded(5).bg(gh.branchBg).font_family(mono).text_size(11.5).text_color(gh.branchFg).child(baseRef)))
                 .child(div().text_size(12).text_color(gh.fgMuted).child(activeMethod.desc)))
               .when(canDeleteRemote, (del) => del.child(
-                h_flex().id("ghv-mb-delbr").gap(8).items_center().cursor_pointer()
-                  .on_click((_e, cx2) => { this.mergeDeleteBranch = !this.mergeDeleteBranch; cx2.notify(); })
+                h_flex().id("ghv-mb-delbr").gap(8).items_center()
+                  .when(!this.merging, (b) => b.cursor_pointer().on_click((_e, cx2) => { this.mergeDeleteBranch = !this.mergeDeleteBranch; cx2.notify(); }))
+                  .when(this.merging, (b) => b.opacity(0.6))
                   .child(div().flex_none().size(15).rounded(3).border_1()
                     .border_color(this.mergeDeleteBranch ? gh.accent : gh.border)
                     .bg(this.mergeDeleteBranch ? gh.accent : gh.canvas)
@@ -2798,7 +2826,7 @@ export default class GhView extends View {
             ghCompare.pick = null;
             cx.stop_propagation();
             cx.notify();
-          } else if (this.showMergeMenu || this.mergeConfirming) {
+          } else if ((this.showMergeMenu || this.mergeConfirming) && !this.merging) {
             this.showMergeMenu = false;
             this.mergeConfirming = false;
             cx.stop_propagation();

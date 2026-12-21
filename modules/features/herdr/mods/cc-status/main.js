@@ -103,6 +103,7 @@ export default class CcStatus extends View {
     this.roots = {};
     this.slugs = {};
     this.busy = false;
+    this.refreshQueued = false;
     this.lastRun = 0;
     this.reviewsAt = 0;
     this.error = null;
@@ -516,7 +517,10 @@ export default class CcStatus extends View {
   }
 
   refresh(cx, forceReviews) {
-    if (this.busy) return;
+    if (this.busy) {
+      if (forceReviews) this.refreshQueued = true;
+      return;
+    }
     this.busy = true;
     this.lastRun = Date.now();
     cx.spawn(async (cx) => {
@@ -622,6 +626,10 @@ export default class CcStatus extends View {
         setShared("cc.github", { ...(shared("cc.github") ?? {}), running: false, error });
       } finally {
         this.busy = false;
+        if (this.refreshQueued) {
+          this.refreshQueued = false;
+          cx.timer.after(0, (cx2) => this.refresh(cx2, true));
+        }
         cx.notify();
       }
     });
