@@ -21,6 +21,7 @@ const ghCompare = globalThis[Symbol.for("herdr.ghComparePick.v1")] ??= { pick: n
 const ghExpandedComments = globalThis[Symbol.for("herdr.ghExpandedComments.v1")] ??= new Map();
 const ghRepoOptsCache = globalThis[Symbol.for("herdr.ghRepoOpts.v1")] ??= new Map();
 const ghPickerViews = globalThis[Symbol.for("herdr.ghPickerViews.v1")] ??= new Map();
+const ghAgentModelsCache = globalThis[Symbol.for("herdr.ghAgentModels.v1")] ??= new Map();
 let ghViewSeq = 1;
 
 const ICON = {
@@ -779,7 +780,200 @@ function parseDiffByFile(rawDiff) {
   return map;
 }
 
-const runnableAgents = (list) => list.filter((a) => a?.installed && a?.run?.length);
+const runnableAgents = (list) => list.filter((a) => a?.installed && a?.run?.length && a.key !== "opencode");
+
+const AGENT_MODELS_TTL = 5 * 60 * 1000;
+const EFFORT_ORDER = ["none", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_LABELS = {
+  "": "Default",
+  none: "None",
+  low: "Low",
+  medium: "Med",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+};
+const AGENT_EFFORTS = {
+  claude: ["low", "medium", "high", "xhigh", "max"],
+  antigravity: ["none", "low", "medium", "high", "xhigh", "max"],
+  grok: ["low", "medium", "high", "xhigh", "max"],
+  codex: ["low", "medium", "high", "xhigh"],
+};
+const CLAUDE_ALIAS_MODELS = [
+  { id: "fable", label: "Fable", note: "latest" },
+  { id: "opus", label: "Opus", note: "latest" },
+  { id: "sonnet", label: "Sonnet", note: "latest" },
+  { id: "haiku", label: "Haiku", note: "latest" },
+];
+const agentSupportsModel = (key) => ["claude", "antigravity", "grok", "codex"].includes(key);
+
+function loadStoredAgentConfig() {
+  const fromShared = shared("hub.ghView.agentConfig");
+  if (fromShared && typeof fromShared === "object") {
+    return {
+      agent: fromShared.agent || shared("hub.ghView.conflictAgent") || "claude",
+      models: { ...(fromShared.models ?? {}) },
+      efforts: { ...(fromShared.efforts ?? {}) },
+    };
+  }
+  let parsed = null;
+  try { parsed = JSON.parse(localStorage.getItem("ghViewAgentConfig") || "null"); } catch {}
+  let fallbackAgent = "claude";
+  try { fallbackAgent = localStorage.getItem("conflictAgent") || "claude"; } catch {}
+  return {
+    agent: parsed?.agent || shared("hub.ghView.conflictAgent") || fallbackAgent,
+    models: parsed?.models && typeof parsed.models === "object" ? { ...parsed.models } : {},
+    efforts: parsed?.efforts && typeof parsed.efforts === "object" ? { ...parsed.efforts } : {},
+  };
+}
+
+function saveStoredAgentConfig(cfg) {
+  const clean = {
+    agent: cfg?.agent || "claude",
+    models: { ...(cfg?.models ?? {}) },
+    efforts: { ...(cfg?.efforts ?? {}) },
+  };
+  try { localStorage.setItem("ghViewAgentConfig", JSON.stringify(clean)); } catch {}
+  try { localStorage.setItem("conflictAgent", clean.agent); } catch {}
+  setShared("hub.ghView.agentConfig", clean);
+  setShared("hub.ghView.conflictAgent", clean.agent);
+  return clean;
+}
+
+function parseAgyModels(stdout) {
+  const groups = new Map();
+  const ordered = [];
+  for (const rawLine of String(stdout || "").split("\n")) {
+    const tab = rawLine.indexOf("\t");
+    if (tab <= 0) continue;
+    const id = rawLine.slice(0, tab).trim();
+    const rawLabel = rawLine.slice(tab + 1).trim();
+    if (!id || !rawLabel) continue;
+    const m = rawLabel.match(/^(.*?)\s*\((none|low|medium|high|xhigh|max)\)$/i);
+    if (m) {
+      const baseLabel = m[1].trim();
+      const eff = m[2].toLowerCase();
+      let g = groups.get(baseLabel);
+      if (!g) {
+        g = { id: baseLabel, label: baseLabel, defaultVariantId: id, variants: {}, efforts: [] };
+        groups.set(baseLabel, g);
+        ordered.push(g);
+      }
+      g.variants[eff] = id;
+      if (!g.efforts.includes(eff)) g.efforts.push(eff);
+    } else {
+      ordered.push({ id, label: rawLabel, variants: null, efforts: null });
+    }
+  }
+  for (const item of ordered) {
+    if (item.efforts) {
+      item.efforts.sort((a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b));
+    }
+  }
+  return ordered;
+}
+
+function parseGrokModels(stdout) {
+  const items = [];
+  const seen = new Set();
+  for (const rawLine of String(stdout || "").split("\n")) {
+    const m = rawLine.match(/^\s*([*-])\s+(\S+)(?:\s+\((default)\))?/i);
+    if (!m) continue;
+    const id = m[2].trim();
+    if (!id || id.toLowerCase() === "default" || seen.has(id)) continue;
+    seen.add(id);
+    items.push({ id, label: id, isDefault: Boolean(m[3] || m[1] === "*") });
+  }
+  return items;
+}
+
+async function fetchModelsForAgent(agentKey) {
+  if (agentKey === "antigravity") {
+    const r = await exec("agy", ["models"], { cwd: "/tmp", timeout: 15_000 }).catch(() => null);
+    return r?.code === 0 ? parseAgyModels(r.stdout) : [];
+  }
+  if (agentKey === "grok") {
+    const r = await exec("grok", ["models"], { cwd: "/tmp", timeout: 15_000 }).catch(() => null);
+    return r?.code === 0 ? parseGrokModels(r.stdout) : [];
+  }
+  if (agentKey === "claude") {
+    const list = CLAUDE_ALIAS_MODELS.map((m) => ({ ...m }));
+    const seen = new Set(list.map((m) => m.id));
+    const r = await exec("sh", ["-c", 'cat "$HOME/.claude/settings.json" 2>/dev/null || true'], { cwd: "/tmp", timeout: 5_000 }).catch(() => null);
+    if (r?.code === 0 && r.stdout?.trim()) {
+      try {
+        const cfg = JSON.parse(r.stdout);
+        const defModel = typeof cfg?.model === "string" ? cfg.model.trim() : "";
+        if (defModel) {
+          const hit = list.find((m) => m.id === defModel);
+          if (hit) hit.isDefault = true;
+          else if (!seen.has(defModel)) {
+            seen.add(defModel);
+            list.push({ id: defModel, label: defModel, isDefault: true });
+          }
+        }
+        if (cfg?.modelSettings && typeof cfg.modelSettings === "object") {
+          for (const k of Object.keys(cfg.modelSettings)) {
+            if (k && !seen.has(k)) {
+              seen.add(k);
+              list.push({ id: k, label: k });
+            }
+          }
+        }
+      } catch {}
+    }
+    return list;
+  }
+  return [];
+}
+
+function resolveAgentSelection(agent, cfg, cachedModels = null) {
+  const key = agent?.key || "";
+  const baseRun = Array.isArray(agent?.run) ? [...agent.run] : [];
+  const rawModel = cfg?.models?.[key] ?? null;
+  const modelId = typeof rawModel === "string" ? rawModel : (rawModel?.id || "");
+  const savedLabel = typeof rawModel === "object" && rawModel?.label ? rawModel.label : modelId;
+  const savedResolvedId = typeof rawModel === "object" && rawModel?.resolvedId ? rawModel.resolvedId : "";
+  const effort = String(cfg?.efforts?.[key] || "");
+  const modelEntry = modelId && Array.isArray(cachedModels)
+    ? cachedModels.find((m) => m.id === modelId)
+    : null;
+  const modelLabel = modelEntry?.label || savedLabel || "";
+
+  let argv = baseRun;
+  if (key === "antigravity") {
+    if (modelEntry?.variants) {
+      if (effort && modelEntry.variants[effort]) {
+        argv = [...baseRun, "--model", modelEntry.variants[effort]];
+      } else if (effort) {
+        argv = [...baseRun, "--model", modelEntry.defaultVariantId, "--effort", effort];
+      } else {
+        argv = [...baseRun, "--model", modelEntry.defaultVariantId];
+      }
+    } else if (modelId) {
+      const targetId = savedResolvedId || modelId;
+      const alreadyHasEffort = Boolean(effort && targetId.toLowerCase().endsWith(`-${effort.toLowerCase()}`));
+      argv = [...baseRun, "--model", targetId, ...(effort && !alreadyHasEffort ? ["--effort", effort] : [])];
+    } else if (effort) {
+      argv = [...baseRun, "--effort", effort];
+    }
+  } else if (key === "claude" || key === "grok") {
+    argv = [...baseRun, ...(modelId ? ["--model", modelId] : []), ...(effort ? ["--effort", effort] : [])];
+  } else if (key === "codex") {
+    argv = [...baseRun, ...(modelId ? ["--model", modelId] : []), ...(effort ? ["-c", `model_reasoning_effort="${effort}"`] : [])];
+  }
+
+  const parts = [];
+  if (modelLabel) parts.push(modelLabel);
+  if (effort) parts.push(EFFORT_LABELS[effort] ?? effort);
+  return {
+    argv,
+    modelId,
+    modelLabel,
+    effort,
+    summary: parts.join(" · "),
+  };
+}
 
 // How RichView draws this viewer's media and markdown: names, sizes and palette keys.
 const RICH = {
@@ -797,10 +991,28 @@ export default class GhView extends RichView {
       this.lightbox.init(this.p, cx);
       return;
     }
-    if (this.p?.role === "conflict-agent-menu" || this.p?.role === "agent-action-menu" || this.p?.role === "stack-menu") {
+    if (this.p?.role === "stack-menu") {
       this.lightbox = null;
       this.handle = cx.focus_handle();
       this.handle.focus();
+      return;
+    }
+    if (this.p?.role === "conflict-agent-menu" || this.p?.role === "agent-action-menu") {
+      this.lightbox = null;
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      const cfg = this.p?.agentConfig ? {
+        agent: this.p.agentConfig.agent || this.p?.selectedKey || "claude",
+        models: { ...(this.p.agentConfig.models ?? {}) },
+        efforts: { ...(this.p.agentConfig.efforts ?? {}) },
+      } : loadStoredAgentConfig();
+      const agents = Array.isArray(this.p?.agents) ? this.p.agents : [];
+      const initKey = agents.some((a) => a.key === (this.p?.selectedKey || cfg.agent))
+        ? (this.p?.selectedKey || cfg.agent)
+        : (agents[0]?.key || "claude");
+      this.pickAgentKey = initKey;
+      this.pickConfig = { ...cfg, agent: initKey };
+      this.ensureAgentModels(initKey, cx);
       return;
     }
     if (this.p?.role === "sidebar-picker") {
@@ -2673,10 +2885,25 @@ export default class GhView extends RichView {
 
   getSelectedConflictAgent() {
     const list = this.getConflictAgents();
-    const pref = shared("hub.ghView.conflictAgent") || this.conflictAgentKey;
+    const cfg = loadStoredAgentConfig();
+    const pref = cfg.agent || this.conflictAgentKey;
     return list.find((a) => a.key === pref)
       ?? list.find((a) => a.key === "claude")
       ?? list[0];
+  }
+
+  ensureAgentModels(agentKey, cx) {
+    if (!agentSupportsModel(agentKey)) return;
+    const cached = ghAgentModelsCache.get(agentKey);
+    if (cached && (cached.loading || (Date.now() - cached.at < AGENT_MODELS_TTL && cached.models.length > 0))) {
+      return;
+    }
+    ghAgentModelsCache.set(agentKey, { models: cached?.models ?? [], at: cached?.at ?? 0, loading: true });
+    cx.spawn(async (cx) => {
+      const models = await fetchModelsForAgent(agentKey).catch(() => []);
+      ghAgentModelsCache.set(agentKey, { models, at: Date.now(), loading: false });
+      cx.notify();
+    });
   }
 
   resolveRepoFolder(space) {
@@ -2797,7 +3024,7 @@ export default class GhView extends RichView {
       `Inspect both sides of every conflict carefully to preserve intent, resolve all conflicts cleanly, run relevant checks/tests for the affected files, commit the merge resolution, and push to update the PR (ask before any force-push or destructive git action).`,
     ].filter(Boolean).join(" ");
 
-    return { space: space?.id, name: `resolve #${num}`, folder, task, menuTitle: "Resolve conflicts with…" };
+    return { space: space?.id, name: `resolve #${num}`, folder, task, menuTitle: "Resolve conflicts with…", actionLabel: "Resolve conflicts" };
   }
 
   buildReviewLaunchSpec() {
@@ -2827,7 +3054,7 @@ export default class GhView extends RichView {
       `Present a clear, structured review grouped by severity with exact file:line references and concrete suggestions. Do not post comments or submit a GitHub review unless asked.`,
     ].filter(Boolean).join(" ");
 
-    return { space: space?.id, name: `review #${num}`, folder, task, menuTitle: "Review PR with…" };
+    return { space: space?.id, name: `review #${num}`, folder, task, menuTitle: "Review PR with…", actionLabel: "Start review" };
   }
 
   buildIssueLaunchSpec() {
@@ -2853,7 +3080,7 @@ export default class GhView extends RichView {
       `Understand the requirements thoroughly (ask if anything is ambiguous), plan and implement the changes cleanly, and run relevant checks/tests to verify.`,
     ].filter(Boolean).join(" ");
 
-    return { space: space?.id, name: `issue #${num}`, folder, task, menuTitle: "Work on issue with…" };
+    return { space: space?.id, name: `issue #${num}`, folder, task, menuTitle: "Work on issue with…", actionLabel: "Work on issue" };
   }
 
   buildAgentActionLaunchSpec(action) {
@@ -2867,15 +3094,18 @@ export default class GhView extends RichView {
     if (!launch) return;
     const chosen = agent ?? this.getSelectedConflictAgent();
     if (!chosen?.run?.length) return;
+    const cfg = loadStoredAgentConfig();
+    cfg.agent = chosen.key;
     this.conflictAgentKey = chosen.key;
-    try { localStorage.setItem("conflictAgent", chosen.key); } catch {}
-    setShared("hub.ghView.conflictAgent", chosen.key);
+    saveStoredAgentConfig(cfg);
+    const cachedModels = ghAgentModelsCache.get(chosen.key)?.models ?? null;
+    const { argv } = resolveAgentSelection(chosen, cfg, cachedModels);
 
     run("tab.new", {
       space: launch.space,
       name: launch.name,
       folder: launch.folder,
-      argv: chosen.run,
+      argv,
       task: launch.task,
     });
     cx.notify();
@@ -2889,18 +3119,19 @@ export default class GhView extends RichView {
     const launch = this.buildAgentActionLaunchSpec(action);
     if (!launch) return;
     const agents = this.getConflictAgents();
-    if (agents.length <= 1) return;
+    if (!agents.length) return;
     const chosen = this.getSelectedConflictAgent();
-    const height = Math.min(360, 40 + agents.length * 31);
+    const cfg = loadStoredAgentConfig();
     openOverlay({
       mod: "github-view",
       kind: "popup",
       at: "pointer",
-      width: 230,
-      height,
+      width: 340,
+      height: 410,
       props: {
         role: "agent-action-menu",
         menuTitle: launch.menuTitle,
+        actionLabel: launch.actionLabel,
         agents: agents.map((a) => ({
           key: a.key,
           name: a.name,
@@ -2909,6 +3140,7 @@ export default class GhView extends RichView {
           run: a.run,
         })),
         selectedKey: chosen?.key || "",
+        agentConfig: cfg,
         launch,
       },
     });
@@ -2919,9 +3151,12 @@ export default class GhView extends RichView {
   }
 
   renderHeaderAgentButton(idPrefix, action, label, tipPrefix, chooseTip, gh, cx) {
-    const agents = this.getConflictAgents();
     const chosenAgent = this.getSelectedConflictAgent();
     if (!chosenAgent) return null;
+    const cfg = loadStoredAgentConfig();
+    const cachedModels = ghAgentModelsCache.get(chosenAgent.key)?.models ?? null;
+    const sel = resolveAgentSelection(chosenAgent, cfg, cachedModels);
+    const cfgHint = sel.summary ? ` (${sel.summary})` : "";
     const agentIcon = (a, sz) => !a?.icon ? null
       : a.tint
         ? svg(a.icon).size(sz).flex_none().text_color(gh.fg)
@@ -2930,24 +3165,27 @@ export default class GhView extends RichView {
     return h_flex().flex_none().rounded(6).overflow_hidden().border_1().border_color(gh.border)
       .child(h_flex().id(`${idPrefix}-go`).px(label ? 8 : 7).h(26).gap(5).items_center()
         .bg(gh.raised).cursor_pointer().hover((s) => s.bg(gh.hover))
-        .tooltip(`${tipPrefix} with ${chosenAgent.name}`)
+        .tooltip(`${tipPrefix} with ${chosenAgent.name}${cfgHint}`)
         .on_click((_e, cx2) => this.launchAgentAction(action, chosenAgent, cx2))
         .when(Boolean(chosenAgent.icon), (ic) => ic.child(agentIcon(chosenAgent, 13)))
         .when(Boolean(label), (lbl) => lbl.child(div().text_size(12).font_medium().text_color(gh.fgStrong).child(label))))
-      .when(agents.length > 1, (sp) => sp.child(
+      .child(
         div().id(`${idPrefix}-dd`).w(22).h(26).flex().items_center().justify_center()
           .border_l(1).border_color(gh.border).bg(gh.raised)
           .cursor_pointer().hover((s) => s.bg(gh.hover))
-          .tooltip(chooseTip)
+          .tooltip(`${chooseTip} (provider, model & effort)`)
           .on_click(() => this.openAgentActionMenu(action))
           .child(svg(ICON.chevronDown).size(11).text_color(gh.fgMuted))
-      ));
+      );
   }
 
   renderResolveConflictButton(idPrefix, gh, cx, compact = false) {
-    const conflictAgents = this.getConflictAgents();
     const chosenAgent = this.getSelectedConflictAgent();
     if (!chosenAgent) return null;
+    const cfg = loadStoredAgentConfig();
+    const cachedModels = ghAgentModelsCache.get(chosenAgent.key)?.models ?? null;
+    const sel = resolveAgentSelection(chosenAgent, cfg, cachedModels);
+    const cfgHint = sel.summary ? ` [${sel.summary}]` : "";
     const h = compact ? 26 : 30;
     const px = compact ? 9 : 11;
     const iconSz = compact ? 13 : 14;
@@ -2964,76 +3202,237 @@ export default class GhView extends RichView {
     return h_flex().flex_none().rounded(6).overflow_hidden().border_1().border_color(gh.border)
       .child(h_flex().id(`${idPrefix}-resolve`).px(px).h(h).gap(6).items_center()
         .bg(gh.raised).cursor_pointer().hover((s) => s.bg(gh.hover))
-        .tooltip(`Open ${chosenAgent.name} to resolve conflicts on #${this.p?.number ?? ""}${filesHint}`)
+        .tooltip(`Open ${chosenAgent.name}${cfgHint} to resolve conflicts on #${this.p?.number ?? ""}${filesHint}`)
         .on_click((_e, cx2) => this.resolveConflictsWithAgent(chosenAgent, cx2))
         .when(Boolean(chosenAgent.icon), (ic) => ic.child(agentIcon(chosenAgent, iconSz)))
         .child(div().text_size(textSz).font_semibold().text_color(gh.fgStrong).child(`Resolve with ${chosenAgent.name}`)))
-      .when(conflictAgents.length > 1, (sp) => sp.child(
+      .child(
         div().id(`${idPrefix}-resolve-dd`).w(ddW).h(h).flex().items_center().justify_center()
           .border_l(1).border_color(gh.border).bg(gh.raised)
           .cursor_pointer().hover((s) => s.bg(gh.hover))
-          .tooltip("Choose agent to resolve conflicts")
+          .tooltip("Choose provider, model & effort")
           .on_click(() => this.openConflictAgentMenu())
           .child(svg(ICON.chevronDown).size(13).text_color(gh.fgMuted))
-      ));
+      );
   }
 
-  renderConflictAgentPopup() {
+  renderConflictAgentPopup(cx) {
     const t = theme();
     const list = Array.isArray(this.p?.agents) ? this.p.agents : [];
-    const selectedKey = this.p?.selectedKey || "";
     const launch = this.p?.launch || null;
+    const closeMe = () => closeOverlay(this.p?.overlay ?? props()?.overlay);
+    const activeKey = this.pickAgentKey || this.p?.selectedKey || list[0]?.key || "claude";
+    const activeAgent = list.find((a) => a.key === activeKey) ?? list[0] ?? null;
+    const cfg = this.pickConfig ?? loadStoredAgentConfig();
+    const cacheEntry = ghAgentModelsCache.get(activeKey);
+    const models = cacheEntry?.models ?? [];
+    const modelsLoading = Boolean(cacheEntry?.loading);
+    const supportsModels = agentSupportsModel(activeKey);
+
+    const rawModel = cfg.models?.[activeKey] ?? null;
+    const curModelId = typeof rawModel === "string" ? rawModel : (rawModel?.id || "");
+    const curModelEntry = curModelId ? models.find((m) => m.id === curModelId) : null;
+    const effortList = activeKey === "antigravity" && curModelEntry?.efforts?.length
+      ? curModelEntry.efforts
+      : (AGENT_EFFORTS[activeKey] ?? []);
+    const curEffort = String(cfg.efforts?.[activeKey] || "");
+    const effectiveEffort = curEffort && effortList.includes(curEffort) ? curEffort : "";
+    const previewCfg = {
+      ...cfg,
+      agent: activeKey,
+      efforts: { ...(cfg.efforts ?? {}), [activeKey]: effectiveEffort },
+    };
+    const resolved = activeAgent ? resolveAgentSelection(activeAgent, previewCfg, models) : { argv: [], summary: "" };
+
+    const updateModelEntry = (modelObj, effVal) => {
+      const nextModels = { ...(this.pickConfig?.models ?? {}) };
+      if (!modelObj) {
+        delete nextModels[activeKey];
+      } else {
+        let resolvedId = modelObj.id;
+        if (activeKey === "antigravity" && modelObj.variants) {
+          resolvedId = (effVal && modelObj.variants[effVal]) || modelObj.defaultVariantId || modelObj.id;
+        }
+        nextModels[activeKey] = { id: modelObj.id, label: modelObj.label || modelObj.id, resolvedId };
+      }
+      this.pickConfig = { ...(this.pickConfig ?? cfg), agent: activeKey, models: nextModels };
+    };
+
+    const launchNow = () => {
+      if (!activeAgent) return;
+      const finalCfg = {
+        agent: activeKey,
+        models: { ...(this.pickConfig?.models ?? {}) },
+        efforts: { ...(this.pickConfig?.efforts ?? {}), [activeKey]: effectiveEffort },
+      };
+      if (activeKey === "antigravity" && curModelEntry?.variants) {
+        finalCfg.models[activeKey] = {
+          id: curModelEntry.id,
+          label: curModelEntry.label,
+          resolvedId: (effectiveEffort && curModelEntry.variants[effectiveEffort]) || curModelEntry.defaultVariantId,
+        };
+      }
+      saveStoredAgentConfig(finalCfg);
+      const { argv } = resolveAgentSelection(activeAgent, finalCfg, models);
+      closeMe();
+      if (launch && argv.length) {
+        run("tab.new", {
+          space: launch.space,
+          name: launch.name,
+          folder: launch.folder,
+          argv,
+          task: launch.task,
+        });
+      }
+    };
+
     const agentIcon = (a, sz = 14) => !a?.icon ? null
       : a.tint
         ? svg(a.icon).size(sz).flex_none().text_color(t.foreground)
         : image(a.icon).size(sz).flex_none();
+    const accentBg = t.accent ?? t.solid;
+    const accentFg = t.accent_foreground ?? t.solid_foreground ?? "#ffffff";
+    const sectionLbl = (txt) => div().px(4).pb(4).text_size(11).font_semibold().text_color(t.dim).child(txt);
 
     return v_flex()
       .id("ghv-conflict-agent-popup")
       .track_focus(this.handle)
-      .on_key_down((e, cx) => {
+      .on_key_down((e, cx2) => {
         if (e.key === "escape") {
-          closeOverlay(this.p?.overlay ?? props()?.overlay);
-          cx.stop_propagation();
+          closeMe();
+          cx2.stop_propagation();
+        } else if (e.key === "enter") {
+          launchNow();
+          cx2.stop_propagation();
         }
       })
       .size_full()
-      .p(5)
       .bg(t.popover ?? t.chrome)
-      .text_size(12.8)
-      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child(this.p?.menuTitle || "Resolve conflicts with…"))
-      .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar()
-        .children(list.map((a) => {
-          const selected = a.key === selectedKey;
-          return h_flex()
-            .id(`ghv-cap-${a.key}`)
-            .h(31)
-            .px(8)
-            .gap(9)
-            .rounded(7)
-            .items_center()
-            .flex_none()
-            .cursor_pointer()
-            .text_color(t.foreground)
-            .hover((s) => s.bg(t.hover))
-            .on_click(() => {
-              try { localStorage.setItem("conflictAgent", a.key); } catch {}
-              setShared("hub.ghView.conflictAgent", a.key);
-              closeOverlay(this.p?.overlay ?? props()?.overlay);
-              if (launch && a.run?.length) {
-                run("tab.new", {
-                  space: launch.space,
-                  name: launch.name,
-                  folder: launch.folder,
-                  argv: a.run,
-                  task: launch.task,
-                });
-              }
-            })
-            .when(Boolean(a.icon), (ic) => ic.child(agentIcon(a, 14)))
-            .child(div().flex_1().min_w(0).truncate().child(a.name))
-            .when(selected, (el) => el.child(svg(ICON.check).size(13).flex_none().text_color(t.foreground)));
-        })));
+      .text_color(t.foreground)
+      .text_size(12.5)
+      // Header
+      .child(h_flex().flex_none().px(12).py(9).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(this.p?.menuTitle || "Choose agent…"))
+        .child(div().text_size(10.5).text_color(t.dim).child("Esc")))
+      // Body: Provider + Model + Effort
+      .child(v_flex().flex_1().min_h(0).p(10).gap(10)
+        // 1. Provider selector
+        .child(v_flex().flex_none().gap(2)
+          .child(sectionLbl("Provider"))
+          .child(h_flex().gap(5).flex_wrap()
+            .children(list.map((a) => {
+              const on = a.key === activeKey;
+              return h_flex()
+                .id(`ghv-cap-${a.key}`)
+                .h(28)
+                .px(8)
+                .gap(6)
+                .rounded(6)
+                .items_center()
+                .flex_none()
+                .cursor_pointer()
+                .border_1()
+                .border_color(on ? accentBg : t.border)
+                .bg(on ? (t.selected ?? t.raised) : (t.raised ?? t.background))
+                .text_color(on ? t.foreground : t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx2) => {
+                  this.pickAgentKey = a.key;
+                  this.pickConfig = { ...(this.pickConfig ?? cfg), agent: a.key };
+                  this.ensureAgentModels(a.key, cx2);
+                  cx2.notify();
+                })
+                .when(Boolean(a.icon), (ic) => ic.child(agentIcon(a, 13)))
+                .child(div().text_size(12).font_medium().child(a.name));
+            }))))
+        // 2. Model selector
+        .child(v_flex().flex_1().min_h(0).gap(2)
+          .child(h_flex().items_center().justify_between()
+            .child(sectionLbl("Model"))
+            .when(modelsLoading, (el) => el.child(div().pb(4).pr(4).text_size(10.5).text_color(t.dim).child("Loading…"))))
+          .when(!supportsModels, (el) => el.child(
+            div().px(8).py(10).rounded(6).bg(t.background ?? t.chrome).border_1().border_color(t.border)
+              .text_size(11.5).text_color(t.dim)
+              .child(`Model & effort are configured inside ${activeAgent?.name || "this agent"}.`)
+          ))
+          .when(supportsModels, (el) => el.child(
+            v_flex().id("ghv-cap-models").flex_1().min_h(0).p(3).gap(1).rounded(7)
+              .bg(t.background ?? t.chrome).border_1().border_color(t.border).overflow_y_scrollbar()
+              // Default option
+              .child(h_flex().id("ghv-cap-m-default").h(27).px(8).gap(8).rounded(5).items_center().flex_none()
+                .cursor_pointer()
+                .bg(!curModelId ? (t.selected ?? t.raised) : "#00000000")
+                .text_color(!curModelId ? t.foreground : t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx2) => {
+                  updateModelEntry(null, effectiveEffort);
+                  cx2.notify();
+                })
+                .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().child("Default"))
+                .child(div().text_size(10.5).text_color(t.dim).child("CLI default"))
+                .when(!curModelId, (c) => c.child(svg(ICON.check).size(12).flex_none().text_color(t.foreground))))
+              // Discovered / available models
+              .children(models.map((m, mi) => {
+                const on = curModelId === m.id;
+                const meta = m.isDefault ? "default"
+                  : m.note ? m.note
+                  : m.efforts?.length ? m.efforts.map((e) => EFFORT_LABELS[e] ?? e).join("/") : "";
+                return h_flex().id(`ghv-cap-m-${mi}`).h(27).px(8).gap(8).rounded(5).items_center().flex_none()
+                  .cursor_pointer()
+                  .bg(on ? (t.selected ?? t.raised) : "#00000000")
+                  .text_color(on ? t.foreground : t.muted)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx2) => {
+                    const nextEff = m.efforts?.length && effectiveEffort && !m.efforts.includes(effectiveEffort) ? "" : effectiveEffort;
+                    if (nextEff !== effectiveEffort) {
+                      this.pickConfig = { ...(this.pickConfig ?? cfg), efforts: { ...(this.pickConfig?.efforts ?? {}), [activeKey]: nextEff } };
+                    }
+                    updateModelEntry(m, nextEff);
+                    cx2.notify();
+                  })
+                  .child(div().flex_1().min_w(0).truncate().text_size(12).when(on, (x) => x.font_medium()).child(m.label || m.id))
+                  .when(Boolean(meta), (x) => x.child(div().flex_none().text_size(10.5).text_color(t.dim).child(meta)))
+                  .when(on, (c) => c.child(svg(ICON.check).size(12).flex_none().text_color(t.foreground)));
+              }))
+          )))
+        // 3. Effort selector
+        .when(effortList.length > 0, (el) => el.child(
+          v_flex().flex_none().gap(2)
+            .child(sectionLbl("Effort"))
+            .child(h_flex().p(2).gap(2).rounded(7).bg(t.background ?? t.chrome).border_1().border_color(t.border)
+              .children(["", ...effortList].map((eff) => {
+                const on = effectiveEffort === eff;
+                return div()
+                  .id(`ghv-cap-eff-${eff || "default"}`)
+                  .flex_1()
+                  .h(25)
+                  .px(4)
+                  .rounded(5)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .cursor_pointer()
+                  .text_size(11.5)
+                  .when(on, (x) => x.bg(t.selected ?? t.raised).text_color(t.foreground).font_semibold())
+                  .when(!on, (x) => x.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                  .on_click((_e, cx2) => {
+                    const nextEfforts = { ...(this.pickConfig?.efforts ?? {}), [activeKey]: eff };
+                    this.pickConfig = { ...(this.pickConfig ?? cfg), agent: activeKey, efforts: nextEfforts };
+                    if (curModelEntry) updateModelEntry(curModelEntry, eff);
+                    cx2.notify();
+                  })
+                  .child(EFFORT_LABELS[eff] ?? eff);
+              })))
+        )))
+      // Footer: active summary + Launch button
+      .child(h_flex().flex_none().px(12).py(9).gap(8).items_center().border_t(1).border_color(t.border)
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+          .child(resolved.summary ? `${activeAgent?.name || activeKey} · ${resolved.summary}` : `${activeAgent?.name || activeKey} · Default`))
+        .child(h_flex().id("ghv-cap-go").flex_none().h(28).px(12).gap(6).items_center().rounded(6)
+          .bg(accentBg).text_color(accentFg).text_size(12).font_semibold()
+          .cursor_pointer().hover((s) => s.opacity(0.9))
+          .on_click(() => launchNow())
+          .child(this.p?.actionLabel || "Launch")));
   }
 
   loadDiff(cx) {
@@ -6315,7 +6714,7 @@ export default class GhView extends RichView {
 
   render(cx) {
     if (this.lightbox) return this.lightbox.render(cx);
-    if (this.p?.role === "conflict-agent-menu" || this.p?.role === "agent-action-menu") return this.renderConflictAgentPopup();
+    if (this.p?.role === "conflict-agent-menu" || this.p?.role === "agent-action-menu") return this.renderConflictAgentPopup(cx);
     if (this.p?.role === "stack-menu") return this.renderStackMenuPopup();
     if (this.p?.role === "sidebar-picker") return this.renderSidebarPickerPopup(cx);
     shared("hub.ghView.sidebarTick");
@@ -6454,7 +6853,6 @@ export default class GhView extends RichView {
     const prMergeable = String(this.prMeta?.mergeable || this.pr?.mergeable || "UNKNOWN").toUpperCase();
     const prMergeState = String(this.prMeta?.mergeStateStatus || this.pr?.mergeStateStatus || "UNKNOWN").toUpperCase();
     const prHasConflicts = isPr && Boolean(this.pr) && state === "OPEN" && (prMergeable === "CONFLICTING" || prMergeState === "DIRTY");
-    const navConflictAgents = prHasConflicts ? this.getConflictAgents() : [];
     const navConflictFilesHint = this.conflictFiles?.length
       ? `: ${this.conflictFiles.slice(0, 3).join(", ")}${this.conflictFiles.length > 3 ? ` +${this.conflictFiles.length - 3}` : ""}`
       : "";
@@ -6463,12 +6861,9 @@ export default class GhView extends RichView {
           .bg(gh.delBg).border_1().border_color(`${gh.delFg}66`)
           .cursor_pointer().hover((s) => s.bg(`${gh.delFg}38`))
           .tooltip(`Resolve conflicts${navConflictFilesHint}`)
-          .on_click((_e, cx2) => {
-            if (navConflictAgents.length > 1) this.openConflictAgentMenu();
-            else this.resolveConflictsWithAgent(navConflictAgents[0], cx2);
-          })
+          .on_click(() => this.openConflictAgentMenu())
           .child(svg(ICON.alert).size(13).flex_none().text_color(gh.delFg))
-          .when(navConflictAgents.length > 1, (el) => el.child(svg(ICON.chevronDown).size(11).flex_none().text_color(gh.delFg)))
+          .child(svg(ICON.chevronDown).size(11).flex_none().text_color(gh.delFg))
       : null;
     const navReviewBtn = isPr && Boolean(this.pr)
       ? this.renderHeaderAgentButton(
