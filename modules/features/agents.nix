@@ -47,8 +47,9 @@
           ];
       };
       # nixos-unstable ships the legacy 1.x stock build; pin the unified Grok
-      # Build (Cursor CLI + Grok CLI merge) and expose `grok`, `agent`,
-      # `agent-host`, and `cursor-agent`. Bump from https://x.ai/cli/unified/latest
+      # Build (Cursor CLI + Grok CLI merge) and expose it as `grok` only: the other
+      # names (`agent`, `agent-host`, `cursor-agent`) are the same program, and
+      # `agent` makes Herdr list Cursor next to Grok. Bump from https://x.ai/cli/unified/latest
       # and https://x.ai/cli/unified/agent-host-<ver>-linux-x86_64.sha256.
       grokBuild = unstable.grok-build.overrideAttrs (old: rec {
         version = "2.0.25";
@@ -57,9 +58,9 @@
           hash = "sha256-vqtVh02ADQwSlG80nyUI6Dxkz0dzwD83dhHa/PMOb28=";
         };
         dontStrip = true;
-        postInstall = (old.postInstall or "") + ''
-          ln -s grok "$out/bin/agent-host"
-          ln -s grok "$out/bin/cursor-agent"
+        # After the install check, which insists on the `agent` link.
+        postInstallCheck = (old.postInstallCheck or "") + ''
+          rm "$out/bin/agent"
         '';
       });
       # nixos-unstable trails upstream releases; pin claude-code to a newer

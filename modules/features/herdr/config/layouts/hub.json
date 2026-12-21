@@ -1,0 +1,238 @@
+{
+  "id": "root",
+  "title": "Hub",
+  "type": "row",
+  "titlebar": "none",
+  "traffic_lights": [
+    12,
+    16
+  ],
+  "background": "canvas",
+  "terminal_padding": [
+    14,
+    12
+  ],
+  "divider": {
+    "width": 1,
+    "color": "border"
+  },
+  "children": [
+    {
+      "id": "sidebar",
+      "type": "column",
+      "size": {
+        "px": 268
+      },
+      "min": 1,
+      "max": 480,
+      "background": "chrome",
+      "resizable": false,
+      "children": [
+        {
+          "id": "brand",
+          "type": "block",
+          "size": {
+            "px": 46
+          },
+          "window_drag": true,
+          "content": {
+            "mod": "sidebar-chrome"
+          }
+        },
+        {
+          "id": "sidebar-lists",
+          "type": "column",
+          "children": [
+            {
+              "id": "spaces",
+              "type": "block",
+              "size": {
+                "weight": 1
+              },
+              "min": 90,
+              "content": {
+                "mod": "space-list"
+              }
+            },
+            {
+              "id": "agents",
+              "type": "block",
+              "size": {
+                "weight": 1
+              },
+              "min": 90,
+              "content": {
+                "mod": "agent-list"
+              }
+            }
+          ]
+        },
+        {
+          "id": "usage",
+          "type": "block",
+          "size": {
+            "px": 260
+          },
+          "content": {
+            "mod": "usage-meter"
+          }
+        },
+        {
+          "id": "sidebar-footer",
+          "type": "block",
+          "size": {
+            "px": 69
+          },
+          "content": {
+            "mod": "sidebar-chrome",
+            "props": {
+              "footer": true
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "work",
+      "type": "column",
+      "resizable": false,
+      "children": [
+        {
+          "id": "tabs",
+          "type": "block",
+          "size": {
+            "px": 42
+          },
+          "window_drag": true,
+          "content": {
+            "mod": "tab-bar"
+          }
+        },
+        {
+          "id": "work-body",
+          "type": "row",
+          "padding": 8,
+          "gap": 8,
+          "children": [
+            {
+              "id": "main",
+              "type": "block",
+              "content": {
+                "tab": "active",
+                "pane": {
+                  "gap": 8,
+                  "radius": 10,
+                  "background": "background",
+                  "lone": true,
+                  "border": {
+                    "width": 1,
+                    "color": "border"
+                  },
+                  "focus": {
+                    "width": 1,
+                    "color": "accent"
+                  },
+                  "header": {
+                    "content": {
+                      "mod": "pane-header"
+                    },
+                    "height": 30,
+                    "position": "top",
+                    "reveal": "always"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "status",
+          "type": "block",
+          "size": {
+            "px": 28
+          },
+          "content": {
+            "mod": "status-bar"
+          }
+        }
+      ]
+    },
+    {
+      "id": "panel",
+      "type": "column",
+      "hidden": false,
+      "background": "chrome",
+      "size": {
+        "px": 392
+      },
+      "min": 1,
+      "max": 900,
+      "resizable": false,
+      "children": [
+        {
+          "id": "panel-body",
+          "type": "stack",
+          "active": "inbox",
+          "children": [
+            {
+              "id": "inbox",
+              "type": "block",
+              "content": {
+                "mod": "inbox-panel"
+              }
+            },
+            {
+              "id": "github",
+              "type": "block",
+              "content": {
+                "mod": "github-panel"
+              }
+            },
+            {
+              "id": "linear",
+              "type": "block",
+              "content": {
+                "mod": "linear-panel"
+              }
+            },
+            {
+              "id": "files",
+              "type": "block",
+              "content": {
+                "mod": "files-panel"
+              }
+            },
+            {
+              "id": "search",
+              "type": "block",
+              "content": {
+                "mod": "search-panel"
+              }
+            },
+            {
+              "id": "changes",
+              "type": "block",
+              "content": {
+                "mod": "changes-panel"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rail",
+      "type": "block",
+      "background": "chrome",
+      "size": {
+        "px": 40
+      },
+      "min": 1,
+      "max": 40,
+      "content": {
+        "mod": "panel-rail"
+      }
+    }
+  ],
+  "preview": "layouts/hub.svg"
+}
