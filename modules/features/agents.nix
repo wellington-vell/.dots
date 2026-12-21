@@ -80,10 +80,10 @@
       # Bump from
       # https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json
       antigravityCli = unstable.antigravity-cli.overrideAttrs (old: {
-        version = "1.5.32";
+        version = "1.6.1";
         src = pkgs.fetchurl {
-          url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/linux-x64/cli_linux_x64.tar.gz";
-          hash = "sha256-4n6+UEng3THV1zQKwCN14VysyJLoeQUDQ60kRv+zWls=";
+          url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440/linux-x64/cli_linux_x64.tar.gz";
+          hash = "sha512-MLn0a401dPayZOpFmdmO8CbjK0bgvLFgUiHY4nlpaK33q15fr+/ec3Gbyl/DzEgf3CcWBh0EY8dpYVM+PrzywA==";
         };
         # Store paths are read-only, so the background self-updater can never
         # replace the binary; disable it instead of letting it fail on every run.
