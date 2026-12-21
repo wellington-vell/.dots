@@ -50,7 +50,42 @@ const ICON = {
   unlock: "assets/octicons/unlock.svg",
   gitBranch: "assets/octicons/git-branch.svg",
   stack: "assets/octicons/stack.svg",
+  person: "assets/octicons/person.svg",
+  tag: "assets/octicons/tag.svg",
+  pencil: "assets/octicons/pencil.svg",
+  milestone: "assets/octicons/milestone.svg",
+  eye: "assets/octicons/eye.svg",
+  table: "assets/octicons/table.svg",
+  plusCircle: "assets/octicons/plus-circle.svg",
 };
+
+const GH_NAMED_COLOR = {
+  GRAY: { dark: "#8b949e", light: "#59636e" },
+  BLUE: { dark: "#4493f8", light: "#0969da" },
+  GREEN: { dark: "#3fb950", light: "#1a7f37" },
+  YELLOW: { dark: "#d29922", light: "#9a6700" },
+  ORANGE: { dark: "#db6d28", light: "#bc4c00" },
+  RED: { dark: "#f85149", light: "#cf222e" },
+  PINK: { dark: "#db61a2", light: "#bf3989" },
+  PURPLE: { dark: "#a371f7", light: "#8250df" },
+};
+
+function ghNamedHex(color, isLight = false) {
+  const c = String(color || "").toUpperCase();
+  if (/^#?[0-9A-F]{6}$/.test(c)) return c.startsWith("#") ? c : `#${c}`;
+  const entry = GH_NAMED_COLOR[c];
+  if (!entry) return null;
+  return isLight ? entry.light : entry.dark;
+}
+
+function formatIsoDate(iso) {
+  const m = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return String(iso || "");
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const mon = months[Number(m[2]) - 1];
+  if (!mon) return String(iso || "");
+  return `${mon} ${Number(m[3])}, ${m[1]}`;
+}
 
 const REACTION_MAP = [
   ["+1", "👍"],
@@ -82,6 +117,163 @@ function formatCommitDate(isoOrMs) {
   const d = new Date(ms);
   return `${MONTHS_SHORT[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
 }
+
+const COMMON_TIMELINE_TYPES = `
+  CROSS_REFERENCED_EVENT, REFERENCED_EVENT,
+  ASSIGNED_EVENT, UNASSIGNED_EVENT,
+  LABELED_EVENT, UNLABELED_EVENT,
+  CLOSED_EVENT, REOPENED_EVENT,
+  RENAMED_TITLE_EVENT, MILESTONED_EVENT, DEMILESTONED_EVENT,
+  LOCKED_EVENT, UNLOCKED_EVENT
+`;
+
+const COMMON_TIMELINE_FIELDS = `
+  __typename
+  ... on CrossReferencedEvent {
+    id
+    createdAt
+    willCloseTarget
+    actor { login avatarUrl }
+    source {
+      __typename
+      ... on PullRequest { number title state isDraft url repository { nameWithOwner } }
+      ... on Issue { number title state url repository { nameWithOwner } }
+    }
+  }
+  ... on ReferencedEvent {
+    id
+    createdAt
+    actor { login avatarUrl }
+    commit { oid abbreviatedOid messageHeadline messageBody commitUrl }
+    commitRepository { nameWithOwner }
+  }
+  ... on AssignedEvent {
+    id
+    createdAt
+    actor { login avatarUrl }
+    assignee { __typename ... on User { login avatarUrl } }
+  }
+  ... on UnassignedEvent {
+    id
+    createdAt
+    actor { login avatarUrl }
+    assignee { __typename ... on User { login avatarUrl } }
+  }
+  ... on LabeledEvent {
+    id
+    createdAt
+    actor { login avatarUrl }
+    label { name color }
+  }
+  ... on UnlabeledEvent {
+    id
+    createdAt
+    actor { login avatarUrl }
+    label { name color }
+  }
+  ... on ClosedEvent {
+    id
+    createdAt
+    stateReason
+    actor { login avatarUrl }
+  }
+  ... on ReopenedEvent {
+    id
+    createdAt
+    actor { login avatarUrl }
+  }
+  ... on RenamedTitleEvent {
+    id
+    createdAt
+    previousTitle
+    currentTitle
+    actor { login avatarUrl }
+  }
+  ... on MilestonedEvent {
+    id
+    createdAt
+    milestoneTitle
+    actor { login avatarUrl }
+  }
+  ... on DemilestonedEvent {
+    id
+    createdAt
+    milestoneTitle
+    actor { login avatarUrl }
+  }
+  ... on LockedEvent {
+    id
+    createdAt
+    lockReason
+    actor { login avatarUrl }
+  }
+  ... on UnlockedEvent {
+    id
+    createdAt
+    actor { login avatarUrl }
+  }
+`;
+
+const PROJECT_ITEMS_FRAGMENT = `
+  projectItems(first: 10) {
+    nodes {
+      id
+      project {
+        id
+        title
+        url
+        fields(first: 25) {
+          nodes {
+            __typename
+            ... on ProjectV2SingleSelectField {
+              id
+              name
+              options { id name color }
+            }
+            ... on ProjectV2Field {
+              id
+              name
+              dataType
+            }
+            ... on ProjectV2IterationField {
+              id
+              name
+            }
+          }
+        }
+      }
+      fieldValues(first: 25) {
+        nodes {
+          __typename
+          ... on ProjectV2ItemFieldSingleSelectValue {
+            name
+            color
+            optionId
+            field { ... on ProjectV2SingleSelectField { id name } }
+          }
+          ... on ProjectV2ItemFieldDateValue {
+            date
+            field { ... on ProjectV2Field { id name } }
+          }
+          ... on ProjectV2ItemFieldTextValue {
+            text
+            field { ... on ProjectV2Field { id name } }
+          }
+          ... on ProjectV2ItemFieldNumberValue {
+            number
+            field { ... on ProjectV2Field { id name } }
+          }
+          ... on ProjectV2ItemFieldIterationValue {
+            title
+            startDate
+            duration
+            field { ... on ProjectV2IterationField { id name } }
+          }
+        }
+      }
+    }
+  }
+`;
 
 const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
   viewer { login }
@@ -141,15 +333,7 @@ const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
         openIssueCount
         closedIssueCount
       }
-      projectItems(first: 10) {
-        nodes {
-          id
-          project { id title url }
-          fieldValueByName(name: "Status") {
-            ... on ProjectV2ItemFieldSingleSelectValue { name color }
-          }
-        }
-      }
+      ${PROJECT_ITEMS_FRAGMENT}
       closingIssuesReferences(first: 20) {
         nodes {
           id
@@ -224,9 +408,14 @@ const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
           }
         }
       }
-      timelineItems(first: 50, itemTypes: [ADDED_TO_STACK_EVENT, REMOVED_FROM_STACK_EVENT]) {
+      timelineItems(first: 100, itemTypes: [
+        ADDED_TO_STACK_EVENT, REMOVED_FROM_STACK_EVENT,
+        READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT, MERGED_EVENT,
+        REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT,
+        ${COMMON_TIMELINE_TYPES}
+      ]) {
         nodes {
-          __typename
+          ${COMMON_TIMELINE_FIELDS}
           ... on AddedToStackEvent {
             id
             createdAt
@@ -239,6 +428,35 @@ const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
             stackNumber
             actor { login avatarUrl }
           }
+          ... on ReadyForReviewEvent {
+            id
+            createdAt
+            actor { login avatarUrl }
+          }
+          ... on ConvertToDraftEvent {
+            id
+            createdAt
+            actor { login avatarUrl }
+          }
+          ... on MergedEvent {
+            id
+            createdAt
+            mergeRefName
+            commit { oid abbreviatedOid commitUrl }
+            actor { login avatarUrl }
+          }
+          ... on ReviewRequestedEvent {
+            id
+            createdAt
+            actor { login avatarUrl }
+            requestedReviewer { __typename ... on User { login } ... on Team { name slug } }
+          }
+          ... on ReviewRequestRemovedEvent {
+            id
+            createdAt
+            actor { login avatarUrl }
+            requestedReviewer { __typename ... on User { login } ... on Team { name slug } }
+          }
         }
       }
     }
@@ -248,6 +466,7 @@ const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
 const ISSUE_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
   viewer { login }
   repository(owner:$owner, name:$name) {
+    id
     viewerPermission
     issue(number:$num) {
       id
@@ -255,6 +474,31 @@ const ISSUE_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
       activeLockReason
       viewerSubscription
       viewerCanSubscribe
+      parent {
+        id
+        number
+        title
+        state
+        url
+        repository { nameWithOwner }
+      }
+      subIssuesSummary {
+        total
+        completed
+        percentCompleted
+      }
+      subIssues(first: 50) {
+        nodes {
+          id
+          number
+          title
+          state
+          url
+          issueType { name color }
+          assignees(first: 3) { nodes { login avatarUrl } }
+          repository { nameWithOwner }
+        }
+      }
       assignees(first: 20) {
         nodes { login avatarUrl }
       }
@@ -268,15 +512,40 @@ const ISSUE_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
         openIssueCount
         closedIssueCount
       }
-      projectItems(first: 10) {
+      issueType {
+        id
+        name
+        color
+        description
+      }
+      issueFieldValues(first: 25) {
         nodes {
-          id
-          project { id title url }
-          fieldValueByName(name: "Status") {
-            ... on ProjectV2ItemFieldSingleSelectValue { name color }
+          __typename
+          ... on IssueFieldSingleSelectValue {
+            id
+            optionId
+            name
+            color
+            field { ... on IssueFieldSingleSelect { id name options { id name color } } }
+          }
+          ... on IssueFieldDateValue {
+            id
+            value
+            field { ... on IssueFieldDate { id name } }
+          }
+          ... on IssueFieldTextValue {
+            id
+            value
+            field { ... on IssueFieldText { id name } }
+          }
+          ... on IssueFieldNumberValue {
+            id
+            value
+            field { ... on IssueFieldNumber { id name } }
           }
         }
       }
+      ${PROJECT_ITEMS_FRAGMENT}
       closedByPullRequestsReferences(first: 20) {
         nodes {
           id
@@ -296,6 +565,11 @@ const ISSUE_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
       participants(first: 30) {
         totalCount
         nodes { login avatarUrl }
+      }
+      timelineItems(first: 100, itemTypes: [${COMMON_TIMELINE_TYPES}]) {
+        nodes {
+          ${COMMON_TIMELINE_FIELDS}
+        }
       }
     }
   }
@@ -318,6 +592,9 @@ const REPO_OPTIONS_QUERY = `query($owner:String!, $name:String!) {
     milestones(first: 50, states: [OPEN], orderBy: { field: DUE_DATE, direction: ASC }) {
       nodes { id number title url state progressPercentage openIssueCount closedIssueCount }
     }
+    issueTypes(first: 25) {
+      nodes { id name color description isEnabled }
+    }
     projectsV2(first: 30, orderBy: { field: UPDATED_AT, direction: DESC }) {
       nodes { id title url closed }
     }
@@ -325,6 +602,15 @@ const REPO_OPTIONS_QUERY = `query($owner:String!, $name:String!) {
       ... on Organization {
         projectsV2(first: 30, orderBy: { field: UPDATED_AT, direction: DESC }) {
           nodes { id title url closed }
+        }
+        issueFields(first: 25) {
+          nodes {
+            __typename
+            ... on IssueFieldSingleSelect { id name options { id name color } }
+            ... on IssueFieldDate { id name }
+            ... on IssueFieldText { id name }
+            ... on IssueFieldNumber { id name }
+          }
         }
       }
     }
@@ -370,6 +656,64 @@ const LOCK_LOCKABLE_MUTATION = `mutation($id:ID!, $reason:LockReason) {
 const UNLOCK_LOCKABLE_MUTATION = `mutation($id:ID!) {
   unlockLockable(input:{ lockableId:$id }) {
     unlockedRecord { locked }
+  }
+}`;
+
+const UPDATE_ISSUE_TYPE_MUTATION = `mutation($issueId:ID!, $issueTypeId:ID) {
+  updateIssueIssueType(input:{ issueId:$issueId, issueTypeId:$issueTypeId }) {
+    issue { issueType { id name color description } }
+  }
+}`;
+
+const SET_ISSUE_FIELD_VALUE_MUTATION = `mutation($issueId:ID!, $issueFields:[IssueFieldCreateOrUpdateInput!]!) {
+  setIssueFieldValue(input:{ issueId:$issueId, issueFields:$issueFields }) {
+    issue { id }
+  }
+}`;
+
+const UPDATE_PROJECT_FIELD_MUTATION = `mutation($projectId:ID!, $itemId:ID!, $fieldId:ID!, $value:ProjectV2FieldValue!) {
+  updateProjectV2ItemFieldValue(input:{ projectId:$projectId, itemId:$itemId, fieldId:$fieldId, value:$value }) {
+    projectV2Item { id }
+  }
+}`;
+
+const CLEAR_PROJECT_FIELD_MUTATION = `mutation($projectId:ID!, $itemId:ID!, $fieldId:ID!) {
+  clearProjectV2ItemFieldValue(input:{ projectId:$projectId, itemId:$itemId, fieldId:$fieldId }) {
+    projectV2Item { id }
+  }
+}`;
+
+const CREATE_SUB_ISSUE_MUTATION = `mutation($input:CreateIssueInput!) {
+  createIssue(input:$input) {
+    issue {
+      id
+      number
+      title
+      state
+      url
+      issueType { name color }
+      repository { nameWithOwner }
+    }
+  }
+}`;
+
+const ADD_SUB_ISSUE_MUTATION = `mutation($issueId:ID!, $subIssueId:ID!) {
+  addSubIssue(input:{ issueId:$issueId, subIssueId:$subIssueId }) {
+    subIssue {
+      id
+      number
+      title
+      state
+      url
+      issueType { name color }
+      repository { nameWithOwner }
+    }
+  }
+}`;
+
+const REMOVE_SUB_ISSUE_MUTATION = `mutation($issueId:ID!, $subIssueId:ID!) {
+  removeSubIssue(input:{ issueId:$issueId, subIssueId:$subIssueId }) {
+    subIssue { id }
   }
 }`;
 
@@ -453,7 +797,7 @@ export default class GhView extends RichView {
       this.lightbox.init(this.p, cx);
       return;
     }
-    if (this.p?.role === "conflict-agent-menu" || this.p?.role === "stack-menu") {
+    if (this.p?.role === "conflict-agent-menu" || this.p?.role === "agent-action-menu" || this.p?.role === "stack-menu") {
       this.lightbox = null;
       this.handle = cx.focus_handle();
       this.handle.focus();
@@ -470,14 +814,33 @@ export default class GhView extends RichView {
         reviewers: "Filter reviewers…",
         projects: "Filter projects…",
         milestone: "Filter milestones…",
+        issueType: "Filter types…",
+        fields: "Filter fields…",
+        issueField: this.p?.field?.kind === "date" ? "YYYY-MM-DD" : this.p?.field?.kind === "number" ? "Enter number…" : this.p?.field?.kind === "text" ? "Enter value…" : "Filter options…",
+        projectField: this.p?.field?.kind === "date" ? "YYYY-MM-DD" : this.p?.field?.kind === "number" ? "Enter number…" : this.p?.field?.kind === "text" ? "Enter value…" : "Choose an option",
+        createSubIssue: "Sub-issue title…",
+        addSubIssue: "Filter existing issues…",
         development: this.p?.isPr ? "Filter issues…" : "Filter pull requests…",
       }[this.p?.kind] || "Filter…";
-      this.pickerInput = InputState.new({ value: "", placeholder: ph });
+      const initVal = (this.p?.kind === "issueField" || this.p?.kind === "projectField") && this.p?.field?.kind !== "single_select"
+        ? String(this.p?.field?.rawValue ?? this.p?.field?.value ?? "")
+        : "";
+      this.pickerQuery = initVal;
+      this.subBodyQuery = "";
+      this.subTypeId = "";
+      this.pickerInput = InputState.new({ value: initVal, placeholder: ph });
       this.pickerInput.on("change", (_e, cx2) => {
         this.pickerQuery = this.pickerInput.value();
         cx2.notify();
       });
-      if (this.p?.kind === "lock") {
+      if (this.p?.kind === "createSubIssue") {
+        this.subBodyInput = InputState.new({ value: "", placeholder: "Optional description…" });
+        this.subBodyInput.on("change", (_e, cx2) => {
+          this.subBodyQuery = this.subBodyInput.value();
+          cx2.notify();
+        });
+      }
+      if (this.p?.kind === "lock" || this.p?.kind === "subIssueMenu") {
         this.handle.focus();
       } else {
         cx.timer.after(15, () => { try { this.pickerInput.focus(); } catch {} });
@@ -486,6 +849,7 @@ export default class GhView extends RichView {
     }
     this.lightbox = null;
     this.viewId = `ghv-${Date.now()}-${ghViewSeq++}`;
+    this.lastMutatedAt = shared("hub.github.mutated")?.at ?? 0;
     ghPickerViews.set(this.viewId, this);
     this._pendingActions = [];
     this.handle = cx.focus_handle();
@@ -501,6 +865,13 @@ export default class GhView extends RichView {
     this.prMeta = null;
     this.prStack = null;
     this.stackExpanded = true;
+    this.mentions = [];
+    this.mentionsExpanded = false;
+    this.repoId = "";
+    this.parentIssue = null;
+    this.subIssues = [];
+    this.subIssuesSummary = { total: 0, completed: 0, percentCompleted: 0 };
+    this.subIssuesExpanded = true;
     this.stackMergeStatus = "";
     this.repoMergeMeta = null;
     this.sidebar = null;
@@ -514,6 +885,11 @@ export default class GhView extends RichView {
     this.commitsTotalCount = 0;
     this.expandedCommits = new Set();
     this.expandedCommitGroups = new Set();
+    this.expandedMentionGroups = new Set();
+    this.expandedProjects = new Set();
+    this.collapseAnims = new Map();
+    this.collapseHeights = new Map();
+    this.collapseAnimSeq = 0;
     this.mergeMethod = "merge";
     this.showMergeMenu = false;
     this.mergeConfirming = false;
@@ -556,11 +932,63 @@ export default class GhView extends RichView {
     this.commitsScroll?.release();
     this.filesScroll?.release();
     this.pickerInput?.release();
+    this.subBodyInput?.release();
   }
 
   bumpSidebarTick(cx) {
     setShared("hub.ghView.sidebarTick", Date.now());
     cx?.notify();
+  }
+
+  toggleCollapsible(key, currentOpen, setOpen, cx) {
+    const nextOpen = !currentOpen;
+    setOpen(nextOpen);
+    const curAnim = this.collapseAnims.get(key);
+    const from = curAnim ? curAnim.progress : (currentOpen ? 1 : 0);
+    const to = nextOpen ? 1 : 0;
+    const seq = ++this.collapseAnimSeq;
+    const duration = nextOpen ? 185 : 155;
+    const start = Date.now();
+    this.collapseAnims.set(key, { seq, from, to, progress: from });
+    cx.notify();
+
+    const step = (cx2) => {
+      const a = this.collapseAnims.get(key);
+      if (!a || a.seq !== seq) return;
+      const t = Math.min(1, (Date.now() - start) / duration);
+      const ease = 1 - (1 - t) ** 3;
+      a.progress = from + (to - from) * ease;
+      if (t >= 1) {
+        this.collapseAnims.delete(key);
+        cx2.notify();
+        return;
+      }
+      cx2.notify();
+      cx2.timer.after(16, step);
+    };
+    cx.timer.after(16, step);
+  }
+
+  wrapCollapsible(key, isOpen, buildBody, estHeight = 140) {
+    const anim = this.collapseAnims?.get(key);
+    if (!isOpen && !anim) return null;
+    const progress = anim ? anim.progress : 1;
+    const natH = this.collapseHeights?.get(key) || estHeight;
+    const inner = div().w_full()
+      .on_size_change(({ height }, cx2) => {
+        const z = Number(settings()?.zoom) || 1;
+        const h = Math.ceil((height || 0) / z);
+        if (h > 4 && Math.abs(h - (this.collapseHeights?.get(key) || 0)) > 2) {
+          this.collapseHeights.set(key, h);
+          if (this.collapseAnims?.has(key)) cx2.notify();
+        }
+      })
+      .child(buildBody());
+    if (!anim) return inner;
+    return div().w_full().overflow_hidden()
+      .h(Math.max(0, Math.round(natH * progress)))
+      .opacity(Math.max(0, Math.min(1, progress * 1.15)))
+      .child(inner);
   }
 
   enqueueSidebarAction(fn) {
@@ -639,14 +1067,19 @@ export default class GhView extends RichView {
     });
   }
 
-  load(cx) {
+  load(cx, opts = {}) {
     const p = this.p;
     if (!p?.repoName || !p?.number) return;
+    const expectMergedNums = Array.isArray(opts?.expectMergedNums) && opts.expectMergedNums.length
+      ? opts.expectMergedNums.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+      : null;
+    const retryCount = Number(opts?.retryCount || 0);
     this.loading = true;
     this.error = null;
     this.mergeConfirming = false;
     this.showMergeMenu = false;
     this.expandedCommitGroups.clear();
+    this.expandedMentionGroups.clear();
     this.conflictFiles = null;
     this.conflictFilesLoading = false;
     this.showAllConflictFiles = false;
@@ -690,9 +1123,12 @@ export default class GhView extends RichView {
         let prMeta = null;
         let prStack = null;
         const stackEvents = [];
+        const timelineEvents = [];
+        const mentionsMap = new Map();
         let commits = [];
         let commitsTotalCount = 0;
         let viewerLogin = "";
+        let repoId = "";
         let gqlNode = null;
 
         if (detailsRes?.stdout) {
@@ -700,6 +1136,7 @@ export default class GhView extends RichView {
             const gqlData = JSON.parse(detailsRes.stdout || "{}")?.data;
             viewerLogin = gqlData?.viewer?.login || "";
             const repoNode = gqlData?.repository;
+            repoId = repoNode?.id || "";
             const prNode = repoNode?.pullRequest;
             const issueNode = repoNode?.issue;
             gqlNode = isPr ? prNode : issueNode;
@@ -796,21 +1233,212 @@ export default class GhView extends RichView {
                   };
                 }
               }
-              for (const ev of prNode.timelineItems?.nodes ?? []) {
-                if (ev?.__typename !== "AddedToStackEvent" && ev?.__typename !== "RemovedFromStackEvent") continue;
+            }
+            const rawTimelineNodes = gqlNode?.timelineItems?.nodes ?? [];
+            const mergedTimes = rawTimelineNodes
+              .filter((ev) => ev?.__typename === "MergedEvent")
+              .map((ev) => Date.parse(ev.createdAt || "") || 0);
+            for (const ev of rawTimelineNodes) {
+              const tn = ev?.__typename;
+              if (!tn) continue;
+              const at = Date.parse(ev.createdAt || "") || 0;
+              const actor = ev.actor?.login || "unknown";
+              const avatarUrl = ev.actor?.avatarUrl || "";
+              if (tn === "AddedToStackEvent" || tn === "RemovedFromStackEvent") {
                 stackEvents.push({
-                  id: `sev-${ev.id || `${ev.__typename}-${ev.createdAt}`}`,
+                  id: `sev-${ev.id || `${tn}-${ev.createdAt}`}`,
                   kind: "stack_event",
-                  action: ev.__typename === "AddedToStackEvent" ? "added" : "removed",
+                  action: tn === "AddedToStackEvent" ? "added" : "removed",
                   stackNumber: Number(ev.stackNumber || prStack?.number || 0),
-                  actor: ev.actor?.login || "unknown",
-                  avatarUrl: ev.actor?.avatarUrl || "",
-                  at: Date.parse(ev.createdAt || "") || 0,
+                  actor,
+                  avatarUrl,
+                  at,
+                });
+                continue;
+              }
+              if (tn === "CrossReferencedEvent") {
+                const src = ev.source;
+                if (!src?.number) continue;
+                const srcKind = src.__typename === "PullRequest" ? "pr" : "issue";
+                const srcRepo = src.repository?.nameWithOwner || p.repoName;
+                const key = `${srcKind}:${srcRepo.toLowerCase()}#${src.number}`;
+                const prev = mentionsMap.get(key);
+                const entry = {
+                  id: ev.id || key,
+                  kind: srcKind,
+                  number: Number(src.number),
+                  title: src.title || `#${src.number}`,
+                  state: String(src.state || "OPEN").toUpperCase(),
+                  isDraft: Boolean(src.isDraft),
+                  url: src.url || `https://github.com/${srcRepo}/${srcKind === "pr" ? "pull" : "issues"}/${src.number}`,
+                  repoName: srcRepo,
+                  willCloseTarget: Boolean(ev.willCloseTarget || prev?.willCloseTarget),
+                  at: Math.max(at, prev?.at || 0),
+                };
+                mentionsMap.set(key, entry);
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${key}`}`,
+                  kind: "timeline_event",
+                  eventType: "cross_referenced",
+                  actor,
+                  avatarUrl,
+                  at,
+                  source: { ...entry, willCloseTarget: Boolean(ev.willCloseTarget) },
+                });
+                continue;
+              }
+              if (tn === "ReferencedEvent") {
+                if (!ev.commit?.oid) continue;
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${ev.commit.oid}`}`,
+                  kind: "timeline_event",
+                  eventType: "referenced",
+                  actor,
+                  avatarUrl,
+                  at,
+                  commit: {
+                    oid: ev.commit.oid,
+                    shortOid: ev.commit.abbreviatedOid || ev.commit.oid.slice(0, 7),
+                    headline: ev.commit.messageHeadline || "(commit)",
+                    body: String(ev.commit.messageBody || "").trim(),
+                    url: ev.commit.commitUrl || `https://github.com/${ev.commitRepository?.nameWithOwner || p.repoName}/commit/${ev.commit.oid}`,
+                  },
+                });
+                continue;
+              }
+              if (tn === "AssignedEvent" || tn === "UnassignedEvent") {
+                const target = ev.assignee?.login || "";
+                if (!target) continue;
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${ev.createdAt}-${target}`}`,
+                  kind: "timeline_event",
+                  eventType: tn === "AssignedEvent" ? "assigned" : "unassigned",
+                  actor,
+                  avatarUrl,
+                  target,
+                  targetAvatarUrl: ev.assignee?.avatarUrl || "",
+                  at,
+                });
+                continue;
+              }
+              if (tn === "LabeledEvent" || tn === "UnlabeledEvent") {
+                if (!ev.label?.name) continue;
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${ev.createdAt}-${ev.label.name}`}`,
+                  kind: "timeline_event",
+                  eventType: tn === "LabeledEvent" ? "labeled" : "unlabeled",
+                  actor,
+                  avatarUrl,
+                  label: { name: ev.label.name, color: ev.label.color || "" },
+                  at,
+                });
+                continue;
+              }
+              if (tn === "ClosedEvent") {
+                if (isPr && mergedTimes.some((mt) => Math.abs(at - mt) <= 5000)) continue;
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${ev.createdAt}`}`,
+                  kind: "timeline_event",
+                  eventType: "closed",
+                  actor,
+                  avatarUrl,
+                  stateReason: String(ev.stateReason || "").toUpperCase(),
+                  at,
+                });
+                continue;
+              }
+              if (tn === "ReopenedEvent") {
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${ev.createdAt}`}`,
+                  kind: "timeline_event",
+                  eventType: "reopened",
+                  actor,
+                  avatarUrl,
+                  at,
+                });
+                continue;
+              }
+              if (tn === "MergedEvent") {
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${ev.createdAt}`}`,
+                  kind: "timeline_event",
+                  eventType: "merged",
+                  actor,
+                  avatarUrl,
+                  mergeRefName: ev.mergeRefName || pr?.baseRefName || "main",
+                  commitShort: ev.commit?.abbreviatedOid || "",
+                  commitUrl: ev.commit?.commitUrl || "",
+                  at,
+                });
+                continue;
+              }
+              if (tn === "ReadyForReviewEvent" || tn === "ConvertToDraftEvent") {
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${ev.createdAt}`}`,
+                  kind: "timeline_event",
+                  eventType: tn === "ReadyForReviewEvent" ? "ready_for_review" : "convert_to_draft",
+                  actor,
+                  avatarUrl,
+                  at,
+                });
+                continue;
+              }
+              if (tn === "ReviewRequestedEvent" || tn === "ReviewRequestRemovedEvent") {
+                const rr = ev.requestedReviewer;
+                const target = rr?.__typename === "Team" ? (rr.name || rr.slug || "") : (rr?.login || "");
+                if (!target) continue;
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${ev.createdAt}-${target}`}`,
+                  kind: "timeline_event",
+                  eventType: tn === "ReviewRequestedEvent" ? "review_requested" : "review_request_removed",
+                  actor,
+                  avatarUrl,
+                  target,
+                  at,
+                });
+                continue;
+              }
+              if (tn === "MilestonedEvent" || tn === "DemilestonedEvent") {
+                if (!ev.milestoneTitle) continue;
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${ev.createdAt}`}`,
+                  kind: "timeline_event",
+                  eventType: tn === "MilestonedEvent" ? "milestoned" : "demilestoned",
+                  actor,
+                  avatarUrl,
+                  milestoneTitle: ev.milestoneTitle,
+                  at,
+                });
+                continue;
+              }
+              if (tn === "RenamedTitleEvent") {
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${ev.createdAt}`}`,
+                  kind: "timeline_event",
+                  eventType: "renamed",
+                  actor,
+                  avatarUrl,
+                  previousTitle: ev.previousTitle || "",
+                  currentTitle: ev.currentTitle || "",
+                  at,
+                });
+                continue;
+              }
+              if (tn === "LockedEvent" || tn === "UnlockedEvent") {
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${ev.createdAt}`}`,
+                  kind: "timeline_event",
+                  eventType: tn === "LockedEvent" ? "locked" : "unlocked",
+                  actor,
+                  avatarUrl,
+                  lockReason: ev.lockReason || "",
+                  at,
                 });
               }
             }
           } catch {}
         }
+        const mentions = [...mentionsMap.values()].sort((a, b) => (b.at || 0) - (a.at || 0));
 
         // Build right-sidebar metadata (Reviewers, Assignees, Projects, Milestone, Development, Notifications, Participants, Lock)
         const issueAuthor = issue.user?.login ?? "";
@@ -861,15 +1489,147 @@ export default class GhView extends RichView {
         const assignees = (gqlNode?.assignees?.nodes ?? []).length
           ? gqlNode.assignees.nodes.filter((a) => a?.login).map((a) => ({ login: a.login, avatarUrl: a.avatarUrl || "" }))
           : (issue.assignees ?? []).filter((a) => a?.login).map((a) => ({ login: a.login, avatarUrl: a.avatar_url || "" }));
+        const issueType = !isPr && gqlNode?.issueType?.name
+          ? {
+              id: gqlNode.issueType.id || "",
+              name: gqlNode.issueType.name,
+              color: String(gqlNode.issueType.color || "GRAY").toUpperCase(),
+              description: gqlNode.issueType.description || "",
+            }
+          : null;
+        const issueFields = !isPr
+          ? (gqlNode?.issueFieldValues?.nodes ?? [])
+              .map((fv) => {
+                const tn = fv?.__typename;
+                const f = fv?.field;
+                if (!f?.id || !f?.name) return null;
+                if (tn === "IssueFieldSingleSelectValue") {
+                  return {
+                    id: f.id,
+                    valueId: fv.id || "",
+                    name: f.name,
+                    kind: "single_select",
+                    optionId: fv.optionId || "",
+                    value: fv.name || "",
+                    rawValue: fv.name || "",
+                    color: String(fv.color || "GRAY").toUpperCase(),
+                    options: (f.options ?? []).map((o) => ({
+                      id: o.id,
+                      name: o.name,
+                      color: String(o.color || "GRAY").toUpperCase(),
+                    })),
+                  };
+                }
+                if (tn === "IssueFieldDateValue") {
+                  return {
+                    id: f.id,
+                    valueId: fv.id || "",
+                    name: f.name,
+                    kind: "date",
+                    value: formatIsoDate(fv.value),
+                    rawValue: String(fv.value || "").slice(0, 10),
+                  };
+                }
+                if (tn === "IssueFieldNumberValue") {
+                  return {
+                    id: f.id,
+                    valueId: fv.id || "",
+                    name: f.name,
+                    kind: "number",
+                    value: fv.value != null ? String(fv.value) : "",
+                    rawValue: fv.value != null ? String(fv.value) : "",
+                  };
+                }
+                if (tn === "IssueFieldTextValue") {
+                  return {
+                    id: f.id,
+                    valueId: fv.id || "",
+                    name: f.name,
+                    kind: "text",
+                    value: String(fv.value || ""),
+                    rawValue: String(fv.value || ""),
+                  };
+                }
+                return null;
+              })
+              .filter(Boolean)
+              .sort((a, b) => {
+                const rank = (k) => (k === "single_select" ? 0 : k === "date" ? 1 : 2);
+                return rank(a.kind) - rank(b.kind);
+              })
+          : [];
+        const issueFieldNames = new Set(issueFields.map((f) => f.name.toLowerCase()));
         const projects = (gqlNode?.projectItems?.nodes ?? [])
           .filter((it) => it?.project?.title)
-          .map((it) => ({
-            id: it.id,
-            projectId: it.project.id || "",
-            title: it.project.title,
-            url: it.project.url || "",
-            status: it.fieldValueByName?.name || "",
-          }));
+          .map((it) => {
+            const valByFieldId = new Map();
+            for (const fv of it.fieldValues?.nodes ?? []) {
+              const fid = fv?.field?.id;
+              if (!fid) continue;
+              if (fv.__typename === "ProjectV2ItemFieldSingleSelectValue") {
+                valByFieldId.set(fid, { kind: "single_select", value: fv.name || "", rawValue: fv.name || "", color: String(fv.color || "GRAY").toUpperCase(), optionId: fv.optionId || "" });
+              } else if (fv.__typename === "ProjectV2ItemFieldDateValue") {
+                valByFieldId.set(fid, { kind: "date", value: formatIsoDate(fv.date), rawValue: String(fv.date || "").slice(0, 10) });
+              } else if (fv.__typename === "ProjectV2ItemFieldNumberValue") {
+                valByFieldId.set(fid, { kind: "number", value: fv.number != null ? String(fv.number) : "", rawValue: fv.number != null ? String(fv.number) : "" });
+              } else if (fv.__typename === "ProjectV2ItemFieldTextValue") {
+                valByFieldId.set(fid, { kind: "text", value: fv.text || "", rawValue: fv.text || "" });
+              } else if (fv.__typename === "ProjectV2ItemFieldIterationValue") {
+                valByFieldId.set(fid, { kind: "iteration", value: fv.title || "", rawValue: fv.title || "" });
+              }
+            }
+            const skipTypes = new Set(["TITLE", "ASSIGNEES", "LABELS", "LINKED_PULL_REQUESTS", "REPOSITORY", "MILESTONE", "REVIEWERS", "TRACKED_BY", "TRACKS", "PARENT_ISSUE", "SUB_ISSUES_PROGRESS", "ISSUE_TYPE", "CREATED", "UPDATED", "CLOSED"]);
+            let statusField = null;
+            const extraFields = [];
+            for (const fld of it.project.fields?.nodes ?? []) {
+              if (!fld?.id || !fld?.name) continue;
+              const lowerName = fld.name.toLowerCase();
+              if (fld.__typename === "ProjectV2SingleSelectField") {
+                const cur = valByFieldId.get(fld.id) ?? null;
+                const entry = {
+                  id: fld.id,
+                  name: fld.name,
+                  kind: "single_select",
+                  value: cur?.value || "",
+                  rawValue: cur?.rawValue || "",
+                  color: cur?.color || "GRAY",
+                  optionId: cur?.optionId || "",
+                  options: (fld.options ?? []).map((o) => ({ id: o.id, name: o.name, color: String(o.color || "GRAY").toUpperCase() })),
+                };
+                if (lowerName === "status" && !statusField) statusField = entry;
+                else if (!issueFieldNames.has(lowerName) && (entry.options.length > 0 || entry.value)) extraFields.push(entry);
+              } else if (fld.__typename === "ProjectV2Field" && !skipTypes.has(String(fld.dataType || "").toUpperCase())) {
+                if (issueFieldNames.has(lowerName)) continue;
+                const cur = valByFieldId.get(fld.id) ?? null;
+                extraFields.push({
+                  id: fld.id,
+                  name: fld.name,
+                  kind: String(fld.dataType || "TEXT").toLowerCase(),
+                  value: cur?.value || "",
+                  rawValue: cur?.rawValue || "",
+                });
+              } else if (fld.__typename === "ProjectV2IterationField") {
+                if (issueFieldNames.has(lowerName)) continue;
+                const cur = valByFieldId.get(fld.id) ?? null;
+                extraFields.push({
+                  id: fld.id,
+                  name: fld.name,
+                  kind: "iteration",
+                  value: cur?.value || "",
+                  rawValue: cur?.rawValue || "",
+                });
+              }
+            }
+            return {
+              id: it.id,
+              projectId: it.project.id || "",
+              title: it.project.title,
+              url: it.project.url || "",
+              status: statusField?.value || "",
+              statusField,
+              extraFields,
+            };
+          });
         const milestone = gqlNode?.milestone
           ? {
               id: gqlNode.milestone.id || "",
@@ -919,6 +1679,37 @@ export default class GhView extends RichView {
         const linkedBranches = !isPr
           ? (gqlNode?.linkedBranches?.nodes ?? []).map((n) => n?.ref?.name).filter(Boolean)
           : [];
+        const parentIssue = !isPr && gqlNode?.parent?.number
+          ? {
+              id: gqlNode.parent.id || "",
+              number: Number(gqlNode.parent.number),
+              title: gqlNode.parent.title || `#${gqlNode.parent.number}`,
+              state: String(gqlNode.parent.state || "OPEN").toUpperCase(),
+              url: gqlNode.parent.url || "",
+              repoName: gqlNode.parent.repository?.nameWithOwner || p.repoName,
+            }
+          : null;
+        const subIssues = !isPr
+          ? (gqlNode?.subIssues?.nodes ?? [])
+              .filter((s) => s?.number)
+              .map((s) => ({
+                id: s.id || "",
+                number: Number(s.number),
+                title: s.title || `#${s.number}`,
+                state: String(s.state || "OPEN").toUpperCase(),
+                url: s.url || "",
+                repoName: s.repository?.nameWithOwner || p.repoName,
+                issueType: s.issueType?.name ? { name: s.issueType.name, color: String(s.issueType.color || "GRAY").toUpperCase() } : null,
+                assignees: (s.assignees?.nodes ?? []).filter((a) => a?.login).map((a) => ({ login: a.login, avatarUrl: a.avatarUrl || "" })),
+              }))
+          : [];
+        const subIssuesSummary = !isPr && gqlNode?.subIssuesSummary
+          ? {
+              total: Number(gqlNode.subIssuesSummary.total || subIssues.length),
+              completed: Number(gqlNode.subIssuesSummary.completed || 0),
+              percentCompleted: Number(gqlNode.subIssuesSummary.percentCompleted || 0),
+            }
+          : { total: subIssues.length, completed: subIssues.filter((s) => s.state === "CLOSED").length, percentCompleted: 0 };
         const participantsList = (gqlNode?.participants?.nodes ?? []).length
           ? gqlNode.participants.nodes.filter((u) => u?.login).map((u) => ({ login: u.login, avatarUrl: u.avatarUrl || "" }))
           : issue.user?.login
@@ -934,6 +1725,8 @@ export default class GhView extends RichView {
           reviewers,
           suggestedReviewers,
           assignees,
+          issueType,
+          issueFields,
           projects,
           milestone,
           closingIssues,
@@ -988,8 +1781,14 @@ export default class GhView extends RichView {
             if (a.avatarUrl) avatarUrls.add(a.avatarUrl);
           }
         }
-        for (const ev of stackEvents) {
+        for (const ev of [...stackEvents, ...timelineEvents]) {
           if (ev.avatarUrl) avatarUrls.add(ev.avatarUrl);
+          if (ev.targetAvatarUrl) avatarUrls.add(ev.targetAvatarUrl);
+        }
+        for (const sub of subIssues) {
+          for (const a of sub.assignees ?? []) {
+            if (a.avatarUrl) avatarUrls.add(a.avatarUrl);
+          }
         }
 
         const bodyParsed = parseRichBody(issue.body || "", issue.body_html || "", p.repoName);
@@ -1131,12 +1930,12 @@ export default class GhView extends RichView {
             at: cm.at,
           });
         }
-        for (const ev of stackEvents) {
+        for (const ev of [...stackEvents, ...timelineEvents]) {
           timeline.push(ev);
         }
         timeline.sort((a, b) => a.at - b.at);
 
-        // Collapse consecutive commits in the timeline into GitHub-style commit groups.
+        // Collapse consecutive commits into commit_group and consecutive cross-references/commit-references by the same actor into mention_group.
         const groupedTimeline = [];
         for (const item of timeline) {
           if (item.kind === "commit") {
@@ -1152,8 +1951,62 @@ export default class GhView extends RichView {
                 at: item.at,
               });
             }
+          } else if (item.kind === "timeline_event" && (item.eventType === "referenced" || item.eventType === "cross_referenced")) {
+            const isClosingLink = item.eventType === "cross_referenced" && Boolean(item.source?.willCloseTarget);
+            const refEntry = item.eventType === "referenced"
+              ? { kind: "commit", key: `cm:${item.commit.oid}`, commit: item.commit, at: item.at }
+              : { kind: item.source.kind, key: `${item.source.kind}:${item.source.repoName.toLowerCase()}#${item.source.number}`, source: item.source, at: item.at };
+            const prev = groupedTimeline[groupedTimeline.length - 1];
+            if (!isClosingLink && prev && prev.kind === "mention_group" && !prev.willClose && prev.actor.toLowerCase() === item.actor.toLowerCase()) {
+              if (!prev.seenKeys.has(refEntry.key)) {
+                prev.seenKeys.add(refEntry.key);
+                prev.entries.push(refEntry);
+              }
+              prev.at = Math.max(prev.at, item.at);
+            } else {
+              groupedTimeline.push({
+                id: `mg-${item.id}`,
+                kind: "mention_group",
+                willClose: isClosingLink,
+                actor: item.actor,
+                avatarUrl: item.avatarUrl,
+                entries: [refEntry],
+                seenKeys: new Set([refEntry.key]),
+                at: item.at,
+              });
+            }
           } else {
             groupedTimeline.push(item);
+          }
+        }
+
+        let needsMergedRetry = false;
+        if (isPr && expectMergedNums?.length) {
+          const expectSet = new Set(expectMergedNums);
+          const curNum = Number(p.number);
+          const nowIso = new Date().toISOString();
+          if (expectSet.has(curNum) && String(pr?.state || "").toUpperCase() !== "MERGED") {
+            needsMergedRetry = true;
+            if (pr) pr.state = "MERGED";
+            if (issue) issue.state = "closed";
+            if (prMeta) {
+              prMeta.merged = true;
+              if (!prMeta.mergedAt) prMeta.mergedAt = nowIso;
+            }
+          }
+          if (prStack?.entries?.length) {
+            let stackStale = false;
+            const nextEntries = prStack.entries.map((e) => {
+              if (expectSet.has(Number(e.number)) && e.state !== "MERGED") {
+                stackStale = true;
+                return { ...e, state: "MERGED" };
+              }
+              return e;
+            });
+            if (stackStale) {
+              needsMergedRetry = true;
+              prStack = { ...prStack, entries: nextEntries };
+            }
           }
         }
 
@@ -1161,6 +2014,11 @@ export default class GhView extends RichView {
         this.pr = pr;
         this.prMeta = prMeta;
         this.prStack = prStack;
+        this.mentions = mentions;
+        this.repoId = repoId;
+        this.parentIssue = parentIssue;
+        this.subIssues = subIssues;
+        this.subIssuesSummary = subIssuesSummary;
         this.repoMergeMeta = repoMergeMeta;
         this.sidebar = sidebar;
         this.viewerLogin = viewerLogin;
@@ -1214,7 +2072,7 @@ export default class GhView extends RichView {
         prewarmBlocks(bodyParsed.blocks, ctxFor(bodyParsed));
         collectCode(bodyParsed.blocks);
         for (const item of groupedTimeline) {
-          if (item.kind === "commit_group" || item.kind === "stack_event") continue;
+          if (item.kind === "commit_group" || item.kind === "stack_event" || item.kind === "timeline_event" || item.kind === "mention_group") continue;
           await yieldTick();
           if (this.seq !== seq) return;
           if (item.parsed) {
@@ -1241,6 +2099,15 @@ export default class GhView extends RichView {
 
         this.loading = false;
         cx.notify();
+
+        // If GitHub's read replicas haven't caught up with a just-completed merge yet, retry quietly once or twice.
+        if (needsMergedRetry && retryCount < 2) {
+          cx.timer.after(2000, (cx2) => {
+            if (this.seq === seq) {
+              this.load(cx2, { expectMergedNums, retryCount: retryCount + 1 });
+            }
+          });
+        }
 
         // If GitHub hasn't finished computing mergeability yet, poll briefly in background.
         const prStateUpper = String(pr?.state || (issue.state || "open")).toUpperCase();
@@ -1418,17 +2285,21 @@ export default class GhView extends RichView {
       this.mergeConfirming = false;
       this.mergeAdminBypass = false;
       this.mergeDeleteBranch = false;
+      const curNum = Number(this.p.number);
       const now = Date.now();
+      cx.notify();
       setShared("hub.github.mutated", {
         at: now,
         repoName,
         repo: this.p?.repo || null,
-        number: Number(this.p.number),
+        number: curNum,
+        numbers: [curNum],
         kind: "pr",
         state: "MERGED",
+        sourceViewId: this.viewId,
       });
       setShared("hub.github.request", now);
-      this.load(cx);
+      this.load(cx, { expectMergedNums: [curNum] });
     });
   }
 
@@ -1488,9 +2359,19 @@ export default class GhView extends RichView {
 
     const seq = this.seq;
     const [owner, repo] = this.p.repoName.split("/");
-    const num = String(this.p.number);
+    const curNum = Number(this.p.number);
+    const num = String(curNum);
     const repoName = this.p.repoName;
+    const downstackNums = (this.prStack?.entries ?? [])
+      .filter((e) => e.position <= (this.prStack?.position ?? 0) && e.state === "OPEN")
+      .map((e) => Number(e.number))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    const mergedNums = [...new Set(downstackNums.length ? downstackNums : [curNum])];
     const sleep = (ms) => new Promise((r) => cx.timer.after(ms, () => r()));
+    const extractErr = (obj, fallback) =>
+      obj?.details?.message || obj?.message || obj?.error || obj?.failure_reason || fallback;
+    const isMergedStatus = (s) => s === "merged" || s === "completed";
+    const isTerminalStatus = (s) => isMergedStatus(s) || s === "enqueued" || s === "failed";
 
     cx.spawn(async (cx) => {
       const putRes = await exec("gh", [
@@ -1504,11 +2385,12 @@ export default class GhView extends RichView {
       let parsed = null;
       try { parsed = JSON.parse(putRes?.stdout || "null"); } catch {}
 
-      let uuid = parsed?.uuid || "";
+      // GitHub's merge-async returns `{ status: "pending", details: { uuid, message, ... } }`.
+      let uuid = parsed?.details?.uuid || parsed?.uuid || "";
       let finalStatus = String(parsed?.status || "").toLowerCase();
 
       if ((!putRes || putRes.code !== 0) && !uuid) {
-        const msg = parsed?.message || (putRes?.stderr || putRes?.stdout || "Failed to merge stack").trim().split("\n")[0];
+        const msg = extractErr(parsed, (putRes?.stderr || putRes?.stdout || "Failed to merge stack").trim().split("\n")[0]);
         this.merging = false;
         this.stackMergeStatus = "";
         this.mergeError = String(msg).slice(0, 220);
@@ -1516,11 +2398,11 @@ export default class GhView extends RichView {
         return;
       }
 
-      if (uuid && finalStatus !== "merged" && finalStatus !== "enqueued" && finalStatus !== "failed") {
+      if (uuid && !isTerminalStatus(finalStatus)) {
         this.stackMergeStatus = "Merging stack…";
         cx.notify();
         for (let i = 0; i < 40; i++) {
-          await sleep(1500);
+          await sleep(i === 0 ? 800 : 1200);
           if (this.seq !== seq) return;
           const pollRes = await exec("gh", [
             "api", `repos/${owner}/${repo}/pulls/${num}/merge-async/${encodeURIComponent(uuid)}`,
@@ -1531,12 +2413,12 @@ export default class GhView extends RichView {
           try { st = JSON.parse(pollRes.stdout || "null"); } catch {}
           if (!st) continue;
           finalStatus = String(st.status || "").toLowerCase();
-          if (finalStatus === "merged" || finalStatus === "enqueued") {
+          if (isMergedStatus(finalStatus) || finalStatus === "enqueued") {
             parsed = st;
             break;
           }
           if (finalStatus === "failed") {
-            const msg = st.message || st.error || st.failure_reason || "Stack merge failed";
+            const msg = extractErr(st, "Stack merge failed");
             this.merging = false;
             this.stackMergeStatus = "";
             this.mergeError = String(msg).slice(0, 220);
@@ -1546,8 +2428,32 @@ export default class GhView extends RichView {
         }
       }
 
+      // Fallback: if the async payload lacked a UUID or polling did not reach a terminal state,
+      // check the PR state directly so we don't reload while GitHub is still merging the stack.
+      if (!isTerminalStatus(finalStatus)) {
+        this.stackMergeStatus = "Waiting for merge confirmation…";
+        cx.notify();
+        for (let i = 0; i < 10; i++) {
+          await sleep(i === 0 ? 800 : 1200);
+          if (this.seq !== seq) return;
+          const chkRes = await exec("gh", [
+            "pr", "view", num, "--repo", repoName, "--json", "state",
+          ], { cwd: "/tmp", timeout: 15_000 }).catch(() => null);
+          if (this.seq !== seq) return;
+          if (chkRes?.code === 0) {
+            try {
+              const st = String(JSON.parse(chkRes.stdout || "{}")?.state || "").toUpperCase();
+              if (st === "MERGED") {
+                finalStatus = "merged";
+                break;
+              }
+            } catch {}
+          }
+        }
+      }
+
       if (finalStatus === "failed") {
-        const msg = parsed?.message || parsed?.error || "Stack merge failed";
+        const msg = extractErr(parsed, "Stack merge failed");
         this.merging = false;
         this.stackMergeStatus = "";
         this.mergeError = String(msg).slice(0, 220);
@@ -1555,12 +2461,23 @@ export default class GhView extends RichView {
         return;
       }
 
-      if (finalStatus === "merged") {
+      const merged = isMergedStatus(finalStatus);
+      if (merged) {
+        const mergedSet = new Set(mergedNums);
+        const nowIso = new Date().toISOString();
         if (this.pr) this.pr.state = "MERGED";
         if (this.issue) this.issue.state = "closed";
         if (this.prMeta) {
           this.prMeta.merged = true;
-          this.prMeta.mergedAt = new Date().toISOString();
+          this.prMeta.mergedAt = nowIso;
+        }
+        if (this.prStack?.entries?.length) {
+          this.prStack = {
+            ...this.prStack,
+            entries: this.prStack.entries.map((e) =>
+              mergedSet.has(Number(e.number)) ? { ...e, state: "MERGED" } : e
+            ),
+          };
         }
       }
       this.merging = false;
@@ -1568,17 +2485,20 @@ export default class GhView extends RichView {
       this.mergeConfirming = false;
       this.mergeAdminBypass = false;
       this.mergeDeleteBranch = false;
+      cx.notify();
       const now = Date.now();
       setShared("hub.github.mutated", {
         at: now,
         repoName,
         repo: this.p?.repo || null,
-        number: Number(this.p.number),
+        number: curNum,
+        numbers: mergedNums,
         kind: "pr",
-        state: finalStatus === "merged" ? "MERGED" : "OPEN",
+        state: merged ? "MERGED" : "OPEN",
+        sourceViewId: this.viewId,
       });
       setShared("hub.github.request", now);
-      this.load(cx);
+      this.load(cx, merged ? { expectMergedNums: mergedNums } : {});
     });
   }
 
@@ -1699,14 +2619,17 @@ export default class GhView extends RichView {
         return;
       }
       if (this.pr) this.pr.isDraft = false;
+      const curNum = Number(this.p.number);
       const now = Date.now();
       setShared("hub.github.mutated", {
         at: now,
         repoName: this.p.repoName,
         repo: this.p?.repo || null,
-        number: Number(this.p.number),
+        number: curNum,
+        numbers: [curNum],
         kind: "pr",
         draft: false,
+        sourceViewId: this.viewId,
       });
       setShared("hub.github.request", now);
       this.load(cx);
@@ -1874,18 +2797,80 @@ export default class GhView extends RichView {
       `Inspect both sides of every conflict carefully to preserve intent, resolve all conflicts cleanly, run relevant checks/tests for the affected files, commit the merge resolution, and push to update the PR (ask before any force-push or destructive git action).`,
     ].filter(Boolean).join(" ");
 
-    return { space: space?.id, name: `resolve #${num}`, folder, task };
+    return { space: space?.id, name: `resolve #${num}`, folder, task, menuTitle: "Resolve conflicts with…" };
   }
 
-  resolveConflictsWithAgent(agent, cx) {
-    if (!this.pr || !this.p?.number) return;
+  buildReviewLaunchSpec() {
+    const space = spaces().find((s) => s.active);
+    const folder = this.resolveRepoFolder(space);
+    const num = this.p?.number;
+    const repoName = this.p?.repoName || "";
+    const headRef = this.pr?.headRefName || "";
+    const baseRef = this.pr?.baseRefName || "main";
+    const prTitle = this.issue?.title || this.p?.title || "";
+    const prUrl = this.issue?.html_url || this.p?.url || (repoName ? `https://github.com/${repoName}/pull/${num}` : "");
+    const changedFiles = this.pr?.changedFiles ?? this.pr?.files?.length ?? 0;
+    const diffSummary = this.pr
+      ? `Diff summary: ${changedFiles} file${changedFiles === 1 ? "" : "s"} changed (+${this.pr.additions ?? 0} / -${this.pr.deletions ?? 0}).`
+      : null;
+    const stackInfo = this.prStack
+      ? `This PR is part of GitHub Stack #${this.prStack.number} (position ${this.prStack.position}/${this.prStack.size}, base ${this.prStack.baseRefName}).`
+      : null;
+
+    const task = [
+      `Perform a thorough code review of PR #${num}${repoName ? ` in ${repoName}` : ""}${prTitle ? ` ("${prTitle}")` : ""}${prUrl ? ` (${prUrl})` : ""}.`,
+      headRef ? `Head branch: ${headRef}, base branch: ${baseRef}.` : null,
+      diffSummary,
+      stackInfo,
+      `Inspect the PR description, existing discussion/review comments, and full diff using \`gh pr view ${num}${repoName ? ` --repo ${repoName}` : ""} --comments\` and \`gh pr diff ${num}${repoName ? ` --repo ${repoName}` : ""}\`, plus read surrounding files in the repository as needed without modifying the working tree or switching branches.`,
+      `Focus on correctness, bugs, edge cases, regressions, security, performance, maintainability, and test coverage.`,
+      `Present a clear, structured review grouped by severity with exact file:line references and concrete suggestions. Do not post comments or submit a GitHub review unless asked.`,
+    ].filter(Boolean).join(" ");
+
+    return { space: space?.id, name: `review #${num}`, folder, task, menuTitle: "Review PR with…" };
+  }
+
+  buildIssueLaunchSpec() {
+    const space = spaces().find((s) => s.active);
+    const folder = this.resolveRepoFolder(space);
+    const num = this.p?.number;
+    const repoName = this.p?.repoName || "";
+    const issueTitle = this.issue?.title || this.p?.title || "";
+    const issueUrl = this.issue?.html_url || this.p?.url || (repoName ? `https://github.com/${repoName}/issues/${num}` : "");
+    const labels = (this.issue?.labels ?? []).map((l) => l?.name).filter(Boolean);
+    const labelLine = labels.length ? `Labels: ${labels.join(", ")}.` : null;
+    const milestoneLine = this.sidebar?.milestone?.title ? `Milestone: ${this.sidebar.milestone.title}.` : null;
+    const linkedPrs = (this.sidebar?.linkedPrs ?? []).map((pr) => `#${pr.number}`).filter(Boolean);
+    const linkedLine = linkedPrs.length ? `Linked PRs: ${linkedPrs.join(", ")}.` : null;
+
+    const task = [
+      `Work on GitHub issue #${num}${repoName ? ` in ${repoName}` : ""}${issueTitle ? ` ("${issueTitle}")` : ""}${issueUrl ? ` (${issueUrl})` : ""}.`,
+      labelLine,
+      milestoneLine,
+      linkedLine,
+      `Read the full issue body and all comments via \`gh issue view ${num}${repoName ? ` --repo ${repoName}` : ""} --comments\`, then explore the relevant codebase.`,
+      `Check \`git status\` and the current branch first; if the working tree has unrelated uncommitted changes or another active branch, avoid disturbing existing work (ask or use a clean branch/worktree).`,
+      `Understand the requirements thoroughly (ask if anything is ambiguous), plan and implement the changes cleanly, and run relevant checks/tests to verify.`,
+    ].filter(Boolean).join(" ");
+
+    return { space: space?.id, name: `issue #${num}`, folder, task, menuTitle: "Work on issue with…" };
+  }
+
+  buildAgentActionLaunchSpec(action) {
+    if (action === "review") return this.pr && this.p?.number ? this.buildReviewLaunchSpec() : null;
+    if (action === "issue") return this.issue && this.p?.number ? this.buildIssueLaunchSpec() : null;
+    return this.pr && this.p?.number ? this.buildConflictLaunchSpec() : null;
+  }
+
+  launchAgentAction(action, agent, cx) {
+    const launch = this.buildAgentActionLaunchSpec(action);
+    if (!launch) return;
     const chosen = agent ?? this.getSelectedConflictAgent();
     if (!chosen?.run?.length) return;
     this.conflictAgentKey = chosen.key;
     try { localStorage.setItem("conflictAgent", chosen.key); } catch {}
     setShared("hub.ghView.conflictAgent", chosen.key);
 
-    const launch = this.buildConflictLaunchSpec();
     run("tab.new", {
       space: launch.space,
       name: launch.name,
@@ -1896,13 +2881,17 @@ export default class GhView extends RichView {
     cx.notify();
   }
 
-  openConflictAgentMenu() {
-    if (!this.pr || !this.p?.number) return;
-    const conflictAgents = this.getConflictAgents();
-    if (conflictAgents.length <= 1) return;
+  resolveConflictsWithAgent(agent, cx) {
+    this.launchAgentAction("conflict", agent, cx);
+  }
+
+  openAgentActionMenu(action) {
+    const launch = this.buildAgentActionLaunchSpec(action);
+    if (!launch) return;
+    const agents = this.getConflictAgents();
+    if (agents.length <= 1) return;
     const chosen = this.getSelectedConflictAgent();
-    const launch = this.buildConflictLaunchSpec();
-    const height = Math.min(360, 40 + conflictAgents.length * 31);
+    const height = Math.min(360, 40 + agents.length * 31);
     openOverlay({
       mod: "github-view",
       kind: "popup",
@@ -1910,8 +2899,9 @@ export default class GhView extends RichView {
       width: 230,
       height,
       props: {
-        role: "conflict-agent-menu",
-        agents: conflictAgents.map((a) => ({
+        role: "agent-action-menu",
+        menuTitle: launch.menuTitle,
+        agents: agents.map((a) => ({
           key: a.key,
           name: a.name,
           icon: a.icon,
@@ -1922,6 +2912,36 @@ export default class GhView extends RichView {
         launch,
       },
     });
+  }
+
+  openConflictAgentMenu() {
+    this.openAgentActionMenu("conflict");
+  }
+
+  renderHeaderAgentButton(idPrefix, action, label, tipPrefix, chooseTip, gh, cx) {
+    const agents = this.getConflictAgents();
+    const chosenAgent = this.getSelectedConflictAgent();
+    if (!chosenAgent) return null;
+    const agentIcon = (a, sz) => !a?.icon ? null
+      : a.tint
+        ? svg(a.icon).size(sz).flex_none().text_color(gh.fg)
+        : image(a.icon).size(sz).flex_none();
+
+    return h_flex().flex_none().rounded(6).overflow_hidden().border_1().border_color(gh.border)
+      .child(h_flex().id(`${idPrefix}-go`).px(label ? 8 : 7).h(26).gap(5).items_center()
+        .bg(gh.raised).cursor_pointer().hover((s) => s.bg(gh.hover))
+        .tooltip(`${tipPrefix} with ${chosenAgent.name}`)
+        .on_click((_e, cx2) => this.launchAgentAction(action, chosenAgent, cx2))
+        .when(Boolean(chosenAgent.icon), (ic) => ic.child(agentIcon(chosenAgent, 13)))
+        .when(Boolean(label), (lbl) => lbl.child(div().text_size(12).font_medium().text_color(gh.fgStrong).child(label))))
+      .when(agents.length > 1, (sp) => sp.child(
+        div().id(`${idPrefix}-dd`).w(22).h(26).flex().items_center().justify_center()
+          .border_l(1).border_color(gh.border).bg(gh.raised)
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .tooltip(chooseTip)
+          .on_click(() => this.openAgentActionMenu(action))
+          .child(svg(ICON.chevronDown).size(11).text_color(gh.fgMuted))
+      ));
   }
 
   renderResolveConflictButton(idPrefix, gh, cx, compact = false) {
@@ -1981,7 +3001,7 @@ export default class GhView extends RichView {
       .p(5)
       .bg(t.popover ?? t.chrome)
       .text_size(12.8)
-      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("Resolve conflicts with…"))
+      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child(this.p?.menuTitle || "Resolve conflicts with…"))
       .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar()
         .children(list.map((a) => {
           const selected = a.key === selectedKey;
@@ -2052,7 +3072,7 @@ export default class GhView extends RichView {
       .child(initial);
   }
 
-  renderReactions(reactions, url, idPrefix, gh) {
+  renderReactions(reactions, url, idPrefix, gh, padTop = true) {
     const active = [];
     if (reactions) {
       for (const [key, emoji] of REACTION_MAP) {
@@ -2060,15 +3080,8 @@ export default class GhView extends RichView {
         if (count > 0) active.push({ key, emoji, count });
       }
     }
-    return h_flex().flex_none().pt(4).gap(6).flex_wrap().items_center()
-      .child(
-        div().id(`${idPrefix}-rx-add`).size(26).rounded(13).flex().items_center().justify_center()
-          .bg(gh.surface).border_1().border_color(gh.border)
-          .cursor_pointer().hover((s) => s.bg(gh.hover))
-          .tooltip("React on GitHub")
-          .on_click(() => openUrl(url))
-          .child(svg(ICON.smiley).size(14).text_color(gh.fgMuted))
-      )
+    if (!active.length) return null;
+    return h_flex().flex_none().when(padTop, (el) => el.pt(4)).gap(6).flex_wrap().items_center()
       .children(active.map((r) =>
         h_flex().id(`${idPrefix}-rx-${r.key}`).h(26).px(9).gap(5).items_center().rounded(13)
           .bg(gh.surface).border_1().border_color(gh.border)
@@ -2093,7 +3106,7 @@ export default class GhView extends RichView {
     };
   }
 
-  renderCommentCard({ id, author, avatarUrl, badge, isAuthor, actionText = "commented", at, rawBody, parsed, reactions, url, headerExtra, taskTarget = null, collapsible = false }, maxWidth, gh, cx, showAvatar = true) {
+  renderCommentCard({ id, author, avatarUrl, badge, isAuthor, actionText = "commented", at, rawBody, parsed, reactions, url, headerExtra, taskTarget = null, collapsible = false, footerLeft = null }, maxWidth, gh, cx, showAvatar = true) {
     const cardW = showAvatar ? Math.max(300, maxWidth - 48) : maxWidth;
     const copyId = `${id}-cpmd`;
     const isCopied = this.copiedKey === copyId;
@@ -2103,6 +3116,7 @@ export default class GhView extends RichView {
     const isExpanded = !isTall || Boolean(ghExpandedComments.get(expandKey));
     const blockLimit = isTall && !isExpanded ? 8 : null;
 
+    const rxEl = this.renderReactions(reactions, url, id, gh, !footerLeft);
     const card = v_flex().id(id).flex_1().min_w(0).rounded(6).border_1()
       .border_color(isAuthor ? gh.authorBorder : gh.border).bg(gh.canvas).overflow_hidden()
       // Card header bar (GitHub Primer comment header)
@@ -2145,7 +3159,13 @@ export default class GhView extends RichView {
                 .child(isExpanded ? "Show less" : "Show full comment")
             )
         ))
-        .child(this.renderReactions(reactions, url, id, gh)));
+        .when(Boolean(footerLeft || rxEl), (el) => el.child(
+          footerLeft
+            ? h_flex().flex_none().pt(4).gap(8).flex_wrap().items_center()
+                .child(footerLeft)
+                .when(Boolean(rxEl), (x) => x.child(rxEl))
+            : rxEl
+        )));
 
     if (!showAvatar) return card;
     return h_flex().id(`${id}-row`).flex_none().w_full().gap(14).items_start()
@@ -2161,37 +3181,13 @@ export default class GhView extends RichView {
       : th.startLine && th.line && th.startLine !== th.line
         ? `:${th.startLine}–${th.line}`
         : th.line ? `:${th.line}` : "";
-
-    return v_flex().id(th.id).flex_none().w_full().rounded(6).border_1().border_color(gh.border).bg(gh.canvas).overflow_hidden()
-      // Collapsible file header
-      .child(h_flex().id(`${th.id}-hdr`).flex_none().px(14).py(9).gap(8).items_center().bg(gh.surface)
-        .when(!collapsed, (el) => el.border_b(1).border_color(gh.border))
-        .cursor_pointer().hover((s) => s.bg(gh.hover))
-        .on_click((_e, cx) => {
-          if (this.collapsedThreads.has(th.id)) {
-            this.collapsedThreads.delete(th.id);
-            const ext = String(th.path || "").split(".").pop()?.toLowerCase() || "";
-            if (ext && th.hunk?.length) {
-              this.requestHighlight(th.hunk.map((r) => r.text).join("\n"), ext, gh.batTheme, cx);
-            }
-          } else {
-            this.collapsedThreads.add(th.id);
-          }
-          cx.notify();
-        })
-        .child(div().flex_none().w(12).text_size(11).text_color(gh.fgMuted).child(collapsed ? "▸" : "▾"))
-        .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(12).text_color(gh.fgStrong).child(th.path || "File"))
-        .when(Boolean(loc), (el) => el.child(div().flex_none().px(6).py(1).rounded(5).bg(gh.codeBg).font_family(mono).text_size(11).text_color(gh.fgMuted).child(loc)))
-        .when(th.isOutdated, (el) => el.child(div().flex_none().px(7).py(1).rounded(12).bg(gh.warnBg).border_1().border_color(`${gh.warnFg}66`).text_size(10.5).font_medium().text_color(gh.warnFg).child("Outdated")))
-        .when(th.isResolved, (el) => el.child(div().flex_none().px(7).py(1).rounded(12).bg(gh.addBg).border_1().border_color(`${gh.addFg}66`).text_size(10.5).font_medium().text_color(gh.addFg).child("Resolved")))
-        .when(collapsed, (el) => el.child(div().flex_none().text_size(11.5).text_color(gh.fgMuted)
-          .child(`${th.comments.length} comment${th.comments.length === 1 ? "" : "s"}`))))
-      // Diff hunk snippet (with bat syntax highlighting matching GitHub!)
-      .when(!collapsed && th.hunk.length > 0, (el) => {
-        const ext = String(th.path || "").split(".").pop()?.toLowerCase() || "";
-        const hunkCode = th.hunk.map((r) => r.text).join("\n");
-        const hi = ext ? getCachedHighlight(hunkCode, ext, gh.batTheme) : null;
-        return el.child(
+    const thKey = `th:${th.id}`;
+    const threadBody = this.wrapCollapsible(thKey, !collapsed, () => {
+      const ext = String(th.path || "").split(".").pop()?.toLowerCase() || "";
+      const hunkCode = th.hunk.map((r) => r.text).join("\n");
+      const hi = ext && th.hunk.length > 0 ? getCachedHighlight(hunkCode, ext, gh.batTheme) : null;
+      return v_flex().flex_none().w_full()
+        .when(th.hunk.length > 0, (el) => el.child(
           v_flex().flex_none().w_full().py(4).bg(gh.surface).border_b(1).border_color(gh.border).font_family(mono).text_size(12)
             .children(th.hunk.map((row, ri) => {
               const isAdd = row.kind === "add";
@@ -2214,42 +3210,70 @@ export default class GhView extends RichView {
                 .child(div().flex_none().w(10).text_color(isAdd ? gh.addFg : isDel ? gh.delFg : gh.fgMuted).child(row.sign))
                 .child(codeEl);
             }))
-        );
-      })
-      // Thread comments (GitHub-style avatar gutter with vertical connector line between replies!)
-      .when(!collapsed, (el) => el.child(
-        v_flex().flex_none().w_full().pt(14).pb(6).children(th.comments.map((c, ci) => {
-          const isLast = ci === th.comments.length - 1;
-          return h_flex().id(c.id).flex_none().w_full().px(16).gap(12).items_stretch()
-            .child(v_flex().flex_none().w(28).items_center()
-              .child(this.renderAvatar(c.author, c.avatarUrl, gh, 28))
-              .when(!isLast, (l) => l.child(
-                div().flex_1().w(2).my(4).bg(gh.borderMuted)
-              )))
-            .child(v_flex().flex_1().min_w(0).pb(isLast ? 10 : 18).gap(8)
-              .child(h_flex().w_full().h(28).gap(8).items_center().text_size(13)
-                .child(div().font_semibold().text_color(gh.fgStrong).child(c.author))
-                .child(div().text_size(12.5).text_color(gh.fgMuted).child(ago(c.at)))
-                .child(div().flex_1())
-                .when(Boolean(c.badge), (b) => b.child(
-                  div().px(8).py(1).rounded(12).border_1().border_color(gh.border)
-                    .text_size(11).font_medium().text_color(gh.fgMuted).child(c.badge)
+        ))
+        .child(
+          v_flex().flex_none().w_full().pt(14).pb(6).children(th.comments.map((c, ci) => {
+            const isLast = ci === th.comments.length - 1;
+            return h_flex().id(c.id).flex_none().w_full().px(16).gap(12).items_stretch()
+              .child(v_flex().flex_none().w(28).items_center()
+                .child(this.renderAvatar(c.author, c.avatarUrl, gh, 28))
+                .when(!isLast, (l) => l.child(
+                  div().flex_1().w(2).my(4).bg(gh.borderMuted)
                 )))
-              .when(c.parsed.blocks.length > 0, (b) => b.child(
-                v_flex().flex_none().w_full().min_w(0).gap(10).children(
-                  this.renderBlocks(c.parsed, maxWidth - 72, c.id, gh, cx, c.dbId && this.p?.repoName ? {
-                    endpoint: `repos/${this.p.repoName}/pulls/comments/${c.dbId}`,
-                    method: "PATCH",
-                    bodyHtml: c.bodyHtml,
-                    getBody: () => c.rawBody,
-                    getParsed: () => c.parsed,
-                    setBody: (nextBody, nextParsed) => { c.rawBody = nextBody; c.parsed = nextParsed; },
-                  } : null)
-                )
-              ))
-              .child(this.renderReactions(c.reactions, c.url, c.id, gh)));
-        }))
-      ));
+              .child(v_flex().flex_1().min_w(0).pb(isLast ? 10 : 18).gap(8)
+                .child(h_flex().w_full().h(28).gap(8).items_center().text_size(13)
+                  .child(div().font_semibold().text_color(gh.fgStrong).child(c.author))
+                  .child(div().text_size(12.5).text_color(gh.fgMuted).child(ago(c.at)))
+                  .child(div().flex_1())
+                  .when(Boolean(c.badge), (b) => b.child(
+                    div().px(8).py(1).rounded(12).border_1().border_color(gh.border)
+                      .text_size(11).font_medium().text_color(gh.fgMuted).child(c.badge)
+                  )))
+                .when(c.parsed.blocks.length > 0, (b) => b.child(
+                  v_flex().flex_none().w_full().min_w(0).gap(10).children(
+                    this.renderBlocks(c.parsed, maxWidth - 72, c.id, gh, cx, c.dbId && this.p?.repoName ? {
+                      endpoint: `repos/${this.p.repoName}/pulls/comments/${c.dbId}`,
+                      method: "PATCH",
+                      bodyHtml: c.bodyHtml,
+                      getBody: () => c.rawBody,
+                      getParsed: () => c.parsed,
+                      setBody: (nextBody, nextParsed) => { c.rawBody = nextBody; c.parsed = nextParsed; },
+                    } : null)
+                  )
+                ))
+                .when(Boolean(this.renderReactions(c.reactions, c.url, c.id, gh)), (rEl) => rEl.child(
+                  this.renderReactions(c.reactions, c.url, c.id, gh)
+                )));
+          }))
+        );
+    }, (th.hunk?.length || 0) * 20 + (th.comments?.length || 1) * 90);
+
+    return v_flex().id(th.id).flex_none().w_full().rounded(6).border_1().border_color(gh.border).bg(gh.canvas).overflow_hidden()
+      // Collapsible file header
+      .child(h_flex().id(`${th.id}-hdr`).flex_none().px(14).py(9).gap(8).items_center().bg(gh.surface)
+        .when(Boolean(threadBody), (el) => el.border_b(1).border_color(gh.border))
+        .cursor_pointer().hover((s) => s.bg(gh.hover))
+        .on_click((_e, cx2) => {
+          this.toggleCollapsible(thKey, !collapsed, (nextOpen) => {
+            if (nextOpen) {
+              this.collapsedThreads.delete(th.id);
+              const ext = String(th.path || "").split(".").pop()?.toLowerCase() || "";
+              if (ext && th.hunk?.length) {
+                this.requestHighlight(th.hunk.map((r) => r.text).join("\n"), ext, gh.batTheme, cx2);
+              }
+            } else {
+              this.collapsedThreads.add(th.id);
+            }
+          }, cx2);
+        })
+        .child(div().flex_none().w(12).text_size(11).text_color(gh.fgMuted).child(collapsed ? "▸" : "▾"))
+        .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(12).text_color(gh.fgStrong).child(th.path || "File"))
+        .when(Boolean(loc), (el) => el.child(div().flex_none().px(6).py(1).rounded(5).bg(gh.codeBg).font_family(mono).text_size(11).text_color(gh.fgMuted).child(loc)))
+        .when(th.isOutdated, (el) => el.child(div().flex_none().px(7).py(1).rounded(12).bg(gh.warnBg).border_1().border_color(`${gh.warnFg}66`).text_size(10.5).font_medium().text_color(gh.warnFg).child("Outdated")))
+        .when(th.isResolved, (el) => el.child(div().flex_none().px(7).py(1).rounded(12).bg(gh.addBg).border_1().border_color(`${gh.addFg}66`).text_size(10.5).font_medium().text_color(gh.addFg).child("Resolved")))
+        .when(collapsed, (el) => el.child(div().flex_none().text_size(11.5).text_color(gh.fgMuted)
+          .child(`${th.comments.length} comment${th.comments.length === 1 ? "" : "s"}`))))
+      .when(Boolean(threadBody), (el) => el.child(threadBody));
   }
 
   renderCommitStatusIcon(statusState, gh) {
@@ -2266,6 +3290,431 @@ export default class GhView extends RichView {
     if (!list.length) return null;
     return h_flex().flex_none().gap(3).items_center()
       .children(list.map((a) => this.renderAvatar(a.login || a.name, a.avatarUrl, gh, size)));
+  }
+
+  renderCreateSubIssueButton(gh, cx) {
+    if (!this.sidebar?.nodeId) return null;
+    return h_flex().flex_none().rounded(6).overflow_hidden().border_1().border_color(gh.border)
+      .child(h_flex().id("ghv-sub-create").px(10).h(28).gap(6).items_center()
+        .bg(gh.raised).cursor_pointer().hover((s) => s.bg(gh.hover))
+        .tooltip("Create a new sub-issue")
+        .on_click((_e, cx2) => this.openSidebarPicker("createSubIssue", cx2))
+        .child(div().text_size(12.5).font_medium().text_color(gh.fgStrong).child("Create sub-issue")))
+      .child(
+        div().id("ghv-sub-dd").w(24).h(28).flex().items_center().justify_center()
+          .border_l(1).border_color(gh.border).bg(gh.raised)
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .tooltip("Sub-issue actions")
+          .on_click((_e, cx2) => this.openSidebarPicker("subIssueMenu", cx2))
+          .child(svg(ICON.chevronDown).size(12).text_color(gh.fgMuted))
+      );
+  }
+
+  renderSubIssuesCard(gh, showAvatars, cx) {
+    const list = this.subIssues ?? [];
+    if (!list.length) return null;
+    const curRepo = String(this.p?.repoName || "").toLowerCase();
+    const total = Math.max(list.length, this.subIssuesSummary?.total || 0);
+    const completed = list.filter((s) => s.state === "CLOSED").length;
+    const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+
+    const subBody = this.wrapCollapsible("subissues", this.subIssuesExpanded, () =>
+      v_flex().w_full().children(list.map((s, idx) => {
+        const closed = s.state === "CLOSED";
+        const sameRepo = String(s.repoName || "").toLowerCase() === curRepo;
+        const refText = sameRepo ? `#${s.number}` : `${s.repoName}#${s.number}`;
+        const tHex = s.issueType ? ghNamedHex(s.issueType.color, gh.isLight) : null;
+        const busy = this.pickerBusy.has(`subrm:${s.id}`);
+        return h_flex().id(`ghv-sub-${idx}`).w_full().px(14).py(9).gap(9).items_center()
+          .border_t(1).border_color(gh.borderSubtle)
+          .when(busy, (el) => el.opacity(0.5))
+          .cursor_pointer().hover((s2) => s2.bg(gh.surface))
+          .on_click(() => openGhTab("issue", {
+            repoName: s.repoName,
+            repo: sameRepo ? (this.p?.repo || null) : null,
+            number: s.number,
+            title: s.title,
+            url: s.url,
+          }))
+          .child(svg(closed ? ICON.issueClosed : ICON.issueOpen).size(15).flex_none().text_color(closed ? gh.mergedIcon : gh.openIcon))
+          .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap()
+            .child(div().min_w(0).truncate().text_size(13).font_medium().text_color(gh.fgStrong).child(s.title))
+            .child(div().flex_none().text_size(12.5).text_color(gh.fgMuted).child(refText))
+            .when(Boolean(s.issueType), (el) => el.child(
+              div().flex_none().px(7).py(0.5).rounded(12).border_1()
+                .bg(tHex ? `${tHex}22` : gh.raised).border_color(tHex ? `${tHex}88` : gh.border)
+                .text_size(10.5).font_semibold().text_color(tHex ?? gh.fgMuted)
+                .child(s.issueType.name)
+            )))
+          .when((s.assignees?.length ?? 0) > 0, (el) => el.child(
+            h_flex().flex_none().gap(3).items_center().children(
+              s.assignees.slice(0, 3).map((a) => this.renderAvatar(a.login, a.avatarUrl, gh, 18))
+            )
+          ))
+          .when(Boolean(s.id), (el) => el.child(
+            div().id(`ghv-sub-rm-${idx}`).size(22).rounded(4).flex().items_center().justify_center()
+              .cursor_pointer().hover((x) => x.bg(gh.hover))
+              .tooltip("Remove sub-issue")
+              .on_click((_e, cx2) => { cx2.stop_propagation(); this.removeSubIssue(s, cx2); })
+              .child(svg(ICON.x).size(12).text_color(gh.fgMuted))
+          ));
+      })), list.length * 40);
+
+    return div().id("ghv-subissues-wrap").flex_none().w_full().pt(14).when(showAvatars, (el) => el.pl(48))
+      .child(v_flex().id("ghv-subissues").w_full().rounded(6).border_1().border_color(gh.borderMuted).bg(gh.canvas).overflow_hidden()
+        .child(h_flex().id("ghv-subissues-hdr").w_full().px(14).py(10).gap(8).items_center()
+          .cursor_pointer().hover((s) => s.bg(gh.surface))
+          .on_click((_e, cx2) => this.toggleCollapsible("subissues", this.subIssuesExpanded, (v) => { this.subIssuesExpanded = v; }, cx2))
+          .child(svg(this.subIssuesExpanded ? ICON.chevronDown : ICON.chevronUp).size(14).flex_none().text_color(gh.fgMuted))
+          .child(div().text_size(13).font_semibold().text_color(gh.fgStrong).child("Sub-issues"))
+          .child(div().px(6).py(0.5).rounded(10).bg(gh.counterBg).text_size(11).font_semibold().text_color(gh.fgMuted).child(`${completed} of ${total}`))
+          .child(div().w(64).h(5).rounded(3).bg(gh.raised).overflow_hidden()
+            .child(div().h_full().w(`${pct}%`).bg(gh.mergedBg)))
+          .child(div().flex_1())
+          .child(h_flex().id("ghv-subissues-add").px(7).h(22).gap(4).items_center().rounded(5)
+            .bg(gh.raised).border_1().border_color(gh.border)
+            .cursor_pointer().hover((s) => s.bg(gh.hover))
+            .tooltip("Create sub-issue")
+            .on_click((_e, cx2) => { cx2.stop_propagation(); this.openSidebarPicker("createSubIssue", cx2); })
+            .child(svg(ICON.plusCircle).size(12).text_color(gh.fgMuted))
+            .child(div().text_size(11.5).font_medium().text_color(gh.fg).child("Add"))))
+        .when(Boolean(subBody), (el) => el.child(subBody)));
+  }
+
+  renderMentionsCard(gh, showAvatars, cx) {
+    const list = this.mentions ?? [];
+    if (!list.length) return null;
+    const curRepo = String(this.p?.repoName || "").toLowerCase();
+    const mentionsBody = this.wrapCollapsible("mentions", this.mentionsExpanded, () =>
+      v_flex().w_full().children(list.map((m, idx) => {
+        const isPrRef = m.kind === "pr";
+        const icon = isPrRef
+          ? (m.state === "MERGED" ? ICON.prMerged : m.state === "CLOSED" ? ICON.prClosed : m.isDraft ? ICON.prDraft : ICON.prOpen)
+          : (m.state === "CLOSED" ? ICON.issueClosed : ICON.issueOpen);
+        const color = isPrRef
+          ? (m.state === "MERGED" ? gh.mergedIcon : m.state === "CLOSED" ? gh.closedIcon : m.isDraft ? gh.draftIcon : gh.openIcon)
+          : (m.state === "CLOSED" ? gh.mergedIcon : gh.openIcon);
+        const sameRepo = String(m.repoName || "").toLowerCase() === curRepo;
+        const refText = sameRepo ? `#${m.number}` : `${m.repoName}#${m.number}`;
+        return h_flex().id(`ghv-mention-${idx}`).w_full().px(14).py(10).gap(10).items_center()
+          .border_t(1).border_color(gh.borderSubtle)
+          .cursor_pointer().hover((s) => s.bg(gh.surface))
+          .on_click(() => openGhTab(m.kind, {
+            repoName: m.repoName,
+            repo: sameRepo ? (this.p?.repo || null) : null,
+            number: m.number,
+            title: m.title,
+            url: m.url,
+          }))
+          .child(svg(icon).size(15).flex_none().text_color(color))
+          .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap()
+            .child(div().min_w(0).truncate().text_size(13).font_medium().text_color(gh.fgStrong).child(m.title))
+            .child(div().flex_none().text_size(13).text_color(gh.fgMuted).child(refText))
+            .when(m.willCloseTarget, (el) => el.child(
+              div().flex_none().px(7).py(1).rounded(12).border_1().border_color(gh.border)
+                .bg(gh.surface).text_size(11).font_medium().text_color(gh.fgMuted)
+                .child("Closes this issue")
+            )))
+          .when(Boolean(m.at), (el) => el.child(
+            div().flex_none().text_size(12).text_color(gh.fgMuted).child(ago(m.at))
+          ));
+      })), list.length * 40);
+
+    return div().id("ghv-mentions-wrap").flex_none().w_full().pt(14).when(showAvatars, (el) => el.pl(48))
+      .child(v_flex().id("ghv-mentions").w_full().rounded(6).border_1().border_color(gh.borderMuted).bg(gh.canvas).overflow_hidden()
+        .child(h_flex().id("ghv-mentions-hdr").w_full().px(14).py(10).gap(8).items_center()
+          .cursor_pointer().hover((s) => s.bg(gh.surface))
+          .on_click((_e, cx2) => this.toggleCollapsible("mentions", this.mentionsExpanded, (v) => { this.mentionsExpanded = v; }, cx2))
+          .child(svg(this.mentionsExpanded ? ICON.chevronDown : ICON.chevronUp).size(14).flex_none().text_color(gh.fgMuted))
+          .child(div().text_size(13).font_semibold().text_color(gh.fgStrong).child("Mentioned in"))
+          .child(div().px(6).py(0.5).rounded(10).bg(gh.counterBg).text_size(11).font_semibold().text_color(gh.fgMuted).child(String(list.length))))
+        .when(Boolean(mentionsBody), (el) => el.child(mentionsBody)));
+  }
+
+  renderTimelineEvent(ev, showAvatars, gh, mono, isPr, cx) {
+    const iconColPad = showAvatars ? 51 : 11;
+    const actorLink = (login) =>
+      div().font_semibold().text_color(gh.fgStrong)
+        .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
+        .on_click(() => openUrl(`https://github.com/${login}`))
+        .child(login);
+    const badge = (iconPath, iconFg = gh.fgMuted, bg = gh.raised, border = gh.borderMuted) =>
+      div().flex_none().size(28).rounded(14).bg(bg)
+        .when(Boolean(border), (el) => el.border_1().border_color(border))
+        .flex().items_center().justify_center()
+        .child(svg(iconPath).size(14).text_color(iconFg));
+
+    const t = ev.eventType;
+    let iconBadge = badge(ICON.commit);
+    let content = [];
+
+    if (t === "assigned" || t === "unassigned") {
+      iconBadge = badge(ICON.person);
+      const self = ev.target && ev.target.toLowerCase() === ev.actor.toLowerCase();
+      content = [
+        this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20),
+        actorLink(ev.actor),
+        div().child(
+          t === "assigned"
+            ? (self ? "self-assigned this" : "assigned")
+            : (self ? "removed their assignment" : "unassigned")
+        ),
+        ...(!self && ev.target ? [actorLink(ev.target)] : []),
+      ];
+    } else if (t === "labeled" || t === "unlabeled") {
+      iconBadge = badge(ICON.tag);
+      const hex = ev.label?.color && /^[0-9a-f]{6}$/i.test(ev.label.color) ? `#${ev.label.color}` : null;
+      content = [
+        this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20),
+        actorLink(ev.actor),
+        div().child(t === "labeled" ? "added" : "removed"),
+        div().px(8).py(1).rounded(12).text_size(11.5).font_medium()
+          .bg(hex ? `${hex}26` : gh.raised).border_1().border_color(hex ? `${hex}66` : gh.border).text_color(hex ?? gh.fgMuted)
+          .child(ev.label?.name || ""),
+      ];
+    } else if (t === "referenced" && ev.commit) {
+      const cm = ev.commit;
+      const expKey = `ref:${cm.oid}:${ev.id}`;
+      const isExpanded = this.expandedCommits.has(expKey);
+      return v_flex().id(ev.id).flex_none().w_full().gap(4)
+        .child(h_flex().w_full().pl(iconColPad).pr(4).py(4).gap(10).items_center()
+          .child(badge(ICON.commit))
+          .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap().text_size(13).text_color(gh.fgMuted)
+            .child(this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20))
+            .child(actorLink(ev.actor))
+            .child(div().child(`added a commit that references this ${isPr ? "pull request" : "issue"}`))
+            .when(Boolean(ev.at), (el) => el.child(div().child(ago(ev.at))))))
+        .child(h_flex().w_full().pl(iconColPad + 38).pr(4).gap(8).items_center()
+          .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+            .child(div().id(`${ev.id}-hl`).min_w(0).truncate()
+              .font_family(mono).text_size(12).text_color(gh.fgMuted)
+              .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
+              .tooltip(cm.headline)
+              .on_click(() => openUrl(cm.url))
+              .child(cm.headline))
+            .when(Boolean(cm.body), (el) => el.child(
+              div().id(`${ev.id}-more`).flex_none().px(5).py(0.5).rounded(4)
+                .bg(gh.raised).border_1().border_color(gh.borderMuted)
+                .text_size(10.5).font_semibold().text_color(gh.fgMuted)
+                .cursor_pointer().hover((s) => s.bg(gh.hover).text_color(gh.fgStrong))
+                .on_click((_e, cx2) => {
+                  if (this.expandedCommits.has(expKey)) this.expandedCommits.delete(expKey);
+                  else this.expandedCommits.add(expKey);
+                  cx2.notify();
+                })
+                .child("…")
+            )))
+          .child(div().id(`${ev.id}-sha`).flex_none().font_family(mono).text_size(12).text_color(gh.fgMuted)
+            .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
+            .on_click(() => openUrl(cm.url))
+            .child(cm.shortOid)))
+        .when(isExpanded && Boolean(cm.body), (el) => el.child(
+          div().w_full().pl(iconColPad + 38).pr(4).pt(2)
+            .child(div().w_full().px(12).py(8).rounded(6).bg(gh.surface).border_1().border_color(gh.borderMuted)
+              .font_family(mono).text_size(12).line_height(1.45).text_color(gh.fgMuted)
+              .child(cm.body))
+        ));
+    } else if (t === "closed") {
+      const notPlanned = ev.stateReason === "NOT_PLANNED";
+      const completed = ev.stateReason === "COMPLETED";
+      iconBadge = isPr
+        ? badge(ICON.prClosed, "#ffffff", gh.closedBg, null)
+        : badge(ICON.issueClosed, "#ffffff", notPlanned ? gh.draftBg : gh.mergedBg, null);
+      content = [
+        this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20),
+        actorLink(ev.actor),
+        div().child(notPlanned ? "closed this as not planned" : completed ? "closed this as completed" : "closed this"),
+      ];
+    } else if (t === "reopened") {
+      iconBadge = badge(isPr ? ICON.prOpen : ICON.issueOpen, "#ffffff", gh.openBg, null);
+      content = [
+        this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20),
+        actorLink(ev.actor),
+        div().child("reopened this"),
+      ];
+    } else if (t === "merged") {
+      iconBadge = badge(ICON.prMerged, "#ffffff", gh.mergedBg, null);
+      content = [
+        this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20),
+        actorLink(ev.actor),
+        div().child("merged commit"),
+        ...(ev.commitShort ? [
+          div().font_family(mono).text_size(12).text_color(gh.fg)
+            .when(Boolean(ev.commitUrl), (el) => el.cursor_pointer().hover((s) => s.text_color(gh.link).underline()).on_click(() => openUrl(ev.commitUrl)))
+            .child(ev.commitShort),
+        ] : []),
+        div().child("into"),
+        div().px(6).py(1).rounded(5).bg(gh.branchBg).font_family(mono).text_size(11.5).text_color(gh.branchFg).child(ev.mergeRefName || "main"),
+      ];
+    } else if (t === "ready_for_review" || t === "convert_to_draft") {
+      iconBadge = badge(t === "ready_for_review" ? ICON.eye : ICON.prDraft);
+      content = [
+        this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20),
+        actorLink(ev.actor),
+        div().child(t === "ready_for_review" ? "marked this pull request as ready for review" : "marked this pull request as draft"),
+      ];
+    } else if (t === "review_requested" || t === "review_request_removed") {
+      iconBadge = badge(ICON.eye);
+      content = [
+        this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20),
+        actorLink(ev.actor),
+        div().child(t === "review_requested" ? "requested a review from" : "removed review request for"),
+        actorLink(ev.target),
+      ];
+    } else if (t === "milestoned" || t === "demilestoned") {
+      iconBadge = badge(ICON.milestone);
+      content = [
+        this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20),
+        actorLink(ev.actor),
+        div().child(t === "milestoned" ? "added this to the" : "removed this from the"),
+        div().font_semibold().text_color(gh.fgStrong).child(ev.milestoneTitle),
+        div().child("milestone"),
+      ];
+    } else if (t === "renamed") {
+      iconBadge = badge(ICON.pencil);
+      content = [
+        this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20),
+        actorLink(ev.actor),
+        div().child("changed the title"),
+        div().text_color(gh.fgSubtle).child(ev.previousTitle),
+        div().child("→"),
+        div().font_semibold().text_color(gh.fgStrong).child(ev.currentTitle),
+      ];
+    } else if (t === "locked" || t === "unlocked") {
+      iconBadge = badge(t === "locked" ? ICON.lock : ICON.unlock);
+      const reason = ev.lockReason ? ` as ${String(ev.lockReason).toLowerCase().replace(/_/g, " ")}` : "";
+      content = [
+        this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20),
+        actorLink(ev.actor),
+        div().child(t === "locked" ? `locked${reason} and limited conversation to collaborators` : "unlocked this conversation"),
+      ];
+    } else {
+      return div();
+    }
+
+    return h_flex().id(ev.id).flex_none().w_full().pl(iconColPad).pr(4).py(4).gap(10).items_center()
+      .child(iconBadge)
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap().text_size(13).text_color(gh.fgMuted)
+        .children(content)
+        .when(Boolean(ev.at), (el) => el.child(div().child(ago(ev.at)))));
+  }
+
+  renderMentionGroup(group, showAvatars, gh, mono, isPr, cx) {
+    const entries = group.entries ?? [];
+    if (!entries.length) return div();
+    const iconColPad = showAvatars ? 51 : 11;
+    const curRepo = String(this.p?.repoName || "").toLowerCase();
+    const prs = entries.filter((e) => e.kind === "pr");
+    const issues = entries.filter((e) => e.kind === "issue");
+    const commits = entries.filter((e) => e.kind === "commit");
+    const singleCommitOnly = entries.length === 1 && commits.length === 1;
+    const parts = [];
+    if (prs.length) parts.push(`${prs.length} pull request${prs.length === 1 ? "" : "s"}`);
+    if (issues.length) parts.push(`${issues.length} issue${issues.length === 1 ? "" : "s"}`);
+    if (commits.length) parts.push(`${commits.length} commit${commits.length === 1 ? "" : "s"}`);
+    const summaryText = group.willClose
+      ? `linked a pull request that will close this ${isPr ? "pull request" : "issue"}`
+      : singleCommitOnly
+        ? `added a commit that references this ${isPr ? "pull request" : "issue"}`
+        : `mentioned this in ${parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0]}`;
+    const expanded = this.expandedMentionGroups.has(group.id);
+    const mgKey = `mg:${group.id}`;
+    const toggle = (cx2) => this.toggleCollapsible(mgKey, expanded, (nextOpen) => {
+      if (nextOpen) this.expandedMentionGroups.add(group.id);
+      else this.expandedMentionGroups.delete(group.id);
+    }, cx2);
+    const ordered = [...prs, ...issues, ...commits];
+    const mgBody = this.wrapCollapsible(mgKey, expanded, () =>
+      v_flex().w_full().pl(iconColPad + 38).pr(4).pt(2).gap(6).children(ordered.map((en, idx) => {
+        if (en.kind === "commit") {
+          const cm = en.commit;
+          const expKey = `mg:${group.id}:${cm.oid}`;
+          const isBodyOpen = this.expandedCommits.has(expKey);
+          const cmBody = cm.body ? this.wrapCollapsible(`cmb:${expKey}`, isBodyOpen, () =>
+            div().w_full().pl(22)
+              .child(div().w_full().px(12).py(8).rounded(6).bg(gh.surface).border_1().border_color(gh.borderMuted)
+                .font_family(mono).text_size(12).line_height(1.45).text_color(gh.fgMuted)
+                .child(cm.body)), 64) : null;
+          return v_flex().id(`${group.id}-i${idx}`).w_full().gap(4)
+            .child(h_flex().w_full().gap(8).items_center()
+              .child(svg(ICON.commit).size(14).flex_none().text_color(gh.fgMuted))
+              .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+                .child(div().id(`${group.id}-hl-${idx}`).min_w(0).truncate()
+                  .font_family(mono).text_size(12.5).text_color(gh.fgStrong)
+                  .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
+                  .tooltip(cm.headline)
+                  .on_click(() => openUrl(cm.url))
+                  .child(cm.headline))
+                .when(Boolean(cm.body), (el) => el.child(
+                  div().id(`${group.id}-more-${idx}`).flex_none().px(5).py(0.5).rounded(4)
+                    .bg(gh.raised).border_1().border_color(gh.borderMuted)
+                    .text_size(10.5).font_semibold().text_color(gh.fgMuted)
+                    .cursor_pointer().hover((s) => s.bg(gh.hover).text_color(gh.fgStrong))
+                    .on_click((_e, cx2) => this.toggleCollapsible(`cmb:${expKey}`, isBodyOpen, (v) => {
+                      if (v) this.expandedCommits.add(expKey);
+                      else this.expandedCommits.delete(expKey);
+                    }, cx2))
+                    .child("…")
+                )))
+              .child(div().id(`${group.id}-sha-${idx}`).flex_none().font_family(mono).text_size(12).text_color(gh.fgMuted)
+                .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
+                .on_click(() => openUrl(cm.url))
+                .child(cm.shortOid)))
+            .when(Boolean(cmBody), (el) => el.child(cmBody));
+        }
+        const m = en.source;
+        const isPrRef = m.kind === "pr";
+        const icon = isPrRef
+          ? (m.state === "MERGED" ? ICON.prMerged : m.state === "CLOSED" ? ICON.prClosed : m.isDraft ? ICON.prDraft : ICON.prOpen)
+          : (m.state === "CLOSED" ? ICON.issueClosed : ICON.issueOpen);
+        const color = isPrRef
+          ? (m.state === "MERGED" ? gh.mergedIcon : m.state === "CLOSED" ? gh.closedIcon : m.isDraft ? gh.draftIcon : gh.openIcon)
+          : (m.state === "CLOSED" ? gh.mergedIcon : gh.openIcon);
+        const sameRepo = String(m.repoName || "").toLowerCase() === curRepo;
+        const refText = sameRepo ? `#${m.number}` : `${m.repoName}#${m.number}`;
+        return h_flex().id(`${group.id}-i${idx}`).w_full().gap(8).items_center()
+          .cursor_pointer()
+          .on_click(() => openGhTab(m.kind, {
+            repoName: m.repoName,
+            repo: sameRepo ? (this.p?.repo || null) : null,
+            number: m.number,
+            title: m.title,
+            url: m.url,
+          }))
+          .child(svg(icon).size(14).flex_none().text_color(color))
+          .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap()
+            .child(div().min_w(0).truncate().text_size(13).font_medium().text_color(gh.fgStrong)
+              .hover((s) => s.text_color(gh.link).underline())
+              .child(m.title))
+            .child(div().flex_none().text_size(13).text_color(gh.fgMuted).child(refText))
+            .when(m.willCloseTarget, (el) => el.child(
+              div().flex_none().px(7).py(1).rounded(12).border_1().border_color(gh.border)
+                .bg(gh.surface).text_size(11).font_medium().text_color(gh.fgMuted)
+                .child("Closes this issue")
+            )));
+      })), ordered.length * 28 + 8);
+
+    return v_flex().id(group.id).flex_none().w_full().gap(4)
+      .child(h_flex().id(`${group.id}-hdr`).w_full().pl(iconColPad).pr(4).py(4).gap(10).items_center().cursor_pointer()
+        .on_click((_e, cx2) => toggle(cx2))
+        .child(div().flex_none().size(28).rounded(14).bg(gh.raised).border_1().border_color(gh.borderMuted)
+          .flex().items_center().justify_center()
+          .child(svg(singleCommitOnly ? ICON.commit : ICON.external).size(14).text_color(gh.fgMuted)))
+        .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap().text_size(13).text_color(gh.fgMuted)
+          .child(this.renderAvatar(group.actor, group.avatarUrl, gh, 20))
+          .child(div().font_semibold().text_color(gh.fgStrong)
+            .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
+            .on_click((_e, cx2) => { cx2.stop_propagation(); openUrl(`https://github.com/${group.actor}`); })
+            .child(group.actor))
+          .child(div().child(summaryText))
+          .when(Boolean(group.at), (el) => el.child(div().child(ago(group.at)))))
+        .child(h_flex().id(`${group.id}-toggle`).flex_none().px(8).h(24).gap(5).items_center().rounded(6)
+          .bg(gh.raised).border_1().border_color(gh.border)
+          .cursor_pointer().hover((s) => s.bg(gh.hover).text_color(gh.fgStrong))
+          .text_size(11.5).font_medium().text_color(gh.fgMuted)
+          .child(div().text_size(10).child(expanded ? "▾" : "▸"))
+          .child(expanded ? "Hide" : `Show ${entries.length}`)))
+      .when(Boolean(mgBody), (el) => el.child(mgBody));
   }
 
   renderStackEvent(ev, showAvatars, gh) {
@@ -2318,32 +3767,13 @@ export default class GhView extends RichView {
     const iconColPad = showAvatars ? 51 : 11;
     const commitIconPad = showAvatars ? 57 : 17;
     const groupExpanded = this.expandedCommitGroups.has(group.id);
-    const toggleGroup = (cx2) => {
-      if (this.expandedCommitGroups.has(group.id)) this.expandedCommitGroups.delete(group.id);
-      else this.expandedCommitGroups.add(group.id);
-      cx2.notify();
-    };
-
-    return v_flex().id(group.id).flex_none().w_full()
-      // Header row aligned with vertical timeline rail (click to expand/collapse)
-      .child(h_flex().id(`${group.id}-hdr`).w_full().pl(iconColPad).pr(4).py(4).gap(10).items_center().cursor_pointer()
-        .on_click((_e, cx2) => toggleGroup(cx2))
-        .child(div().flex_none().size(28).rounded(14).bg(gh.raised).border_1().border_color(gh.borderMuted)
-          .flex().items_center().justify_center()
-          .child(svg(ICON.repoPush).size(14).text_color(gh.fgMuted)))
-        .child(h_flex().flex_1().min_w(0).gap(5).items_center().flex_wrap().text_size(13).text_color(gh.fgMuted)
-          .child(div().font_semibold().text_color(gh.fgStrong).child(primaryAuthor))
-          .when(Boolean(othersSuffix), (el) => el.child(div().child(othersSuffix)))
-          .child(div().child(`added ${countLabel}`))
-          .when(Boolean(group.at), (el) => el.child(div().child(ago(group.at)))))
-        .child(h_flex().id(`${group.id}-toggle`).flex_none().px(8).h(24).gap(5).items_center().rounded(6)
-          .bg(gh.raised).border_1().border_color(gh.border)
-          .cursor_pointer().hover((s) => s.bg(gh.hover).text_color(gh.fgStrong))
-          .text_size(11.5).font_medium().text_color(gh.fgMuted)
-          .child(div().text_size(10).child(groupExpanded ? "▾" : "▸"))
-          .child(groupExpanded ? "Hide commits" : "Show commits")))
-      // Commit rows (collapsed by default)
-      .when(groupExpanded, (el) => el.children(commits.map((cm, ci) => {
+    const cgKey = `cg:${group.id}`;
+    const toggleGroup = (cx2) => this.toggleCollapsible(cgKey, groupExpanded, (nextOpen) => {
+      if (nextOpen) this.expandedCommitGroups.add(group.id);
+      else this.expandedCommitGroups.delete(group.id);
+    }, cx2);
+    const cgBody = this.wrapCollapsible(cgKey, groupExpanded, () =>
+      v_flex().w_full().children(commits.map((cm, ci) => {
         const copyId = `cm-cp-${cm.oid}`;
         const isCopied = this.copiedKey === copyId;
         const isExpanded = this.expandedCommits.has(cm.oid);
@@ -2393,7 +3823,28 @@ export default class GhView extends RichView {
                 .font_family(mono).text_size(12).line_height(1.45).text_color(gh.fgMuted)
                 .child(cm.body))
           ));
-      })));
+      })), commits.length * 34);
+
+    return v_flex().id(group.id).flex_none().w_full()
+      // Header row aligned with vertical timeline rail (click to expand/collapse)
+      .child(h_flex().id(`${group.id}-hdr`).w_full().pl(iconColPad).pr(4).py(4).gap(10).items_center().cursor_pointer()
+        .on_click((_e, cx2) => toggleGroup(cx2))
+        .child(div().flex_none().size(28).rounded(14).bg(gh.raised).border_1().border_color(gh.borderMuted)
+          .flex().items_center().justify_center()
+          .child(svg(ICON.repoPush).size(14).text_color(gh.fgMuted)))
+        .child(h_flex().flex_1().min_w(0).gap(5).items_center().flex_wrap().text_size(13).text_color(gh.fgMuted)
+          .child(div().font_semibold().text_color(gh.fgStrong).child(primaryAuthor))
+          .when(Boolean(othersSuffix), (el) => el.child(div().child(othersSuffix)))
+          .child(div().child(`added ${countLabel}`))
+          .when(Boolean(group.at), (el) => el.child(div().child(ago(group.at)))))
+        .child(h_flex().id(`${group.id}-toggle`).flex_none().px(8).h(24).gap(5).items_center().rounded(6)
+          .bg(gh.raised).border_1().border_color(gh.border)
+          .cursor_pointer().hover((s) => s.bg(gh.hover).text_color(gh.fgStrong))
+          .text_size(11.5).font_medium().text_color(gh.fgMuted)
+          .child(div().text_size(10).child(groupExpanded ? "▾" : "▸"))
+          .child(groupExpanded ? "Hide commits" : "Show commits")))
+      // Commit rows (collapsed by default, smooth slide animation)
+      .when(Boolean(cgBody), (el) => el.child(cgBody));
   }
 
   renderCommitsTab(gh, cx) {
@@ -2576,11 +4027,26 @@ export default class GhView extends RichView {
         : pendingChecks.length
           ? `${pendingChecks.length} pending, ${checks.length - failedChecks.length - pendingChecks.length} successful`
           : `${checks.length} successful check${checks.length === 1 ? "" : "s"}`;
+      const checksBody = this.wrapCollapsible("checks", this.showChecks, () =>
+        v_flex().w_full().border_t(1).border_color(gh.borderSubtle).bg(gh.surface).children(
+          checks.map((c, ci) => {
+            const res = (c.conclusion || c.state || "").toUpperCase();
+            const bad = ["FAILURE", "CANCELLED", "TIMED_OUT", "ERROR"].includes(res);
+            const pend = (c.__typename === "CheckRun" && (c.status || "").toUpperCase() !== "COMPLETED") || res === "PENDING";
+            const url = c.detailsUrl || c.targetUrl;
+            return h_flex().id(`chk-${ci}`).px(16).py(8).gap(10).items_center().text_size(12.5)
+              .when(ci > 0, (x) => x.border_t(1).border_color(gh.borderSubtle))
+              .when(Boolean(url), (u) => u.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => openUrl(url)))
+              .child(div().w(14).font_bold().text_color(bad ? gh.delFg : pend ? gh.warnFg : gh.addFg).child(bad ? "✗" : pend ? "●" : "✓"))
+              .child(div().flex_1().min_w(0).truncate().text_color(gh.fgStrong).child(c.name || c.context || "check"))
+              .child(div().text_size(11.5).text_color(gh.fgMuted).child((c.conclusion || c.status || c.state || "").toLowerCase()));
+          })
+        ), checks.length * 36);
       rows.push(
         v_flex().id("ghv-mb-checks").w_full()
           .child(h_flex().id("ghv-checks-toggle").w_full().px(16).py(12).gap(12).items_center()
             .cursor_pointer().hover((s) => s.bg(gh.surface))
-            .on_click((_e, cx2) => { this.showChecks = !this.showChecks; cx2.notify(); })
+            .on_click((_e, cx2) => this.toggleCollapsible("checks", this.showChecks, (v) => { this.showChecks = v; }, cx2))
             .child(failedChecks.length
               ? statusBadge(gh.closedBg, ICON.x, "#ffffff")
               : pendingChecks.length
@@ -2593,22 +4059,7 @@ export default class GhView extends RichView {
               .child(div().text_size(12.5).text_color(gh.fgMuted).child(chkSub)))
             .child(div().flex_none().text_size(12).font_medium().text_color(gh.link)
               .child(this.showChecks ? "Hide all checks" : "Show all checks")))
-          .when(this.showChecks, (list) => list.child(
-            v_flex().w_full().border_t(1).border_color(gh.borderSubtle).bg(gh.surface).children(
-              checks.map((c, ci) => {
-                const res = (c.conclusion || c.state || "").toUpperCase();
-                const bad = ["FAILURE", "CANCELLED", "TIMED_OUT", "ERROR"].includes(res);
-                const pend = (c.__typename === "CheckRun" && (c.status || "").toUpperCase() !== "COMPLETED") || res === "PENDING";
-                const url = c.detailsUrl || c.targetUrl;
-                return h_flex().id(`chk-${ci}`).px(16).py(8).gap(10).items_center().text_size(12.5)
-                  .when(ci > 0, (x) => x.border_t(1).border_color(gh.borderSubtle))
-                  .when(Boolean(url), (u) => u.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => openUrl(url)))
-                  .child(div().w(14).font_bold().text_color(bad ? gh.delFg : pend ? gh.warnFg : gh.addFg).child(bad ? "✗" : pend ? "●" : "✓"))
-                  .child(div().flex_1().min_w(0).truncate().text_color(gh.fgStrong).child(c.name || c.context || "check"))
-                  .child(div().text_size(11.5).text_color(gh.fgMuted).child((c.conclusion || c.status || c.state || "").toLowerCase()));
-              })
-            )
-          ))
+          .when(Boolean(checksBody), (el) => el.child(checksBody))
       );
     }
 
@@ -2779,11 +4230,62 @@ export default class GhView extends RichView {
                   : `${downstackOpen.length} pull request${downstackOpen.length === 1 ? "" : "s"} up to #${currentNum} can be merged as a stack.`,
               };
 
+      const stackBody = this.wrapCollapsible("stack", this.stackExpanded, () =>
+        v_flex().w_full().px(16).pb(14).gap(8)
+          .when(Boolean(stack.number), (lbl) => lbl.child(
+            div().id("ghv-mb-stack-link").text_size(12).font_medium().text_color(gh.fgMuted).underline()
+              .when(Boolean(stackUrl), (u) => u.cursor_pointer().hover((s) => s.text_color(gh.link))
+                .on_click(() => openUrl(stackUrl)))
+              .child(`Stack #${stack.number}`)
+          ))
+          .child(v_flex().w_full().rounded(6).border_1().border_color(gh.borderMuted).bg(gh.canvas).overflow_hidden()
+            .children(orderedStack.map(({ entry, vis }) => {
+              const isCur = entry.number === currentNum;
+              const inMergeRange = entry.position <= stack.position && entry.state === "OPEN";
+              return h_flex().id(`ghv-st-${entry.number}`).w_full().items_stretch()
+                .border_l(3).border_color(isCur ? gh.accent : "#00000000")
+                .when(isCur, (el) => el.bg(gh.surface))
+                .when(!isCur, (el) => el.cursor_pointer().hover((s) => s.bg(gh.hover))
+                  .on_click(() => openGhTab("pr", {
+                    repoName,
+                    repo: this.p?.repo || null,
+                    number: entry.number,
+                    title: entry.title,
+                    url: entry.url,
+                  })))
+                .child(v_flex().flex_none().w(34).pt(10).items_center()
+                  .child(svg(vis.icon).size(15).flex_none().text_color(vis.iconColor))
+                  .child(div().flex_1().w(1.5).mt(4).bg(gh.borderMuted)))
+                .child(v_flex().flex_1().min_w(0).py(9).pr(10).gap(2)
+                  .child(div().truncate().text_size(13)
+                    .when(isCur, (t) => t.font_semibold().text_color(gh.fgStrong))
+                    .when(!isCur, (t) => t.font_medium().text_color(inMergeRange ? gh.fgStrong : gh.fg))
+                    .child(entry.title))
+                  .child(h_flex().gap(5).items_center().text_size(11.5).text_color(gh.fgMuted)
+                    .child(div().flex_none().child(`#${entry.number}`))
+                    .when(Boolean(entry.headRefName), (b) => b
+                      .child(div().flex_none().child("·"))
+                      .child(div().min_w(0).truncate().font_family(mono).text_size(11).child(entry.headRefName)))))
+                .when(Boolean(vis.pill), (el) => el.child(
+                  h_flex().flex_none().pr(12).items_center()
+                    .child(div().px(8).py(2).rounded(6).border_1()
+                      .bg(vis.pill.bg).border_color(vis.pill.border)
+                      .text_size(11).font_medium().text_color(vis.pill.fg)
+                      .child(vis.pill.label))
+                ));
+            }))
+            .child(h_flex().id("ghv-st-base").w_full().pl(3).py(8).items_center()
+              .child(div().flex_none().w(34).flex().items_center().justify_center()
+                .child(div().size(8).rounded(4).border_1().border_color(gh.fgMuted)))
+              .child(div().px(6).py(1).rounded(5).bg(gh.raised).border_1().border_color(gh.borderMuted)
+                .font_family(mono).text_size(11.5).text_color(gh.fgMuted)
+                .child(stack.baseRefName || baseRef)))), orderedStack.length * 52 + 64);
+
       rows.push(
         v_flex().id("ghv-mb-stack").w_full()
           .child(h_flex().id("ghv-mb-stack-toggle").w_full().px(16).py(12).gap(12).items_center()
             .cursor_pointer().hover((s) => s.bg(gh.surface))
-            .on_click((_e, cx2) => { this.stackExpanded = !this.stackExpanded; cx2.notify(); })
+            .on_click((_e, cx2) => this.toggleCollapsible("stack", this.stackExpanded, (v) => { this.stackExpanded = v; }, cx2))
             .child(stHeader.badge)
             .child(v_flex().flex_1().min_w(0).gap(2)
               .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child(stHeader.title))
@@ -2799,61 +4301,7 @@ export default class GhView extends RichView {
             ))
             .child(div().flex_none().size(24).rounded(4).flex().items_center().justify_center()
               .child(svg(this.stackExpanded ? ICON.chevronDown : ICON.chevronUp).size(14).text_color(gh.fgMuted))))
-          .when(this.stackExpanded, (body) => body.child(
-            v_flex().w_full().px(16).pb(14).gap(8)
-              .when(Boolean(stack.number), (lbl) => lbl.child(
-                div().id("ghv-mb-stack-link").text_size(12).font_medium().text_color(gh.fgMuted).underline()
-                  .when(Boolean(stackUrl), (u) => u.cursor_pointer().hover((s) => s.text_color(gh.link))
-                    .on_click(() => openUrl(stackUrl)))
-                  .child(`Stack #${stack.number}`)
-              ))
-              .child(v_flex().w_full().rounded(6).border_1().border_color(gh.borderMuted).bg(gh.canvas).overflow_hidden()
-                .children(orderedStack.map(({ entry, vis }) => {
-                  const isCur = entry.number === currentNum;
-                  const inMergeRange = entry.position <= stack.position && entry.state === "OPEN";
-                  return h_flex().id(`ghv-st-${entry.number}`).w_full().items_stretch()
-                    .border_l(3).border_color(isCur ? gh.accent : "#00000000")
-                    .when(isCur, (el) => el.bg(gh.surface))
-                    .when(!isCur, (el) => el.cursor_pointer().hover((s) => s.bg(gh.hover))
-                      .on_click(() => openGhTab("pr", {
-                        repoName,
-                        repo: this.p?.repo || null,
-                        number: entry.number,
-                        title: entry.title,
-                        url: entry.url,
-                      })))
-                    // Vertical stack rail (icon + connector line to lower PR / base branch)
-                    .child(v_flex().flex_none().w(34).pt(10).items_center()
-                      .child(svg(vis.icon).size(15).flex_none().text_color(vis.iconColor))
-                      .child(div().flex_1().w(1.5).mt(4).bg(gh.borderMuted)))
-                    // PR title + #number · head branch
-                    .child(v_flex().flex_1().min_w(0).py(9).pr(10).gap(2)
-                      .child(div().truncate().text_size(13)
-                        .when(isCur, (t) => t.font_semibold().text_color(gh.fgStrong))
-                        .when(!isCur, (t) => t.font_medium().text_color(inMergeRange ? gh.fgStrong : gh.fg))
-                        .child(entry.title))
-                      .child(h_flex().gap(5).items_center().text_size(11.5).text_color(gh.fgMuted)
-                        .child(div().flex_none().child(`#${entry.number}`))
-                        .when(Boolean(entry.headRefName), (b) => b
-                          .child(div().flex_none().child("·"))
-                          .child(div().min_w(0).truncate().font_family(mono).text_size(11).child(entry.headRefName)))))
-                    // Status pill on the right
-                    .when(Boolean(vis.pill), (el) => el.child(
-                      h_flex().flex_none().pr(12).items_center()
-                        .child(div().px(8).py(2).rounded(6).border_1()
-                          .bg(vis.pill.bg).border_color(vis.pill.border)
-                          .text_size(11).font_medium().text_color(vis.pill.fg)
-                          .child(vis.pill.label))
-                    ));
-                }))
-                // Base branch row at bottom of stack (○ main)
-                .child(h_flex().id("ghv-st-base").w_full().pl(3).py(8).items_center()
-                  .child(div().flex_none().w(34).flex().items_center().justify_center()
-                    .child(div().size(8).rounded(4).border_1().border_color(gh.fgMuted)))
-                  .child(div().px(6).py(1).rounded(5).bg(gh.raised).border_1().border_color(gh.borderMuted)
-                    .font_family(mono).text_size(11.5).text_color(gh.fgMuted)
-                    .child(stack.baseRefName || baseRef))))
-          ))
+          .when(Boolean(stackBody), (el) => el.child(stackBody))
       );
     }
 
@@ -3101,6 +4549,31 @@ export default class GhView extends RichView {
                 closedCount: Number(m.closedIssueCount || 0),
               })),
               projects,
+              issueTypes: (r.issueTypes?.nodes ?? [])
+                .filter((t) => t?.id && t?.name && t.isEnabled !== false)
+                .map((t) => ({
+                  id: t.id,
+                  name: t.name,
+                  color: String(t.color || "GRAY").toUpperCase(),
+                  description: t.description || "",
+                })),
+              issueFields: (r.owner?.issueFields?.nodes ?? [])
+                .map((f) => {
+                  if (!f?.id || !f?.name) return null;
+                  if (f.__typename === "IssueFieldSingleSelect") {
+                    return {
+                      id: f.id,
+                      name: f.name,
+                      kind: "single_select",
+                      options: (f.options ?? []).map((o) => ({ id: o.id, name: o.name, color: String(o.color || "GRAY").toUpperCase() })),
+                    };
+                  }
+                  if (f.__typename === "IssueFieldDate") return { id: f.id, name: f.name, kind: "date" };
+                  if (f.__typename === "IssueFieldNumber") return { id: f.id, name: f.name, kind: "number" };
+                  if (f.__typename === "IssueFieldText") return { id: f.id, name: f.name, kind: "text" };
+                  return null;
+                })
+                .filter(Boolean),
               issues: (r.issues?.nodes ?? []).filter((i) => i?.id && i?.number).map((i) => ({
                 id: i.id,
                 number: i.number,
@@ -3133,22 +4606,371 @@ export default class GhView extends RichView {
     });
   }
 
-  openSidebarPicker(kind, cx) {
-    if (kind !== "lock") this.ensureRepoOptions(cx);
+  openSidebarPicker(kind, cx, extraProps = {}) {
+    if (kind !== "lock" && kind !== "projectField" && kind !== "subIssueMenu") this.ensureRepoOptions(cx);
     const isPr = this.p?.kind === "pr" || Boolean(this.issue?.pull_request);
     const locked = Boolean(this.sidebar?.locked ?? this.issue?.locked);
+    const isScalarField = (kind === "issueField" || kind === "projectField") && extraProps?.field?.kind !== "single_select";
+    const width = kind === "subIssueMenu" ? 230 : kind === "createSubIssue" ? 390 : kind === "lock" ? 290 : 304;
+    const height = kind === "subIssueMenu" ? 78
+      : kind === "createSubIssue" ? 266
+      : kind === "lock" ? (locked ? 136 : 210)
+      : isScalarField ? 154
+      : 352;
     openOverlay({
       mod: "github-view",
       kind: "popup",
       at: "pointer",
-      width: kind === "lock" ? 290 : 304,
-      height: kind === "lock" ? (locked ? 136 : 210) : 352,
+      width,
+      height,
       props: {
         role: "sidebar-picker",
         viewId: this.viewId,
         kind,
         isPr,
+        ...extraProps,
       },
+    });
+  }
+
+  createSubIssue(title, body, issueTypeId, cx) {
+    const parentId = this.sidebar?.nodeId;
+    const repoId = this.repoId;
+    const cleanTitle = String(title || "").trim();
+    if (!parentId || !repoId || !cleanTitle || this.pickerBusy.has("subcreate")) return;
+    this.pickerBusy.add("subcreate");
+    this.bumpSidebarTick(cx);
+    const seq = this.seq;
+    const input = { repositoryId: repoId, title: cleanTitle, parentIssueId: parentId };
+    if (String(body || "").trim()) input.body = String(body).trim();
+    if (issueTypeId) input.issueTypeId = issueTypeId;
+    const payload = JSON.stringify({ query: CREATE_SUB_ISSUE_MUTATION, variables: { input } });
+    cx.spawn(async (cx) => {
+      const res = await exec("sh", ["-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", payload], { cwd: "/tmp", timeout: 20_000 })
+        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete("subcreate");
+      let parsed = null;
+      try { parsed = JSON.parse(res?.stdout || "null"); } catch {}
+      const gqlErr = parsed?.errors?.[0]?.message || "";
+      const created = parsed?.data?.createIssue?.issue;
+      if (!res || res.code !== 0 || gqlErr || !created?.number) {
+        this.flashSidebarError(`Couldn't create sub-issue: ${gqlErr || res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      this.subIssues = [
+        ...(this.subIssues ?? []),
+        {
+          id: created.id || "",
+          number: Number(created.number),
+          title: created.title || cleanTitle,
+          state: String(created.state || "OPEN").toUpperCase(),
+          url: created.url || "",
+          repoName: created.repository?.nameWithOwner || this.p?.repoName || "",
+          issueType: created.issueType?.name ? { name: created.issueType.name, color: String(created.issueType.color || "GRAY").toUpperCase() } : null,
+          assignees: [],
+        },
+      ];
+      this.subIssuesSummary = {
+        total: this.subIssues.length,
+        completed: this.subIssues.filter((s) => s.state === "CLOSED").length,
+        percentCompleted: 0,
+      };
+      this.subIssuesExpanded = true;
+      setShared("hub.github.request", Date.now());
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  addExistingSubIssue(target, cx) {
+    const parentId = this.sidebar?.nodeId;
+    if (!parentId || !target?.id) return;
+    const busyKey = `subadd:${target.id}`;
+    if (this.pickerBusy.has(busyKey)) return;
+    if ((this.subIssues ?? []).some((s) => s.id === target.id || (s.number === target.number && s.repoName === target.repoName))) return;
+    const prev = [...(this.subIssues ?? [])];
+    this.subIssues = [
+      ...prev,
+      {
+        id: target.id,
+        number: Number(target.number),
+        title: target.title || `#${target.number}`,
+        state: String(target.state || "OPEN").toUpperCase(),
+        url: target.url || "",
+        repoName: target.repoName || this.p?.repoName || "",
+        issueType: null,
+        assignees: [],
+      },
+    ];
+    this.subIssuesSummary = {
+      total: this.subIssues.length,
+      completed: this.subIssues.filter((s) => s.state === "CLOSED").length,
+      percentCompleted: 0,
+    };
+    this.subIssuesExpanded = true;
+    this.pickerBusy.add(busyKey);
+    this.bumpSidebarTick(cx);
+    const seq = this.seq;
+    const payload = JSON.stringify({
+      query: ADD_SUB_ISSUE_MUTATION,
+      variables: { issueId: parentId, subIssueId: target.id },
+    });
+    cx.spawn(async (cx) => {
+      const res = await exec("sh", ["-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", payload], { cwd: "/tmp", timeout: 15_000 })
+        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
+      let parsed = null;
+      try { parsed = JSON.parse(res?.stdout || "null"); } catch {}
+      const gqlErr = parsed?.errors?.[0]?.message || "";
+      if (!res || res.code !== 0 || gqlErr) {
+        this.subIssues = prev;
+        this.subIssuesSummary = { total: prev.length, completed: prev.filter((s) => s.state === "CLOSED").length, percentCompleted: 0 };
+        this.flashSidebarError(`Couldn't link sub-issue #${target.number}: ${gqlErr || res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      const sub = parsed?.data?.addSubIssue?.subIssue;
+      if (sub?.issueType?.name) {
+        this.subIssues = this.subIssues.map((s) => s.id === target.id ? { ...s, issueType: { name: sub.issueType.name, color: String(sub.issueType.color || "GRAY").toUpperCase() } } : s);
+      }
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  removeSubIssue(sub, cx) {
+    const parentId = this.sidebar?.nodeId;
+    if (!parentId || !sub?.id) return;
+    const busyKey = `subrm:${sub.id}`;
+    if (this.pickerBusy.has(busyKey)) return;
+    const prev = [...(this.subIssues ?? [])];
+    this.subIssues = prev.filter((s) => s.id !== sub.id);
+    this.subIssuesSummary = {
+      total: this.subIssues.length,
+      completed: this.subIssues.filter((s) => s.state === "CLOSED").length,
+      percentCompleted: 0,
+    };
+    this.pickerBusy.add(busyKey);
+    this.bumpSidebarTick(cx);
+    const seq = this.seq;
+    const payload = JSON.stringify({
+      query: REMOVE_SUB_ISSUE_MUTATION,
+      variables: { issueId: parentId, subIssueId: sub.id },
+    });
+    cx.spawn(async (cx) => {
+      const res = await exec("sh", ["-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", payload], { cwd: "/tmp", timeout: 15_000 })
+        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
+      let gqlErr = "";
+      try { gqlErr = JSON.parse(res?.stdout || "{}")?.errors?.[0]?.message || ""; } catch {}
+      if (!res || res.code !== 0 || gqlErr) {
+        this.subIssues = prev;
+        this.subIssuesSummary = { total: prev.length, completed: prev.filter((s) => s.state === "CLOSED").length, percentCompleted: 0 };
+        this.flashSidebarError(`Couldn't remove sub-issue #${sub.number}: ${gqlErr || res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  setIssueType(typeObj, cx) {
+    const sb = this.sidebar;
+    if (!sb?.nodeId) return;
+    const busyKey = "issueType";
+    if (this.pickerBusy.has(busyKey)) return;
+    const prev = sb.issueType;
+    const clearing = !typeObj || (prev && prev.id === typeObj.id);
+    sb.issueType = clearing ? null : typeObj;
+    this.pickerBusy.add(busyKey);
+    this.bumpSidebarTick(cx);
+    const seq = this.seq;
+    const payload = JSON.stringify({
+      query: UPDATE_ISSUE_TYPE_MUTATION,
+      variables: { issueId: sb.nodeId, issueTypeId: clearing ? null : typeObj.id },
+    });
+    cx.spawn(async (cx) => {
+      const res = await exec("sh", ["-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", payload], { cwd: "/tmp", timeout: 15_000 })
+        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
+      let gqlErr = "";
+      try { gqlErr = JSON.parse(res?.stdout || "{}")?.errors?.[0]?.message || ""; } catch {}
+      if (!res || res.code !== 0 || gqlErr) {
+        sb.issueType = prev;
+        this.flashSidebarError(`Couldn't update issue type: ${gqlErr || res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  setIssueField(fieldDef, nextVal, cx) {
+    const sb = this.sidebar;
+    if (!sb?.nodeId || !fieldDef?.id) return;
+    const busyKey = `ifld:${fieldDef.id}`;
+    if (this.pickerBusy.has(busyKey)) return;
+    const prevFields = [...(sb.issueFields ?? [])];
+    const clearing = nextVal == null || nextVal === "";
+    const inputObj = { fieldId: fieldDef.id };
+    let nextEntry = null;
+    if (clearing) {
+      inputObj.delete = true;
+    } else if (fieldDef.kind === "single_select") {
+      inputObj.singleSelectOptionId = nextVal.id;
+      nextEntry = {
+        id: fieldDef.id,
+        name: fieldDef.name,
+        kind: "single_select",
+        optionId: nextVal.id,
+        value: nextVal.name,
+        rawValue: nextVal.name,
+        color: nextVal.color || "GRAY",
+        options: fieldDef.options ?? [],
+      };
+    } else if (fieldDef.kind === "date") {
+      const raw = String(nextVal).trim();
+      inputObj.dateValue = raw;
+      nextEntry = { id: fieldDef.id, name: fieldDef.name, kind: "date", value: formatIsoDate(raw), rawValue: raw };
+    } else if (fieldDef.kind === "number") {
+      const num = Number(nextVal);
+      if (!Number.isFinite(num)) return;
+      inputObj.numberValue = num;
+      nextEntry = { id: fieldDef.id, name: fieldDef.name, kind: "number", value: String(num), rawValue: String(num) };
+    } else {
+      const txt = String(nextVal);
+      inputObj.textValue = txt;
+      nextEntry = { id: fieldDef.id, name: fieldDef.name, kind: "text", value: txt, rawValue: txt };
+    }
+
+    const without = prevFields.filter((f) => f.id !== fieldDef.id);
+    sb.issueFields = nextEntry
+      ? [...without, nextEntry].sort((a, b) => {
+          const rank = (k) => (k === "single_select" ? 0 : k === "date" ? 1 : 2);
+          return rank(a.kind) - rank(b.kind);
+        })
+      : without;
+    this.pickerBusy.add(busyKey);
+    this.bumpSidebarTick(cx);
+    const seq = this.seq;
+    const payload = JSON.stringify({
+      query: SET_ISSUE_FIELD_VALUE_MUTATION,
+      variables: { issueId: sb.nodeId, issueFields: [inputObj] },
+    });
+    cx.spawn(async (cx) => {
+      const res = await exec("sh", ["-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", payload], { cwd: "/tmp", timeout: 15_000 })
+        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
+      let gqlErr = "";
+      try { gqlErr = JSON.parse(res?.stdout || "{}")?.errors?.[0]?.message || ""; } catch {}
+      if (!res || res.code !== 0 || gqlErr) {
+        sb.issueFields = prevFields;
+        this.flashSidebarError(`Couldn't update ${fieldDef.name}: ${gqlErr || res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  setProjectField(projectItem, fieldDef, nextVal, cx) {
+    const sb = this.sidebar;
+    if (!sb?.projects || !projectItem?.id || !projectItem?.projectId || !fieldDef?.id) return;
+    const busyKey = `pfld:${projectItem.id}:${fieldDef.id}`;
+    if (this.pickerBusy.has(busyKey)) return;
+    const targetProj = sb.projects.find((p) => p.id === projectItem.id);
+    if (!targetProj) return;
+    const isStatus = targetProj.statusField?.id === fieldDef.id;
+    const targetFld = isStatus
+      ? targetProj.statusField
+      : (targetProj.extraFields ?? []).find((f) => f.id === fieldDef.id);
+    if (!targetFld) return;
+
+    const prevSnap = { value: targetFld.value, rawValue: targetFld.rawValue, color: targetFld.color, optionId: targetFld.optionId };
+    let clearing = nextVal == null || nextVal === "";
+    let gqlValue = null;
+
+    if (targetFld.kind === "single_select") {
+      if (!clearing && targetFld.optionId && targetFld.optionId === nextVal.id) clearing = true;
+      targetFld.value = clearing ? "" : nextVal.name;
+      targetFld.rawValue = clearing ? "" : nextVal.name;
+      targetFld.color = clearing ? "GRAY" : (nextVal.color || "GRAY");
+      targetFld.optionId = clearing ? "" : nextVal.id;
+      if (!clearing) gqlValue = { singleSelectOptionId: nextVal.id };
+    } else if (targetFld.kind === "number") {
+      if (!clearing) {
+        const num = Number(nextVal);
+        if (!Number.isFinite(num)) return;
+        targetFld.value = String(num);
+        targetFld.rawValue = String(num);
+        gqlValue = { number: num };
+      } else {
+        targetFld.value = "";
+        targetFld.rawValue = "";
+      }
+    } else if (targetFld.kind === "date") {
+      if (!clearing) {
+        const raw = String(nextVal).trim();
+        targetFld.value = formatIsoDate(raw);
+        targetFld.rawValue = raw;
+        gqlValue = { date: raw };
+      } else {
+        targetFld.value = "";
+        targetFld.rawValue = "";
+      }
+    } else {
+      if (!clearing) {
+        const txt = String(nextVal);
+        targetFld.value = txt;
+        targetFld.rawValue = txt;
+        gqlValue = { text: txt };
+      } else {
+        targetFld.value = "";
+        targetFld.rawValue = "";
+      }
+    }
+    if (isStatus) targetProj.status = targetFld.value;
+    this.pickerBusy.add(busyKey);
+    this.bumpSidebarTick(cx);
+    const seq = this.seq;
+    const payload = JSON.stringify(
+      clearing
+        ? {
+            query: CLEAR_PROJECT_FIELD_MUTATION,
+            variables: { projectId: projectItem.projectId, itemId: projectItem.id, fieldId: fieldDef.id },
+          }
+        : {
+            query: UPDATE_PROJECT_FIELD_MUTATION,
+            variables: {
+              projectId: projectItem.projectId,
+              itemId: projectItem.id,
+              fieldId: fieldDef.id,
+              value: gqlValue,
+            },
+          }
+    );
+    cx.spawn(async (cx) => {
+      const res = await exec("sh", ["-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", payload], { cwd: "/tmp", timeout: 15_000 })
+        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
+      let gqlErr = "";
+      try { gqlErr = JSON.parse(res?.stdout || "{}")?.errors?.[0]?.message || ""; } catch {}
+      if (!res || res.code !== 0 || gqlErr) {
+        targetFld.value = prevSnap.value;
+        targetFld.rawValue = prevSnap.rawValue;
+        targetFld.color = prevSnap.color;
+        targetFld.optionId = prevSnap.optionId;
+        if (isStatus) targetProj.status = prevSnap.value;
+        this.flashSidebarError(`Couldn't update ${fieldDef.name}: ${gqlErr || res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      this.bumpSidebarTick(cx);
     });
   }
 
@@ -3728,6 +5550,358 @@ export default class GhView extends RichView {
       return pickerFrame(isPr ? "Link an issue" : "Link a pull request", rows, q ? "No matches" : (isPr ? "No open issues" : "No open pull requests"));
     }
 
+    if (kind === "issueType") {
+      const curId = sb?.issueType?.id || "";
+      const list = (opts?.issueTypes ?? []).filter((t) => !q || t.name.toLowerCase().includes(q) || (t.description || "").toLowerCase().includes(q));
+      const busy = host.pickerBusy.has("issueType");
+      const rows = list.map((it, idx) => {
+        const selected = it.id === curId;
+        const hex = ghNamedHex(it.color, gh.isLight);
+        return h_flex().id(`ghsb-pktype-${idx}`).flex_none().w_full().px(12).py(7).gap(8).items_start()
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .when(busy, (el) => el.opacity(0.55))
+          .on_click(() => {
+            host.enqueueSidebarAction((hCx) => host.setIssueType(it, hCx));
+            closeMe();
+          })
+          .child(div().flex_none().w(14).pt(2).when(selected, (c) => c.child(svg(ICON.check).size(12).text_color(gh.fgStrong))))
+          .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(div().self_start().px(8).py(1).rounded(12).border_1()
+              .bg(hex ? `${hex}22` : gh.raised).border_color(hex ? `${hex}88` : gh.border)
+              .text_size(11.5).font_semibold().text_color(hex ?? gh.fg)
+              .child(it.name))
+            .when(Boolean(it.description), (d) => d.child(div().truncate().text_size(11).text_color(gh.fgMuted).child(it.description))));
+      });
+      if (curId && !q) {
+        rows.unshift(
+          h_flex().id("ghsb-pktype-clear").flex_none().w_full().px(12).py(7).gap(8).items_center()
+            .border_b(1).border_color(gh.borderSubtle).cursor_pointer().hover((s) => s.bg(gh.hover))
+            .on_click(() => {
+              host.enqueueSidebarAction((hCx) => host.setIssueType(null, hCx));
+              closeMe();
+            })
+            .child(svg(ICON.x).size(12).text_color(gh.fgMuted))
+            .child(div().text_size(12).text_color(gh.fgMuted).child("Clear type"))
+        );
+      }
+      return pickerFrame("Change type", rows, q ? "No matching types" : "No issue types available");
+    }
+
+    if (kind === "fields") {
+      const curMap = new Map((sb?.issueFields ?? []).map((f) => [f.id, f]));
+      const defs = (opts?.issueFields ?? []).length ? opts.issueFields : (sb?.issueFields ?? []);
+      const list = defs.filter((f) => !q || f.name.toLowerCase().includes(q));
+      const rows = list.map((f, idx) => {
+        const cur = curMap.get(f.id) ?? null;
+        const merged = cur ? { ...f, ...cur, options: f.options ?? cur.options } : f;
+        const hex = cur?.kind === "single_select" ? ghNamedHex(cur.color, gh.isLight) : null;
+        return h_flex().id(`ghsb-pkf-${idx}`).flex_none().w_full().px(12).py(8).gap(8).items_center()
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .on_click(() => {
+            closeMe();
+            host.enqueueSidebarAction((hCx) => host.openSidebarPicker("issueField", hCx, { field: merged }));
+          })
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(gh.fgStrong).child(f.name))
+          .when(Boolean(cur?.value) && cur.kind === "single_select", (el) => el.child(
+            div().flex_none().px(7).py(1).rounded(12).border_1()
+              .bg(hex ? `${hex}22` : gh.raised).border_color(hex ? `${hex}88` : gh.border)
+              .text_size(11).font_medium().text_color(hex ?? gh.fg).child(cur.value)
+          ))
+          .when(Boolean(cur?.value) && cur.kind !== "single_select", (el) => el.child(
+            div().flex_none().text_size(11.5).text_color(gh.fgMuted).child(cur.value)
+          ))
+          .when(!cur?.value, (el) => el.child(
+            div().flex_none().text_size(11).text_color(gh.fgSubtle).child("Unset")
+          ));
+      });
+      return pickerFrame("Edit fields", rows, q ? "No matching fields" : "No issue fields configured");
+    }
+
+    if (kind === "issueField") {
+      const fProp = this.p?.field;
+      const liveDef = (opts?.issueFields ?? []).find((x) => x.id === fProp?.id) ?? fProp;
+      const liveVal = (sb?.issueFields ?? []).find((x) => x.id === fProp?.id) ?? null;
+      const field = liveDef ? { ...liveDef, ...(liveVal ?? {}), options: liveDef.options ?? liveVal?.options ?? fProp?.options ?? [] } : null;
+      if (!field) return div();
+      const busy = host.pickerBusy.has(`ifld:${field.id}`);
+
+      if (field.kind === "single_select") {
+        const curOptId = liveVal?.optionId || "";
+        const list = (field.options ?? []).filter((o) => !q || o.name.toLowerCase().includes(q));
+        const rows = list.map((o, idx) => {
+          const selected = o.id === curOptId;
+          const hex = ghNamedHex(o.color, gh.isLight);
+          return h_flex().id(`ghsb-pkfo-${idx}`).flex_none().w_full().px(12).py(7).gap(8).items_center()
+            .cursor_pointer().hover((s) => s.bg(gh.hover))
+            .when(busy, (el) => el.opacity(0.55))
+            .on_click(() => {
+              host.enqueueSidebarAction((hCx) => host.setIssueField(field, selected ? null : o, hCx));
+              closeMe();
+            })
+            .child(div().flex_none().w(14).when(selected, (c) => c.child(svg(ICON.check).size(12).text_color(gh.fgStrong))))
+            .child(div().px(8).py(1).rounded(12).border_1()
+              .bg(hex ? `${hex}22` : gh.raised).border_color(hex ? `${hex}88` : gh.border)
+              .text_size(11.5).font_semibold().text_color(hex ?? gh.fg)
+              .child(o.name));
+        });
+        if (curOptId && !q) {
+          rows.unshift(
+            h_flex().id("ghsb-pkfo-clear").flex_none().w_full().px(12).py(7).gap(8).items_center()
+              .border_b(1).border_color(gh.borderSubtle).cursor_pointer().hover((s) => s.bg(gh.hover))
+              .on_click(() => {
+                host.enqueueSidebarAction((hCx) => host.setIssueField(field, null, hCx));
+                closeMe();
+              })
+              .child(svg(ICON.x).size(12).text_color(gh.fgMuted))
+              .child(div().text_size(12).text_color(gh.fgMuted).child(`Clear ${field.name}`))
+          );
+        }
+        return pickerFrame(`Set ${field.name}`, rows, "No options");
+      }
+
+      // Scalar field editor (date / number / text)
+      const saveScalar = () => {
+        const val = String(this.pickerQuery || "").trim();
+        host.enqueueSidebarAction((hCx) => host.setIssueField(field, val || null, hCx));
+        closeMe();
+      };
+      return v_flex().id("ghsb-pop-scalar").size_full().bg(gh.surface).text_color(gh.fg)
+        .track_focus(this.handle)
+        .on_key_down((ev, cx2) => {
+          if (ev.key === "escape") { closeMe(); cx2.stop_propagation(); }
+          else if (ev.key === "enter") { saveScalar(); cx2.stop_propagation(); }
+        })
+        .child(h_flex().flex_none().w_full().px(12).py(8).gap(6).items_center()
+          .bg(gh.raised).border_b(1).border_color(gh.borderSubtle)
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(gh.fgStrong).child(`Edit ${field.name}`))
+          .child(div().id("ghsb-pop-sc-x").size(20).rounded(4).flex().items_center().justify_center()
+            .cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => closeMe())
+            .child(svg(ICON.x).size(12).text_color(gh.fgMuted))))
+        .child(v_flex().flex_1().w_full().p(12).gap(10)
+          .child(h_flex().w_full().h(30).px(8).rounded(6).items_center().bg(gh.canvas).border_1().border_color(gh.border)
+            .on_mouse_down("left", (_e, cx2) => { try { this.pickerInput.focus(); } catch {} cx2.stop_propagation(); })
+            .child(Input.new(this.pickerInput).flex_1().min_w(0).h_full().text_size(12.5).text_color(gh.fg)))
+          .child(h_flex().w_full().gap(8).justify_end()
+            .when(Boolean(liveVal?.value), (el) => el.child(
+              div().id("ghsb-sc-clr").px(10).h(28).rounded(6).flex().items_center().justify_center()
+                .bg(gh.raised).border_1().border_color(gh.border).text_size(12).text_color(gh.fgMuted)
+                .cursor_pointer().hover((s) => s.bg(gh.hover))
+                .on_click(() => {
+                  host.enqueueSidebarAction((hCx) => host.setIssueField(field, null, hCx));
+                  closeMe();
+                })
+                .child("Clear")
+            ))
+            .child(div().id("ghsb-sc-save").px(12).h(28).rounded(6).flex().items_center().justify_center()
+              .bg(gh.openBg).text_size(12).font_semibold().text_color("#ffffff")
+              .cursor_pointer().hover((s) => s.opacity(0.9))
+              .on_click(() => saveScalar())
+              .child("Save"))));
+    }
+
+    if (kind === "projectField") {
+      const pItem = this.p?.projectItem;
+      const fld = this.p?.field;
+      if (!pItem || !fld) return div();
+      const liveProj = (sb?.projects ?? []).find((x) => x.id === pItem.id) ?? pItem;
+      const liveFld = liveProj.statusField?.id === fld.id
+        ? liveProj.statusField
+        : (liveProj.extraFields ?? []).find((x) => x.id === fld.id) ?? fld;
+      const busy = host.pickerBusy.has(`pfld:${liveProj.id}:${liveFld.id}`);
+
+      if (liveFld.kind === "single_select") {
+        const curOptId = liveFld.optionId || "";
+        const list = (liveFld.options ?? []).filter((o) => !q || o.name.toLowerCase().includes(q));
+        const rows = list.map((o, idx) => {
+          const selected = o.id === curOptId;
+          const hex = ghNamedHex(o.color, gh.isLight);
+          return h_flex().id(`ghsb-pkpf-${idx}`).flex_none().w_full().px(12).py(8).gap(9).items_center()
+            .cursor_pointer().hover((s) => s.bg(gh.hover))
+            .when(busy, (el) => el.opacity(0.55))
+            .on_click(() => {
+              host.enqueueSidebarAction((hCx) => host.setProjectField(liveProj, liveFld, o, hCx));
+              closeMe();
+            })
+            .child(div().flex_none().size(12).rounded(6).border_2().border_color(hex ?? gh.fgMuted)
+              .when(selected, (c) => c.bg(hex ?? gh.accent)))
+            .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().text_color(gh.fgStrong).child(o.name))
+            .when(selected, (c) => c.child(svg(ICON.check).size(12).flex_none().text_color(gh.fgStrong)));
+        });
+        if (curOptId && !q) {
+          rows.unshift(
+            h_flex().id("ghsb-pkpf-clear").flex_none().w_full().px(12).py(7).gap(8).items_center()
+              .border_b(1).border_color(gh.borderSubtle).cursor_pointer().hover((s) => s.bg(gh.hover))
+              .on_click(() => {
+                host.enqueueSidebarAction((hCx) => host.setProjectField(liveProj, liveFld, null, hCx));
+                closeMe();
+              })
+              .child(svg(ICON.x).size(12).text_color(gh.fgMuted))
+              .child(div().text_size(12).text_color(gh.fgMuted).child(`Clear ${liveFld.name}`))
+          );
+        }
+        return pickerFrame(`Select ${liveFld.name.toLowerCase()}`, rows, "No options");
+      }
+
+      // Scalar ProjectV2 field editor (number / date / text)
+      const saveScalar = () => {
+        const val = String(this.pickerQuery || "").trim();
+        host.enqueueSidebarAction((hCx) => host.setProjectField(liveProj, liveFld, val || null, hCx));
+        closeMe();
+      };
+      return v_flex().id("ghsb-pop-pscalar").size_full().bg(gh.surface).text_color(gh.fg)
+        .track_focus(this.handle)
+        .on_key_down((ev, cx2) => {
+          if (ev.key === "escape") { closeMe(); cx2.stop_propagation(); }
+          else if (ev.key === "enter") { saveScalar(); cx2.stop_propagation(); }
+        })
+        .child(h_flex().flex_none().w_full().px(12).py(8).gap(6).items_center()
+          .bg(gh.raised).border_b(1).border_color(gh.borderSubtle)
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(gh.fgStrong).child(`${liveProj.title} · ${liveFld.name}`))
+          .child(div().id("ghsb-pop-psc-x").size(20).rounded(4).flex().items_center().justify_center()
+            .cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => closeMe())
+            .child(svg(ICON.x).size(12).text_color(gh.fgMuted))))
+        .child(v_flex().flex_1().w_full().p(12).gap(10)
+          .child(h_flex().w_full().h(30).px(8).rounded(6).items_center().bg(gh.canvas).border_1().border_color(gh.border)
+            .on_mouse_down("left", (_e, cx2) => { try { this.pickerInput.focus(); } catch {} cx2.stop_propagation(); })
+            .child(Input.new(this.pickerInput).flex_1().min_w(0).h_full().text_size(12.5).text_color(gh.fg)))
+          .child(h_flex().w_full().gap(8).justify_end()
+            .when(Boolean(liveFld.value), (el) => el.child(
+              div().id("ghsb-psc-clr").px(10).h(28).rounded(6).flex().items_center().justify_center()
+                .bg(gh.raised).border_1().border_color(gh.border).text_size(12).text_color(gh.fgMuted)
+                .cursor_pointer().hover((s) => s.bg(gh.hover))
+                .on_click(() => {
+                  host.enqueueSidebarAction((hCx) => host.setProjectField(liveProj, liveFld, null, hCx));
+                  closeMe();
+                })
+                .child("Clear")
+            ))
+            .child(div().id("ghsb-psc-save").px(12).h(28).rounded(6).flex().items_center().justify_center()
+              .bg(gh.openBg).text_size(12).font_semibold().text_color("#ffffff")
+              .cursor_pointer().hover((s) => s.opacity(0.9))
+              .on_click(() => saveScalar())
+              .child("Save"))));
+    }
+
+    if (kind === "subIssueMenu") {
+      return v_flex().id("ghsb-pop-subm").size_full().p(5).gap(2).bg(gh.surface).text_color(gh.fg)
+        .track_focus(this.handle)
+        .on_key_down((ev, cx2) => {
+          if (ev.key === "escape") { closeMe(); cx2.stop_propagation(); }
+        })
+        .child(h_flex().id("ghsb-subm-create").h(32).px(10).gap(8).rounded(6).items_center()
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .on_click(() => {
+            closeMe();
+            host.enqueueSidebarAction((hCx) => host.openSidebarPicker("createSubIssue", hCx));
+          })
+          .child(svg(ICON.plusCircle).size(14).flex_none().text_color(gh.fgMuted))
+          .child(div().flex_1().text_size(12.5).font_medium().text_color(gh.fgStrong).child("Create sub-issue")))
+        .child(h_flex().id("ghsb-subm-add").h(32).px(10).gap(8).rounded(6).items_center()
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .on_click(() => {
+            closeMe();
+            host.enqueueSidebarAction((hCx) => host.openSidebarPicker("addSubIssue", hCx));
+          })
+          .child(svg(ICON.issueOpen).size(14).flex_none().text_color(gh.fgMuted))
+          .child(div().flex_1().text_size(12.5).font_medium().text_color(gh.fgStrong).child("Add existing issue")));
+    }
+
+    if (kind === "createSubIssue") {
+      const types = opts?.issueTypes ?? [];
+      const titleVal = String(this.pickerQuery || "").trim();
+      const busy = host.pickerBusy.has("subcreate");
+      const submit = () => {
+        if (!titleVal || busy) return;
+        const bodyVal = this.subBodyQuery || "";
+        const typeId = this.subTypeId || "";
+        host.enqueueSidebarAction((hCx) => host.createSubIssue(titleVal, bodyVal, typeId, hCx));
+        closeMe();
+      };
+      return v_flex().id("ghsb-pop-csub").size_full().bg(gh.surface).text_color(gh.fg)
+        .track_focus(this.handle)
+        .on_key_down((ev, cx2) => {
+          if (ev.key === "escape") { closeMe(); cx2.stop_propagation(); }
+          else if (ev.key === "enter") { submit(); cx2.stop_propagation(); }
+        })
+        .child(h_flex().flex_none().w_full().px(12).py(8).gap(6).items_center()
+          .bg(gh.raised).border_b(1).border_color(gh.borderSubtle)
+          .child(svg(ICON.plusCircle).size(13).flex_none().text_color(gh.fgMuted))
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(gh.fgStrong)
+            .child(`Create sub-issue for #${host.p?.number ?? ""}`))
+          .child(div().id("ghsb-csub-x").size(20).rounded(4).flex().items_center().justify_center()
+            .cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => closeMe())
+            .child(svg(ICON.x).size(12).text_color(gh.fgMuted))))
+        .child(v_flex().flex_1().w_full().p(12).gap(10)
+          .child(v_flex().w_full().gap(4)
+            .child(div().text_size(11.5).font_semibold().text_color(gh.fgMuted).child("Title"))
+            .child(h_flex().w_full().h(30).px(8).rounded(6).items_center().bg(gh.canvas).border_1().border_color(gh.border)
+              .on_mouse_down("left", (_e, cx2) => { try { this.pickerInput.focus(); } catch {} cx2.stop_propagation(); })
+              .child(Input.new(this.pickerInput).flex_1().min_w(0).h_full().text_size(12.5).text_color(gh.fg))))
+          .when(Boolean(this.subBodyInput), (el) => el.child(
+            v_flex().w_full().gap(4)
+              .child(div().text_size(11.5).font_semibold().text_color(gh.fgMuted).child("Description"))
+              .child(h_flex().w_full().h(30).px(8).rounded(6).items_center().bg(gh.canvas).border_1().border_color(gh.border)
+                .on_mouse_down("left", (_e, cx2) => { try { this.subBodyInput.focus(); } catch {} cx2.stop_propagation(); })
+                .child(Input.new(this.subBodyInput).flex_1().min_w(0).h_full().text_size(12).text_color(gh.fg)))
+          ))
+          .when(types.length > 0, (el) => el.child(
+            v_flex().w_full().gap(5)
+              .child(div().text_size(11.5).font_semibold().text_color(gh.fgMuted).child("Type (optional)"))
+              .child(h_flex().w_full().gap(6).flex_wrap().children(types.map((it, idx) => {
+                const on = this.subTypeId === it.id;
+                const hex = ghNamedHex(it.color, gh.isLight);
+                return div().id(`ghsb-csub-t-${idx}`).px(8).py(1.5).rounded(12).border_1()
+                  .bg(on ? (hex ? `${hex}38` : gh.hover) : (hex ? `${hex}14` : gh.raised))
+                  .border_color(on ? (hex ?? gh.accent) : (hex ? `${hex}66` : gh.border))
+                  .text_size(11.5).font_semibold().text_color(hex ?? gh.fg)
+                  .cursor_pointer().hover((s) => s.opacity(0.9))
+                  .on_click((_e, cx2) => { this.subTypeId = on ? "" : it.id; cx2.notify(); })
+                  .child(it.name);
+              })))
+          ))
+          .child(div().flex_1())
+          .child(h_flex().w_full().gap(8).justify_end()
+            .child(div().id("ghsb-csub-cancel").px(10).h(28).rounded(6).flex().items_center().justify_center()
+              .bg(gh.raised).border_1().border_color(gh.border).text_size(12).text_color(gh.fg)
+              .cursor_pointer().hover((s) => s.bg(gh.hover))
+              .on_click(() => closeMe())
+              .child("Cancel"))
+            .child(div().id("ghsb-csub-go").px(12).h(28).rounded(6).flex().items_center().justify_center()
+              .bg(titleVal ? gh.openBg : gh.raised)
+              .border_1().border_color(titleVal ? gh.openBg : gh.border)
+              .text_size(12).font_semibold().text_color(titleVal ? "#ffffff" : gh.fgSubtle)
+              .when(Boolean(titleVal) && !busy, (b) => b.cursor_pointer().hover((s) => s.opacity(0.9)).on_click(() => submit()))
+              .child(busy ? "Creating…" : "Create sub-issue"))));
+    }
+
+    if (kind === "addSubIssue") {
+      const selfNum = Number(host.p?.number || 0);
+      const linkedIds = new Set((host.subIssues ?? []).map((s) => s.id));
+      const linkedNums = new Set((host.subIssues ?? []).map((s) => s.number));
+      const list = (opts?.issues ?? [])
+        .filter((it) => it.number !== selfNum)
+        .filter((it) => !q || String(it.number).includes(q) || it.title.toLowerCase().includes(q))
+        .sort((a, b) => Number(linkedIds.has(b.id) || linkedNums.has(b.number)) - Number(linkedIds.has(a.id) || linkedNums.has(a.number)));
+      const rows = list.map((it, idx) => {
+        const linked = linkedIds.has(it.id) || linkedNums.has(it.number);
+        const busy = host.pickerBusy.has(`subadd:${it.id}`) || host.pickerBusy.has(`subrm:${it.id}`);
+        const closed = it.state === "CLOSED";
+        return h_flex().id(`ghsb-pkas-${idx}`).flex_none().w_full().px(12).py(7).gap(7).items_start()
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .when(busy, (el) => el.opacity(0.55))
+          .on_click(() => {
+            host.enqueueSidebarAction((hCx) => (linked ? host.removeSubIssue(it, hCx) : host.addExistingSubIssue(it, hCx)));
+            closeMe();
+          })
+          .child(div().flex_none().w(14).pt(1).when(linked, (c) => c.child(svg(ICON.check).size(12).text_color(gh.fgStrong))))
+          .child(div().flex_none().pt(1).child(svg(closed ? ICON.issueClosed : ICON.issueOpen).size(13.5).text_color(closed ? gh.mergedIcon : gh.openIcon)))
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(div().truncate().text_size(12.5).font_semibold().text_color(gh.fgStrong).child(it.title))
+            .child(div().text_size(11).text_color(gh.fgMuted).child(`#${it.number}`)));
+      });
+      return pickerFrame("Add existing sub-issue", rows, q ? "No matching issues" : "No open issues available");
+    }
+
     return div();
   }
 
@@ -3739,6 +5913,9 @@ export default class GhView extends RichView {
     const reviewers = sb?.reviewers ?? [];
     const suggested = sb?.suggestedReviewers ?? [];
     const assignees = sb?.assignees ?? (this.issue?.assignees ?? []).map((a) => ({ login: a.login, avatarUrl: a.avatar_url || "" }));
+    const issueType = sb?.issueType ?? null;
+    const issueFields = sb?.issueFields ?? [];
+    const showFieldsSection = !isPr && (issueFields.length > 0 || (this.repoOptions?.issueFields?.length ?? 0) > 0);
     const projects = sb?.projects ?? [];
     const milestone = sb?.milestone ?? null;
     const closingIssues = sb?.closingIssues ?? [];
@@ -3875,19 +6052,118 @@ export default class GhView extends RichView {
           : div().text_size(12).text_color(gh.fgMuted).child("None yet"),
         { pickerKind: "labels" }
       ))
+      // 3b. Type (GitHub Issue Types — Issues only)
+      .when(!isPr, (el) => {
+        const typeHex = issueType ? ghNamedHex(issueType.color, gh.isLight) : null;
+        return el.child(section("type", "Type",
+          issueType
+            ? h_flex().w_full().items_center().child(
+                div().id("ghsb-type-pill").px(9).py(2).rounded(12).border_1()
+                  .bg(typeHex ? `${typeHex}22` : gh.raised)
+                  .border_color(typeHex ? `${typeHex}88` : gh.border)
+                  .text_size(12).font_semibold().text_color(typeHex ?? gh.fg)
+                  .cursor_pointer().hover((s) => s.opacity(0.85))
+                  .on_click((_e, cx2) => this.openSidebarPicker("issueType", cx2))
+                  .child(issueType.name)
+              )
+            : div().text_size(12).text_color(gh.fgMuted).child("No type"),
+          { pickerKind: "issueType" }
+        ));
+      })
+      // 3c. Fields (GitHub Issue Fields — Issues only)
+      .when(showFieldsSection, (el) => el.child(section("fields", "Fields",
+        issueFields.length > 0
+          ? v_flex().w_full().gap(9).children(issueFields.map((fld, fi) => {
+              const hex = fld.kind === "single_select" ? ghNamedHex(fld.color, gh.isLight) : null;
+              return h_flex().id(`ghsb-fld-${fi}`).w_full().gap(8).items_center()
+                .cursor_pointer().rounded(5)
+                .hover((s) => s.bg(gh.surface))
+                .on_click((_e, cx2) => this.openSidebarPicker("issueField", cx2, { field: fld }))
+                .child(div().w(104).flex_none().truncate().text_size(12).text_color(gh.fgMuted).child(fld.name))
+                .child(h_flex().flex_1().min_w(0).items_center()
+                  .when(fld.kind === "single_select", (x) => x.child(
+                    div().px(9).py(1.5).rounded(12).border_1()
+                      .bg(hex ? `${hex}22` : gh.raised)
+                      .border_color(hex ? `${hex}88` : gh.border)
+                      .text_size(11.5).font_semibold().text_color(hex ?? gh.fg)
+                      .child(fld.value)
+                  ))
+                  .when(fld.kind !== "single_select", (x) => x.child(
+                    div().truncate().text_size(12.5).text_color(gh.fgStrong).child(fld.value)
+                  )));
+            }))
+          : div().text_size(12).text_color(gh.fgMuted).child("No fields set"),
+        { pickerKind: "fields" }
+      )))
       // 4. Projects
       .child(section("projects", "Projects",
         projects.length > 0
-          ? v_flex().w_full().gap(6).children(projects.map((pr, pi) =>
-              h_flex().id(`ghsb-prj-${pi}`).w_full().px(8).py(6).gap(6).items_center().rounded(6)
-                .bg(gh.surface).border_1().border_color(gh.borderSubtle)
-                .when(Boolean(pr.url), (x) => x.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => openUrl(pr.url)))
-                .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(gh.fgStrong).child(pr.title))
-                .when(Boolean(pr.status), (x) => x.child(
-                  div().flex_none().px(6).py(1).rounded(10).bg(gh.raised).border_1().border_color(gh.border)
-                    .text_size(10.5).text_color(gh.fgMuted).child(pr.status)
+          ? v_flex().w_full().gap(8).children(projects.map((pr, pi) => {
+              const sf = pr.statusField;
+              const statusHex = sf?.value ? ghNamedHex(sf.color, gh.isLight) : null;
+              const extra = pr.extraFields ?? [];
+              const expanded = this.expandedProjects.has(pr.id);
+              const prjKey = `prj:${pr.id}`;
+              const prjExtraBody = extra.length > 0 ? this.wrapCollapsible(prjKey, expanded, () =>
+                v_flex().w_full().p(6).gap(2).border_t(1).border_color(gh.borderSubtle).bg(gh.canvas)
+                  .children(extra.map((ef, ei) => {
+                    const efHex = ef.kind === "single_select" && ef.value ? ghNamedHex(ef.color, gh.isLight) : null;
+                    const editable = (ef.kind === "single_select" && (ef.options?.length ?? 0) > 0)
+                      || ef.kind === "number" || ef.kind === "date" || ef.kind === "text";
+                    const placeholder = ef.kind === "single_select" ? "Choose an option"
+                      : ef.kind === "number" ? "Enter number…"
+                      : ef.kind === "date" ? "Enter date…"
+                      : ef.kind === "text" ? "Enter text…"
+                      : "—";
+                    return h_flex().id(`ghsb-prj-ef-${pi}-${ei}`).w_full().px(6).py(6).gap(8).items_center().rounded(5)
+                      .when(editable, (x) => x.cursor_pointer().hover((s) => s.bg(gh.surface))
+                        .on_click((_e, cx2) => this.openSidebarPicker("projectField", cx2, { projectItem: pr, field: ef })))
+                      .child(div().w(78).flex_none().truncate().text_size(12).text_color(gh.fgMuted).child(ef.name))
+                      .child(h_flex().flex_1().min_w(0).items_center()
+                        .when(ef.kind === "single_select" && Boolean(ef.value), (x) => x.child(
+                          div().px(8).py(1).rounded(12).border_1()
+                            .bg(efHex ? `${efHex}22` : gh.raised).border_color(efHex ? `${efHex}88` : gh.border)
+                            .text_size(11.5).font_semibold().text_color(efHex ?? gh.fg).child(ef.value)
+                        ))
+                        .when(!(ef.kind === "single_select" && Boolean(ef.value)), (x) => x.child(
+                          div().truncate().text_size(12).text_color(ef.value ? gh.fgStrong : gh.fgSubtle).child(ef.value || placeholder)
+                        )));
+                  })), extra.length * 34 + 14) : null;
+              return v_flex().id(`ghsb-prj-${pi}`).w_full().rounded(6).overflow_hidden()
+                .bg(gh.canvas).border_1().border_color(gh.borderMuted)
+                // Top row: table icon + project title
+                .child(h_flex().id(`ghsb-prj-hdr-${pi}`).w_full().px(10).py(8).gap(8).items_center()
+                  .when(Boolean(pr.url), (x) => x.cursor_pointer().hover((s) => s.bg(gh.surface)).on_click(() => openUrl(pr.url)))
+                  .child(svg(ICON.table).size(14).flex_none().text_color(gh.fgMuted))
+                  .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(gh.fgStrong).child(pr.title)))
+                // Status row (interactive pill + expand chevron for additional project fields)
+                .when(Boolean(sf) || extra.length > 0, (el) => el.child(
+                  h_flex().id(`ghsb-prj-st-${pi}`).w_full().px(10).pb(9).pt(1).gap(8).items_center()
+                    .when(Boolean(sf), (sEl) => sEl
+                      .child(div().w(74).flex_none().text_size(12).text_color(gh.fgMuted).child(sf.name))
+                      .child(h_flex().id(`ghsb-prj-stbtn-${pi}`).px(9).py(1.5).gap(5).items_center().rounded(12).border_1()
+                        .bg(statusHex ? `${statusHex}22` : gh.raised)
+                        .border_color(statusHex ? `${statusHex}88` : gh.border)
+                        .cursor_pointer().hover((s) => s.opacity(0.85))
+                        .tooltip(`Change ${sf.name}`)
+                        .on_click((_e, cx2) => this.openSidebarPicker("projectField", cx2, { projectItem: pr, field: sf }))
+                        .child(div().text_size(11.5).font_semibold().text_color(statusHex ?? gh.fgMuted).child(sf.value || "No status"))
+                        .child(svg(ICON.chevronDown).size(10).flex_none().text_color(statusHex ?? gh.fgMuted))))
+                    .child(div().flex_1())
+                    .when(extra.length > 0, (exEl) => exEl.child(
+                      div().id(`ghsb-prj-exp-${pi}`).size(22).rounded(4).flex().items_center().justify_center()
+                        .cursor_pointer().hover((s) => s.bg(gh.hover))
+                        .tooltip(expanded ? "Hide project fields" : "Show project fields")
+                        .on_click((_e, cx2) => this.toggleCollapsible(prjKey, expanded, (v) => {
+                          if (v) this.expandedProjects.add(pr.id);
+                          else this.expandedProjects.delete(pr.id);
+                        }, cx2))
+                        .child(svg(expanded ? ICON.chevronUp : ICON.chevronDown).size(12).text_color(gh.fgMuted))
+                    ))
                 ))
-            ))
+                // Expanded custom ProjectV2 fields (smooth slide animation)
+                .when(Boolean(prjExtraBody), (el) => el.child(prjExtraBody));
+            }))
           : div().text_size(12).text_color(gh.fgMuted).child("None yet"),
         { pickerKind: "projects" }
       ))
@@ -3999,50 +6275,103 @@ export default class GhView extends RichView {
 
     return v_flex().flex_none().w_full().max_w(1012).gap(10).children(files.map((f, idx) => {
       const open = this.openFiles.has(f.path);
+      const fileKey = `file:${f.path}`;
       const diffLines = this.diffMap?.get(f.path) ?? null;
       const badge = f.changeType === "ADDED" ? ["A", gh.addFg]
         : f.changeType === "DELETED" ? ["D", gh.delFg]
         : f.changeType === "RENAMED" ? ["R", gh.link]
         : ["M", gh.warnFg];
+      const fileBody = this.wrapCollapsible(fileKey, open, () =>
+        v_flex().border_t(1).border_color(gh.border).bg(gh.canvas).py(4).font_family(settings().font_family ?? "JetBrains Mono").text_size(12)
+          .when(this.diffLoading && !diffLines, (d) => d.child(div().px(14).py(10).text_color(gh.fgMuted).child("Loading diff…")))
+          .when(!this.diffLoading && !diffLines, (d) => d.child(div().px(14).py(10).text_color(gh.fgMuted).child("No text diff available")))
+          .when(Boolean(diffLines), (d) => d.children(diffLines.slice(0, 400).map((line, li) => {
+            const isAdd = line.startsWith("+") && !line.startsWith("+++");
+            const isDel = line.startsWith("-") && !line.startsWith("---");
+            const isHunk = line.startsWith("@@");
+            return div().id(`dl-${idx}-${li}`).w_full().px(14).py(1.5)
+              .when(isAdd, (x) => x.bg(gh.addBg).text_color(gh.fgStrong))
+              .when(isDel, (x) => x.bg(gh.delBg).text_color(gh.fgStrong))
+              .when(isHunk, (x) => x.bg(gh.branchBg).text_color(gh.branchFg))
+              .when(!isAdd && !isDel && !isHunk, (x) => x.text_color(gh.fgMuted))
+              .child(line || " ");
+          })))
+          .when((diffLines?.length ?? 0) > 400, (d) => d.child(div().px(14).py(8).text_color(gh.fgMuted).child(`… ${diffLines.length - 400} more lines (open in browser for full diff)`))),
+        Math.min(360, (diffLines?.length || 12) * 20));
       return v_flex().id(`prf-${idx}`).flex_none().w_full().rounded(6).border_1().border_color(gh.border).bg(gh.canvas).overflow_hidden()
         .child(h_flex().id(`prfh-${idx}`).px(14).py(9).gap(8).items_center().bg(gh.surface).cursor_pointer().hover((s) => s.bg(gh.hover))
-          .on_click((_e, cx) => {
-            if (open) this.openFiles.delete(f.path);
-            else { this.openFiles.add(f.path); this.loadDiff(cx); }
-            cx.notify();
-          })
+          .on_click((_e, cx2) => this.toggleCollapsible(fileKey, open, (v) => {
+            if (v) { this.openFiles.add(f.path); this.loadDiff(cx2); }
+            else this.openFiles.delete(f.path);
+          }, cx2))
           .child(div().flex_none().w(12).text_size(11).text_color(gh.fgMuted).child(open ? "▾" : "▸"))
           .child(div().w(16).flex_none().text_size(11).font_semibold().text_color(badge[1]).child(badge[0]))
           .child(div().flex_1().min_w(0).truncate().font_family(settings().font_family ?? "JetBrains Mono").text_size(12.5).text_color(gh.fgStrong).child(f.path))
           .when(f.additions > 0, (el) => el.child(div().flex_none().text_size(12).font_semibold().text_color(gh.addFg).child(`+${f.additions}`)))
           .when(f.deletions > 0, (el) => el.child(div().flex_none().text_size(12).font_semibold().text_color(gh.delFg).child(`−${f.deletions}`))))
-        .when(open, (el) => el.child(
-          v_flex().border_t(1).border_color(gh.border).bg(gh.canvas).py(4).font_family(settings().font_family ?? "JetBrains Mono").text_size(12)
-            .when(this.diffLoading && !diffLines, (d) => d.child(div().px(14).py(10).text_color(gh.fgMuted).child("Loading diff…")))
-            .when(!this.diffLoading && !diffLines, (d) => d.child(div().px(14).py(10).text_color(gh.fgMuted).child("No text diff available")))
-            .when(Boolean(diffLines), (d) => d.children(diffLines.slice(0, 400).map((line, li) => {
-              const isAdd = line.startsWith("+") && !line.startsWith("+++");
-              const isDel = line.startsWith("-") && !line.startsWith("---");
-              const isHunk = line.startsWith("@@");
-              return div().id(`dl-${idx}-${li}`).w_full().px(14).py(1.5)
-                .when(isAdd, (x) => x.bg(gh.addBg).text_color(gh.fgStrong))
-                .when(isDel, (x) => x.bg(gh.delBg).text_color(gh.fgStrong))
-                .when(isHunk, (x) => x.bg(gh.branchBg).text_color(gh.branchFg))
-                .when(!isAdd && !isDel && !isHunk, (x) => x.text_color(gh.fgMuted))
-                .child(line || " ");
-            })))
-            .when((diffLines?.length ?? 0) > 400, (d) => d.child(div().px(14).py(8).text_color(gh.fgMuted).child(`… ${diffLines.length - 400} more lines (open in browser for full diff)`)))
-        ));
+        .when(Boolean(fileBody), (el) => el.child(fileBody));
     }));
   }
 
   render(cx) {
     if (this.lightbox) return this.lightbox.render(cx);
-    if (this.p?.role === "conflict-agent-menu") return this.renderConflictAgentPopup();
+    if (this.p?.role === "conflict-agent-menu" || this.p?.role === "agent-action-menu") return this.renderConflictAgentPopup();
     if (this.p?.role === "stack-menu") return this.renderStackMenuPopup();
     if (this.p?.role === "sidebar-picker") return this.renderSidebarPickerPopup(cx);
     shared("hub.ghView.sidebarTick");
     this.drainSidebarActions(cx);
+    const mut = shared("hub.github.mutated");
+    if (mut && typeof mut.at === "number" && mut.at > this.lastMutatedAt) {
+      this.lastMutatedAt = mut.at;
+      if (
+        mut.sourceViewId !== this.viewId &&
+        mut.kind === "pr" &&
+        this.p?.kind === "pr" &&
+        String(mut.repoName || "").toLowerCase() === String(this.p?.repoName || "").toLowerCase()
+      ) {
+        const nums = new Set(
+          (Array.isArray(mut.numbers) && mut.numbers.length ? mut.numbers : [mut.number])
+            .map(Number)
+            .filter((n) => Number.isFinite(n) && n > 0),
+        );
+        const curNum = Number(this.p?.number || 0);
+        const affectsSelf = nums.has(curNum);
+        const affectsStack = Boolean(this.prStack?.entries?.some((e) => nums.has(Number(e.number))));
+        if (affectsSelf || affectsStack) {
+          if (mut.state === "MERGED") {
+            const nowIso = new Date().toISOString();
+            if (affectsSelf) {
+              if (this.pr) this.pr.state = "MERGED";
+              if (this.issue) this.issue.state = "closed";
+              if (this.prMeta) {
+                this.prMeta.merged = true;
+                this.prMeta.mergedAt = nowIso;
+              }
+            }
+            if (affectsStack && this.prStack?.entries?.length) {
+              this.prStack = {
+                ...this.prStack,
+                entries: this.prStack.entries.map((e) =>
+                  nums.has(Number(e.number)) ? { ...e, state: "MERGED" } : e
+                ),
+              };
+            }
+          } else if (typeof mut.draft === "boolean") {
+            if (affectsSelf && this.pr) this.pr.isDraft = mut.draft;
+            if (affectsStack && this.prStack?.entries?.length) {
+              this.prStack = {
+                ...this.prStack,
+                entries: this.prStack.entries.map((e) =>
+                  nums.has(Number(e.number)) ? { ...e, isDraft: mut.draft } : e
+                ),
+              };
+            }
+          }
+          const expectMergedNums = mut.state === "MERGED" ? [...nums] : null;
+          cx.timer.after(0, (cx2) => this.load(cx2, expectMergedNums ? { expectMergedNums } : {}));
+        }
+      }
+    }
     const gh = ghTheme(theme());
     const mono = settings().font_family ?? "JetBrains Mono";
     const p = this.p;
@@ -4076,7 +6405,7 @@ export default class GhView extends RichView {
     const commitCount = this.commitsTotalCount || (Array.isArray(this.pr?.commits) ? this.pr.commits.length : 0);
 
     const convCount = this.timeline.reduce((n, item) => {
-      if (item.kind === "commit_group" || item.kind === "stack_event") return n;
+      if (item.kind === "commit_group" || item.kind === "stack_event" || item.kind === "timeline_event" || item.kind === "mention_group") return n;
       if (item.kind === "review") return n + (item.parsed.blocks.length > 0 ? 1 : 0) + (item.threads ?? []).reduce((s, th) => s + th.comments.length, 0);
       if (item.kind === "thread") return n + item.comments.length;
       return n + 1;
@@ -4140,6 +6469,28 @@ export default class GhView extends RichView {
           })
           .child(svg(ICON.alert).size(13).flex_none().text_color(gh.delFg))
           .when(navConflictAgents.length > 1, (el) => el.child(svg(ICON.chevronDown).size(11).flex_none().text_color(gh.delFg)))
+      : null;
+    const navReviewBtn = isPr && Boolean(this.pr)
+      ? this.renderHeaderAgentButton(
+          "ghv-nav-review",
+          "review",
+          this.width >= 760 ? "Code review" : "",
+          `Review PR #${p.number ?? ""}`,
+          "Choose agent to review PR",
+          gh,
+          cx,
+        )
+      : null;
+    const navIssueWorkBtn = !isPr && Boolean(this.issue)
+      ? this.renderHeaderAgentButton(
+          "ghv-nav-work",
+          "issue",
+          this.width >= 560 ? "Work on issue" : "",
+          `Work on issue #${p.number ?? ""}`,
+          "Choose agent to work on issue",
+          gh,
+          cx,
+        )
       : null;
 
     return v_flex().id("gh-view").size_full().min_h(0).overflow_hidden().bg(gh.canvas).text_color(gh.fg).text_size(14)
@@ -4236,7 +6587,10 @@ export default class GhView extends RichView {
             .child(h_flex().gap(6).text_size(12).font_semibold()
               .child(div().text_color(gh.addFg).child(`+${fmtNum(this.pr.additions)}`))
               .child(div().text_color(gh.delFg).child(`−${fmtNum(this.pr.deletions)}`)))
-            .when(Boolean(navResolveBtn), (rb) => rb.child(div().ml(10).child(navResolveBtn))))))
+            .when(Boolean(navReviewBtn), (rb) => rb.child(div().ml(10).child(navReviewBtn)))
+            .when(Boolean(navResolveBtn), (rb) => rb.child(div().ml(6).child(navResolveBtn))))
+          .when(!isPr && Boolean(navIssueWorkBtn), (el) => el
+            .child(navIssueWorkBtn))))
       // -----------------------------------------------------------------------
       // Main Scrollable Body
       // -----------------------------------------------------------------------
@@ -4253,6 +6607,23 @@ export default class GhView extends RichView {
         .when(Boolean(this.issue), (el) => el
           // Full page title + labels header (when scrolled to top)
           .child(v_flex().flex_none().w_full().max_w(maxPageW).gap(8).pb(12).border_b(1).border_color(gh.borderMuted)
+            .when(!isPr && Boolean(this.parentIssue), (el) => {
+              const par = this.parentIssue;
+              const sameRepo = String(par.repoName || "").toLowerCase() === String(p.repoName || "").toLowerCase();
+              const closed = par.state === "CLOSED";
+              return el.child(h_flex().id("ghv-parent-crumb").gap(6).items_center().text_size(12).text_color(gh.fgMuted)
+                .cursor_pointer().hover((s) => s.text_color(gh.link))
+                .on_click(() => openGhTab("issue", {
+                  repoName: par.repoName,
+                  repo: sameRepo ? (this.p?.repo || null) : null,
+                  number: par.number,
+                  title: par.title,
+                  url: par.url,
+                }))
+                .child(svg(closed ? ICON.issueClosed : ICON.issueOpen).size(13).flex_none().text_color(closed ? gh.mergedIcon : gh.openIcon))
+                .child(div().truncate().font_medium().child(par.title))
+                .child(div().flex_none().child(`#${par.number}`)));
+            })
             .child(h_flex().w_full().gap(8).flex_wrap().items_baseline()
               .child(div().text_size(24).font_semibold().line_height(1.25).text_color(gh.fgStrong).child(title))
               .child(div().text_size(24).text_color(gh.fgMuted).child(`#${p.number ?? ""}`)))
@@ -4289,23 +6660,49 @@ export default class GhView extends RichView {
                 } : null,
               }, contentW, gh, cx, showAvatars)
             ))
-            // Commits, Comments, Reviews, and nested Review Threads timeline
-            .children(this.timeline.map((item) => {
-              const connector = div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(20)
+            // "Sub-issues" collapsible card (Issues with sub-issues)
+            .when(!isPr && (this.subIssues?.length ?? 0) > 0, (el) => el.child(
+              this.renderSubIssuesCard(gh, showAvatars, cx)
+            ))
+            // "Mentioned in N" collapsible cross-references card (matches GitHub Issues/PRs UI)
+            .when((this.mentions?.length ?? 0) > 0, (el) => el.child(
+              this.renderMentionsCard(gh, showAvatars, cx)
+            ))
+            // "Comments" section header above activity & comments timeline
+            .when(this.timeline.length > 0, (el) => el.child(
+              div().id("ghv-comments-hdr").flex_none().w_full().pt(18).pb(6)
+                .when(showAvatars, (d) => d.pl(48))
+                .text_size(15).font_semibold().text_color(gh.fgStrong)
+                .child("Comments")
+            ))
+            // Commits, Activity Events, Comments, Reviews, and nested Review Threads timeline
+            .children(this.timeline.map((item, idx) => {
+              const showConn = idx > 0;
+              const connector = div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(16)
                 .child(div().w(2).h_full().bg(gh.borderMuted));
               if (item.kind === "commit_group") {
                 return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
-                  .child(connector)
+                  .when(showConn, (el) => el.child(connector))
                   .child(this.renderCommitGroup(item, showAvatars, gh, mono, cx));
               }
               if (item.kind === "stack_event") {
                 return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
-                  .child(connector)
+                  .when(showConn, (el) => el.child(connector))
                   .child(this.renderStackEvent(item, showAvatars, gh));
+              }
+              if (item.kind === "mention_group") {
+                return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
+                  .when(showConn, (el) => el.child(connector))
+                  .child(this.renderMentionGroup(item, showAvatars, gh, mono, isPr, cx));
+              }
+              if (item.kind === "timeline_event") {
+                return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
+                  .when(showConn, (el) => el.child(connector))
+                  .child(this.renderTimelineEvent(item, showAvatars, gh, mono, isPr, cx));
               }
               if (item.kind === "thread") {
                 return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
-                  .child(connector)
+                  .when(showConn, (el) => el.child(connector))
                   .child(div().w_full().when(showAvatars, (el) => el.pl(48))
                     .child(this.renderThreadCard(item, showAvatars ? contentW - 48 : contentW, gh, cx)));
               }
@@ -4320,7 +6717,7 @@ export default class GhView extends RichView {
                 const showReviewCard = hasBody || item.state !== "COMMENTED";
                 const threads = item.threads ?? [];
                 return v_flex().id(item.id).flex_none().w_full()
-                  .child(connector)
+                  .when(showConn, (el) => el.child(connector))
                   .child(v_flex().flex_none().w_full().gap(10)
                     .when(showReviewCard && hasBody, (el) => el.child(
                       this.renderCommentCard({
@@ -4376,7 +6773,7 @@ export default class GhView extends RichView {
                     )));
               }
               return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
-                .child(connector)
+                .when(showConn, (el) => el.child(connector))
                 .child(this.renderCommentCard({
                   ...item,
                   collapsible: true,

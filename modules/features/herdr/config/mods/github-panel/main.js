@@ -494,8 +494,13 @@ export default class GitHub extends View {
   }
 
   applyMutation(mut, gh) {
-    if (!mut || mut.number == null) return;
-    const num = Number(mut.number);
+    if (!mut || (mut.number == null && !Array.isArray(mut.numbers))) return;
+    const nums = new Set(
+      (Array.isArray(mut.numbers) && mut.numbers.length ? mut.numbers : [mut.number])
+        .map((n) => Number(n))
+        .filter((n) => Number.isFinite(n) && n > 0),
+    );
+    if (!nums.size) return;
     const slug = String(mut.repoName || "").toLowerCase();
     const isClosedOrMerged = mut.state === "MERGED" || mut.state === "CLOSED";
     const matchRepos = new Set();
@@ -512,11 +517,11 @@ export default class GitHub extends View {
         for (let pi = 0; pi < st.pr.pages.length; pi++) {
           const before = st.pr.pages[pi].length;
           if (isClosedOrMerged) {
-            st.pr.pages[pi] = st.pr.pages[pi].filter((item) => Number(item?.number) !== num);
+            st.pr.pages[pi] = st.pr.pages[pi].filter((item) => !nums.has(Number(item?.number)));
             removedFromPr += before - st.pr.pages[pi].length;
           } else if (typeof mut.draft === "boolean") {
             st.pr.pages[pi] = st.pr.pages[pi].map((item) =>
-              Number(item?.number) === num ? { ...item, draft: mut.draft } : item,
+              nums.has(Number(item?.number)) ? { ...item, draft: mut.draft } : item,
             );
           }
         }
@@ -529,15 +534,15 @@ export default class GitHub extends View {
           for (let pi = 0; pi < sb.pages.length; pi++) {
             const before = sb.pages[pi].length;
             if (isClosedOrMerged && expectsOpen) {
-              sb.pages[pi] = sb.pages[pi].filter((item) => Number(item?.number) !== num);
+              sb.pages[pi] = sb.pages[pi].filter((item) => !nums.has(Number(item?.number)));
               removedFromSearch += before - sb.pages[pi].length;
             } else if (isClosedOrMerged) {
               sb.pages[pi] = sb.pages[pi].map((item) =>
-                Number(item?.number) === num ? { ...item, state: mut.state } : item,
+                nums.has(Number(item?.number)) ? { ...item, state: mut.state } : item,
               );
             } else if (typeof mut.draft === "boolean") {
               sb.pages[pi] = sb.pages[pi].map((item) =>
-                Number(item?.number) === num ? { ...item, draft: mut.draft } : item,
+                nums.has(Number(item?.number)) ? { ...item, draft: mut.draft } : item,
               );
             }
           }
