@@ -70,7 +70,7 @@ function weeklyPace(agentKey, w) {
 }
 
 const isHiddenWindow = (agentKey, w) =>
-  agentKey === "antigravity" && (w?.group === "gemini" || /^gemini\b/i.test(w?.label ?? "")) && (w?.window === "5h" || /5-hour/i.test(w?.label ?? ""));
+  agentKey === "antigravity" && (w?.window === "5h" || /5-hour/i.test(w?.label ?? ""));
 
 const visibleWindows = (agentKey, entry) => (entry?.windows ?? []).filter((w) => !isHiddenWindow(agentKey, w));
 
