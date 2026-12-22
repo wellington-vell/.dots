@@ -4,7 +4,9 @@
 
 const RULE = /^[\s─━═╌┄┈┅┉\-_╭╮╰╯┌┐└┘]+$/;
 const STATUS_RULE = /^\s*[─━═]{8,}.*[─━═]{2,}\s*$/;
-const OPTION = /^(?:[❯›>▶]\s*)?(\d)[.)]\s+(.+)$/;
+const OPTION = /^(?:[❯›>▶▸→]\s*)?(\d)[.)]\s+(.+)$/;
+const CHECKBOX = /^(?:\[( |x|X|✓|✔)\]|([☐□◻☑☒]))\s+/;
+const WRITE_IN_OPEN = /^\s*Your answer:/i;
 
 const clean = (l) =>
   l.replace(/\u00a0/g, " ")
@@ -29,11 +31,30 @@ const headerOf = (l) => l.trim().match(/[☐◻□]\s+(.+?)(?=\s{2,}|\s*[☒✔�
 // Antigravity's ask_question header: "Question 1/1: <question text>".
 const AGY_Q = /^Question\s+(\d+\/\d+):\s*(.*)$/i;
 // Options that only open the agent's own free input: the inline reply field already handles that.
-const FREE = /^(type something\.?|chat about this|write-in(?:\.\.\.|…)?)$/i;
+const FREE = /^(?:type something\.?|chat about this|write-in(?:\.\.\.|…)?|other(?:\.\.\.|…)?)$/i;
+// Explicit submit/advance choice shown at the bottom of multi-select prompts (e.g. Claude Code).
+const SUBMIT = /^(?:submit(?:\s+all|\s+answers)?|next|continue|done)$/i;
 
-const option = (key, text) => {
-  const label = text.replace(/^\(recommended\)\s*/i, "").replace(/\s*\(recommended\)$/i, "");
-  return { key, label, ...(label !== text && { recommended: true }), ...(FREE.test(label) && { free: true }) };
+const option = (key, rawText) => {
+  let text = rawText;
+  let checked;
+  const cb = text.match(CHECKBOX);
+  if (cb) {
+    const mark = cb[1] ?? cb[2];
+    checked = mark !== " " && mark !== "☐" && mark !== "□" && mark !== "◻";
+    text = text.slice(cb[0].length).trim();
+  }
+  const label = text.replace(/^\(recommended\)\s*/i, "").replace(/\s*\(recommended\)$/i, "").trim();
+  const recommended = label !== text;
+  const free = FREE.test(label);
+  return {
+    key,
+    label,
+    ...(checked !== undefined && { checked }),
+    ...(recommended && { recommended: true }),
+    ...(free && { free: true }),
+    ...(checked === undefined && !free && SUBMIT.test(label) && { _submit: true }),
+  };
 };
 
 function tail(lines, max) {
@@ -117,25 +138,30 @@ export function parseScreen(text, max = 12) {
     const options = [];
     let start = end;
     const indentOf = (l) => l.match(/^ */)[0].length;
-    const optIndent = indentOf(lines[end].replace(/^(\s*)[❯›>▶]\s*/, "$1"));
+    const optIndent = indentOf(lines[end].replace(/^(\s*)[❯›>▶▸→]\s*/, "$1"));
     for (let i = end; i >= 0; i--) {
       const m = lines[i].trim().match(OPTION);
       if (m) { options.unshift(option(m[1], m[2].trim())); start = i; }
       else if (lines[i].trim() && !isRule(lines[i]) && indentOf(lines[i]) <= optIndent) break;
     }
     if (options[0]?.key === "1") {
+      const multi = options.some((o) => typeof o.checked === "boolean");
+      const finalOptions = options.map(({ _submit, ...o }) => (multi && _submit ? { ...o, submit: true } : o));
+      const writeInOpen = lines.slice(start).some((l) => WRITE_IN_OPEN.test(l));
+      const flags = { ...(multi && { multi: true }), ...(writeInOpen && { writeInOpen: true }) };
       const above = lines.slice(0, start);
-      const card = cardFor(above, options);
+      const card = cardFor(above, finalOptions);
       const agyIdx = above.findLastIndex((l) => AGY_Q.test(l.trim()));
       if (agyIdx >= 0) {
         const m = above[agyIdx].trim().match(AGY_Q);
-        const qLines = [m[2], ...above.slice(agyIdx + 1)].filter((l) => l.trim());
-        return { header: `Question ${m[1]}`, lines: tail(qLines, 40), options, ...(card && { card }) };
+        const qHead = m[2].replace(/\s*[·•]\s*esc to (?:discard|cancel|skip).*$/i, "").trim();
+        const qLines = [qHead, ...above.slice(agyIdx + 1)].filter((l) => l.trim());
+        return { header: `Question ${m[1]}`, lines: tail(qLines, 40), options: finalOptions, ...flags, ...(card && { card }) };
       }
       const hi = above.findLastIndex((l) => HEADER.test(l.trim()));
       const header = hi >= 0 ? headerOf(above[hi]) : undefined;
-      if (header) return { header, lines: tail(above.slice(hi + 1), 40), options, ...(card && { card }) };
-      return { lines: tail(above, Math.max(4, max - options.length)), options, ...(card && { card }) };
+      if (header) return { header, lines: tail(above.slice(hi + 1), 40), options: finalOptions, ...flags, ...(card && { card }) };
+      return { lines: tail(above, Math.max(4, max - finalOptions.length)), options: finalOptions, ...flags, ...(card && { card }) };
     }
   }
   const cut = cutInputBox(lines);
@@ -173,13 +199,26 @@ export function parseDoneScreen(text, maxChars = 220) {
     .filter((p) => p && !/^(?:Tip|Note|Important|Warning)$/i.test(p));
   const joined = paras.join(" ").replace(/\s+/g, " ").trim();
   if (!joined) return { summary: "", lines: [], options: [] };
-  if (joined.length <= maxChars) return { summary: joined, lines: paras, options: [] };
-  const clipped = joined.slice(0, maxChars).replace(/\s+\S*$/, "").trim();
-  return { summary: `${clipped || joined.slice(0, maxChars)}…`, lines: paras, options: [] };
+  const last = paras.at(-1) ?? "";
+  const asksQuestion = /\?\s*$/.test(last);
+  const source = asksQuestion && joined.length > maxChars ? last.replace(/\s+/g, " ").trim() : joined;
+  const flags = asksQuestion ? { asksQuestion: true } : {};
+  if (source.length <= maxChars) return { summary: source, lines: paras, options: [], ...flags };
+  const clipped = source.slice(0, maxChars).replace(/\s+\S*$/, "").trim();
+  return { summary: `${clipped || source.slice(0, maxChars)}…`, lines: paras, options: [], ...flags };
 }
 
 export function nextScreen(cached, read) {
-  const what = (s) => JSON.stringify([s.header ?? null, s.summary ?? null, s.lines, s.options, s.card ?? null]);
+  const what = (s) => JSON.stringify([
+    s.header ?? null,
+    s.summary ?? null,
+    s.lines,
+    s.options,
+    s.card ?? null,
+    Boolean(s.multi),
+    Boolean(s.writeInOpen),
+    Boolean(s.asksQuestion),
+  ]);
   if (read.error || (!read.lines.length && !read.options.length && !read.summary) || what(read) === what(cached)) return cached;
   return read;
 }

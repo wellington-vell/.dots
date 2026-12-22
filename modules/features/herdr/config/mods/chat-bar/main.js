@@ -124,9 +124,10 @@ function sessionInfo(a, ctx) {
   };
 }
 
-function statusStyle(t, status) {
+function statusStyle(t, status, screen) {
   if (status === "blocked") return { color: t.blocked, label: "NEEDS YOU" };
   if (status === "error") return { color: t.blocked, label: "ERROR" };
+  if (status === "done" && screen?.asksQuestion) return { color: t.blocked, label: "QUESTION" };
   return { color: t.done, label: "DONE" };
 }
 
@@ -168,6 +169,23 @@ const PREVIEW_SAMPLES = {
     summary: "Ajustei o contraste WCAG AA dos 4 spaces e pré-suavizei o ícone da sepro em 36×36.",
     options: [],
   },
+  "preview-multi": {
+    address: "__preview__",
+    status: "blocked",
+    space_name: ".dots",
+    pane_name: "herdr-mods",
+    tab_num: 2,
+    program: { name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
+    summary: "O que exatamente te incomodou nesse caso da imagem?",
+    multi: true,
+    options: [
+      { key: "1", label: "Pedir permissão excessiva / travar esperando sim", checked: false, recommended: true },
+      { key: "2", label: "Pergunta em texto corrido no fim da resposta", checked: false },
+      { key: "3", label: "Mensagens caindo no painel do plan plugin", checked: false },
+      { key: "4", label: "Como o Herdr / chat-bar trata esse tipo de pergunta", checked: false },
+      { key: "5", label: "Write-in...", free: true },
+    ],
+  },
 };
 
 export default class ChatBar extends View {
@@ -183,6 +201,8 @@ export default class ChatBar extends View {
     this.focusedSlot = -1;
     this.hoveredOpt = null;    // "${address}:${key}" of hovered option pill
     this.selectedOpt = {};     // address -> highlighted option index when card has options
+    this.queues = {};          // address -> serialized hc key/send promise chain
+    this.toggleSeq = {};       // address -> optimistic checkbox toggle counter
     this.activeList = [];
     this.reads = 0;
     this.owner = Array(MAX_OPEN).fill(null);
@@ -224,7 +244,8 @@ export default class ChatBar extends View {
             status: s.status,
             summary: s.summary,
             lines: [s.summary],
-            options: s.options,
+            options: s.options.map((o) => ({ ...o })),
+            ...(s.multi && { multi: true }),
           };
           cx.notify();
         }
@@ -239,7 +260,32 @@ export default class ChatBar extends View {
 
   optionsFor(a) {
     if (!a || (a.status !== "blocked" && a.status !== "error")) return [];
-    return (this.screens[a.address]?.options ?? []).filter((o) => !o.free);
+    const screen = this.screens[a.address];
+    const multi = Boolean(screen?.multi);
+    return (screen?.options ?? []).filter((o) => !o.free && !(multi && o.submit));
+  }
+
+  freeOptionFor(a) {
+    if (!a || (a.status !== "blocked" && a.status !== "error")) return null;
+    return (this.screens[a.address]?.options ?? []).find((o) => o.free) ?? null;
+  }
+
+  submitOptionFor(a) {
+    if (!a || (a.status !== "blocked" && a.status !== "error")) return null;
+    const screen = this.screens[a.address];
+    if (!screen?.multi) return null;
+    return (screen.options ?? []).find((o) => o.submit) ?? null;
+  }
+
+  enqueue(addr, fn) {
+    const prev = this.queues[addr] ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    this.queues[addr] = next;
+    return next;
+  }
+
+  wait(cx, ms) {
+    return new Promise((r) => cx.timer.after(ms, () => r()));
   }
 
   defaultOptIdx(options) {
@@ -309,6 +355,7 @@ export default class ChatBar extends View {
     const cached = this.screens[address];
     if (!cached || cached.loading || cached.rereading) return;
     const status = cached.status ?? "blocked";
+    const seq = this.toggleSeq[address] ?? 0;
     cached.rereading = true;
     cx.spawn(async (cx) => {
       let read;
@@ -322,11 +369,105 @@ export default class ChatBar extends View {
       }
       if (this.screens[address] !== cached) return;
       cached.rereading = false;
+      if ((this.toggleSeq[address] ?? 0) !== seq) return;
       const next = nextScreen(cached, read);
       if (next !== cached) {
         this.screens[address] = next;
         cx.notify();
       }
+    });
+  }
+
+  toggleOption(a, opt, cx) {
+    const addr = a.address;
+    const screen = this.screens[addr];
+    if (!screen) return;
+    const seq = (this.toggleSeq[addr] ?? 0) + 1;
+    this.toggleSeq[addr] = seq;
+    opt.checked = !opt.checked;
+    screen.sent = null;
+    cx.notify();
+    if (addr === "__preview__") return;
+    cx.spawn(async (cx) => {
+      const r = await this.enqueue(addr, async () => {
+        try { return await hc(["keys", addr, opt.key]); }
+        catch (e) { return { code: 1, stderr: String(e), stdout: "" }; }
+      });
+      if (r.code !== 0) {
+        if (this.screens[addr] === screen && (this.toggleSeq[addr] ?? 0) === seq) {
+          opt.checked = !opt.checked;
+          cx.notify();
+        }
+        return;
+      }
+      cx.timer.after(550, (cx) => {
+        if ((this.toggleSeq[addr] ?? 0) === seq) this.reread(addr, cx);
+      });
+    });
+  }
+
+  submitMulti(a, cx) {
+    const addr = a.address;
+    const slot = this.owner.indexOf(addr);
+    const text = slot >= 0 ? this.inputs[slot].value().trim() : "";
+    const checked = this.optionsFor(a).filter((o) => o.checked);
+    const submitOpt = this.submitOptionFor(a);
+    if (text) {
+      this.inputs[slot].set_value("");
+      const freeOpt = this.freeOptionFor(a);
+      const writeInOpen = Boolean(this.screens[addr]?.writeInOpen);
+      const what = checked.length > 0 ? `${checked.length} opç. + "${text}"` : `"${text}"`;
+      if (freeOpt && !writeInOpen) {
+        this.sendWriteIn(a, freeOpt, text, cx, { what, submitOpt });
+      } else {
+        this.send(a, ["send", "--force", "--", addr, text], what, cx);
+      }
+      if (this.focusedSlot === slot) this.returnFocus();
+      return;
+    }
+    const what = checked.length === 1
+      ? `"${checked[0].label}"`
+      : checked.length > 1
+        ? `${checked.length} opções`
+        : "confirmado";
+    const key = submitOpt ? submitOpt.key : "enter";
+    this.send(a, ["keys", addr, key], what, cx);
+    if (slot >= 0 && this.focusedSlot === slot) this.returnFocus();
+  }
+
+  sendWriteIn(a, freeOpt, text, cx, opts = {}) {
+    const addr = a.address;
+    const { what = `"${text}"`, submitOpt = null } = opts;
+    if (!this.screens[addr]) this.screens[addr] = { status: a.status, summary: "", lines: [], options: [] };
+    this.screens[addr].sent = what;
+    cx.notify();
+    if (addr === "__preview__") {
+      cx.timer.after(1200, (cx) => {
+        if (this.preview) this.dismiss(this.preview);
+        cx.notify();
+      });
+      return;
+    }
+    cx.spawn(async (cx) => {
+      const r = await this.enqueue(addr, async () => {
+        try {
+          const open = await hc(["keys", addr, freeOpt.key]);
+          if (open.code !== 0) return open;
+          await this.wait(cx, 200);
+          const sent = await hc(["send", "--force", "--", addr, text]);
+          if (sent.code !== 0 || !submitOpt) return sent;
+          await this.wait(cx, 200);
+          return await hc(["keys", addr, submitOpt.key]);
+        } catch (e) {
+          return { code: 1, stderr: String(e), stdout: "" };
+        }
+      });
+      if (r.code !== 0) {
+        if (this.screens[addr]) this.screens[addr].sent = null;
+      } else {
+        cx.timer.after(700, (cx) => this.reread(addr, cx));
+      }
+      cx.notify();
     });
   }
 
@@ -343,8 +484,10 @@ export default class ChatBar extends View {
       return;
     }
     cx.spawn(async (cx) => {
-      let r;
-      try { r = await hc(args); } catch (e) { r = { code: 1, stderr: String(e), stdout: "" }; }
+      const r = await this.enqueue(addr, async () => {
+        try { return await hc(args); }
+        catch (e) { return { code: 1, stderr: String(e), stdout: "" }; }
+      });
       if (r.code !== 0) {
         if (this.screens[addr]) this.screens[addr].sent = null;
       } else if (a.status === "done") {
@@ -365,6 +508,11 @@ export default class ChatBar extends View {
     const a = address === "__preview__" ? this.preview : agents().find((x) => x.address === address);
     if (!a) return;
     if (!text) {
+      const screen = this.screens[address];
+      if (screen?.multi) {
+        this.submitMulti(a, cx);
+        return;
+      }
       const opts = this.optionsFor(a);
       if (!opts.length) return;
       const idx = Math.max(0, Math.min(opts.length - 1, this.selectedOpt[address] ?? this.defaultOptIdx(opts)));
@@ -374,7 +522,16 @@ export default class ChatBar extends View {
       return;
     }
     this.inputs[slot].set_value("");
-    this.send(a, ["send", ...(a.status === "blocked" ? ["--force"] : []), "--", address, text], `"${text}"`, cx);
+    const freeOpt = this.freeOptionFor(a);
+    const writeInOpen = Boolean(this.screens[address]?.writeInOpen);
+    const submitOpt = this.submitOptionFor(a);
+    const checked = this.screens[address]?.multi ? this.optionsFor(a).filter((o) => o.checked) : [];
+    const what = checked.length > 0 ? `${checked.length} opç. + "${text}"` : `"${text}"`;
+    if (a.status === "blocked" && freeOpt && !writeInOpen) {
+      this.sendWriteIn(a, freeOpt, text, cx, { what, submitOpt });
+    } else {
+      this.send(a, ["send", ...(a.status === "blocked" ? ["--force"] : []), "--", address, text], what, cx);
+    }
     this.returnFocus();
   }
 
@@ -496,18 +653,19 @@ export default class ChatBar extends View {
 
   card(t, a, ctx) {
     const addr = a.address;
-    const { color: sc, label: statusText } = statusStyle(t, a.status);
+    const screen = this.screens[addr];
+    const { color: sc, label: statusText } = statusStyle(t, a.status, screen);
     const info = sessionInfo(a, ctx);
     const name = info.name;
     const goTip = `Ir para ${name}${info.space ? ` (${info.space})` : ""}${info.tabNum ? ` · aba #${info.tabNum}` : ""}`;
-    const screen = this.screens[addr];
     const slot = this.owner.indexOf(addr);
     const blocked = a.status === "blocked";
+    const isMulti = Boolean(screen?.multi);
     const mono = settings().font_family ?? "JetBrains Mono";
     const pic = agentIcon(a.program, 16, t.foreground);
 
     const options = this.optionsFor(a);
-    const shortOpts = options.length > 0 && options.every((o) => o.label.length <= 26);
+    const shortOpts = !isMulti && options.length > 0 && options.every((o) => o.label.length <= 26);
     const card = blocked ? screen?.card ?? null : null;
     const isFocused = slot >= 0 && this.focusedSlot === slot;
     const typing = slot >= 0 && Boolean(this.inputs[slot].value().trim());
@@ -549,9 +707,11 @@ export default class ChatBar extends View {
     }
 
     const optBtn = (o, idx) => {
+      const checked = Boolean(o.checked);
       const primary = !typing && idx === selIdx;
       const optId = `${addr}:${o.key}`;
-      const expanded = !shortOpts && (this.hoveredOpt === optId || (isFocused && primary));
+      const expanded = !shortOpts && (this.hoveredOpt === optId || (isFocused && primary) || checked);
+      const active = isMulti ? checked : primary;
       return div()
         .id(`chat-bar-opt-${addr}-${o.key}`)
         .when(!shortOpts, (el) => el.w_full())
@@ -563,12 +723,13 @@ export default class ChatBar extends View {
         .min_h(24)
         .flex()
         .items_center()
+        .gap(7)
         .rounded(6)
         .cursor_pointer()
         .text_size(11.5)
-        .bg(primary ? t.selected : t.raised)
+        .bg(active ? t.selected : t.raised)
         .border_1()
-        .border_color(primary ? t.accent : t.border)
+        .border_color(active || (isMulti && isFocused && primary) ? t.accent : t.border)
         .text_color(t.foreground)
         .hover((el) => el.bg(t.hover).border_color(t.accent))
         .on_hover((over, cx) => {
@@ -578,11 +739,33 @@ export default class ChatBar extends View {
             cx.notify();
           }
         })
-        .tooltip(`Responder com opção ${o.key}`)
+        .tooltip(isMulti
+          ? (checked ? `Desmarcar opção ${o.key}` : `Marcar opção ${o.key}`)
+          : `Responder com opção ${o.key}`)
         .on_click((_e, cx) => {
-          this.send(a, ["keys", addr, o.key], `"${o.label}"`, cx);
-          if (isFocused) this.returnFocus();
+          if (isMulti) {
+            this.toggleOption(a, o, cx);
+          } else {
+            this.send(a, ["keys", addr, o.key], `"${o.label}"`, cx);
+            if (isFocused) this.returnFocus();
+          }
         })
+        .when(isMulti, (el) => el.child(
+          div()
+            .size(14)
+            .flex_none()
+            .rounded(3)
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(checked ? t.accent : t.muted)
+            .bg(checked ? t.accent : t.background)
+            .text_size(10)
+            .font_bold()
+            .text_color(checked ? t.background : t.muted)
+            .child(checked ? "✓" : ""),
+        ))
         .child(
           shortOpts
             ? div().min_w(0).truncate().child(o.label)
@@ -592,10 +775,45 @@ export default class ChatBar extends View {
         );
     };
 
+    const checkedCount = isMulti ? options.filter((o) => o.checked).length : 0;
+    const readyToSend = checkedCount > 0 || typing;
+    const submitLabel = checkedCount > 0 && typing
+      ? `Enviar (${checkedCount} + msg)`
+      : checkedCount > 0
+        ? `Enviar (${checkedCount})`
+        : typing
+          ? "Enviar mensagem"
+          : "Enviar";
+    const submitBtn = isMulti && options.length > 0
+      ? div()
+        .id(`chat-bar-submit-${addr}`)
+        .w_full()
+        .px(10)
+        .py(5)
+        .mt(2)
+        .rounded(6)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(11.5)
+        .font_semibold()
+        .bg(readyToSend ? t.accent : t.raised)
+        .border_1()
+        .border_color(readyToSend ? t.accent : t.border)
+        .text_color(readyToSend ? t.background : t.foreground)
+        .hover((el) => el.bg(readyToSend ? t.accent : t.hover).border_color(t.accent))
+        .tooltip("Confirmar opções selecionadas (Enter)")
+        .on_click((_e, cx) => this.submitMulti(a, cx))
+        .child(submitLabel)
+      : null;
+
     const optionsEl = options.length > 0
       ? (shortOpts
         ? h_flex().w_full().min_w(0).gap(6).flex_wrap().children(options.map(optBtn))
-        : v_flex().w_full().min_w(0).gap(4).children(options.map(optBtn)))
+        : v_flex().w_full().min_w(0).gap(4)
+          .children(options.map(optBtn))
+          .when(Boolean(submitBtn), (el) => el.child(submitBtn)))
       : null;
 
     return v_flex()
@@ -623,6 +841,11 @@ export default class ChatBar extends View {
           cx.stop_propagation();
           if (addr !== "__preview__") run("pane.focus", { terminal: addr });
           else this.returnFocus();
+          return;
+        }
+        if (!typing && isMulti && (k === "space" || k === " ") && selIdx >= 0) {
+          cx.stop_propagation();
+          this.toggleOption(a, options[selIdx], cx);
           return;
         }
         if (!typing && options.length > 1) {
