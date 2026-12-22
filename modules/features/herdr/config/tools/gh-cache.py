@@ -189,13 +189,13 @@ query($owner:String!, $name:String!, $num:Int!) {{
       __typename
       ... on PullRequest {{
         {PR_OPEN_FIELDS}
-        comments(first: 100) {{
+        commentItems: comments(first: 100) {{
           nodes {{ id author {{ login }} body createdAt updatedAt }}
         }}
       }}
       ... on Issue {{
         {ISSUE_FIELDS}
-        comments(first: 100) {{
+        commentItems: comments(first: 100) {{
           nodes {{ id author {{ login }} body createdAt updatedAt }}
         }}
       }}
@@ -977,7 +977,7 @@ def upsert_single_item(
         return None
     typename = node.get("__typename")
     item = normalize_pr(node) if typename == "PullRequest" else normalize_issue(node)
-    raw_comments = (node.get("comments") or {}).get("nodes") or []
+    raw_comments = (node.get("commentItems") or {}).get("nodes") or []
     comments = [
         {
             "id": str(c["id"]),
