@@ -12,8 +12,35 @@
   # the same from the working tree for hot reload, and lints every reference
   # between mods, layouts and keys; the same lint gates the system build.
   flake.modules.nixos.herdr =
-    { pkgs, lib, ... }:
+    {
+      pkgs,
+      config,
+      lib,
+      ...
+    }:
     let
+      jsonFormat = pkgs.formats.json { };
+      normalUsers = lib.filter (u: u.isNormalUser) (lib.attrValues config.users.users);
+
+      # Merged into writable ~/.gemini/config/hooks.json on activation so user
+      # hooks added via agy's `/hooks` UI are preserved alongside this entry.
+      agyHooksPatch = jsonFormat.generate "herdr-agy-hooks-patch.json" {
+        herdr-image-preview = {
+          PostToolUse = [
+            {
+              matcher = "read_file|view_file";
+              hooks = [
+                {
+                  type = "command";
+                  command = "python3 ~/.config/herdr-app/mods/image-strip/hook.py";
+                  timeout = 10;
+                }
+              ];
+            }
+          ];
+        };
+      };
+
       materialIcons = import ./_material-icons.nix { inherit pkgs; };
 
       # Files built by Nix, by their path under lib/. The repo keeps a
@@ -117,5 +144,23 @@
           };
         }
       ];
+
+      system.activationScripts.herdrAgyHooks = lib.stringAfter [ "users" ] ''
+        ${lib.concatMapStringsSep "\n" (u: ''
+          dir=${lib.escapeShellArg "${u.home}/.gemini/config"}
+          target="$dir/hooks.json"
+          mkdir -p "$dir"
+          chown --reference=${lib.escapeShellArg u.home} "$dir"
+          tmp="$target.tmp.$$"
+          if [ -s "$target" ] && ${pkgs.jq}/bin/jq -s '.[0] * .[1]' "$target" ${agyHooksPatch} >"$tmp" 2>/dev/null; then
+            mv "$tmp" "$target"
+          else
+            rm -f "$tmp"
+            cp ${agyHooksPatch} "$target"
+          fi
+          chown --reference=${lib.escapeShellArg u.home} "$target"
+          chmod 644 "$target"
+        '') normalUsers}
+      '';
     };
 }

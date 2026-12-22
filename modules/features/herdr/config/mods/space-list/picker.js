@@ -1,7 +1,7 @@
 // Space context menu (with Customize icon + color swatches) and Icon/Appearance picker dialog.
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { run, props, openOverlay, closeOverlay, theme, shared, setShared, spaces, panes, exec } from "herdr";
+import { run, props, openOverlay, closeOverlay, theme, shared, setShared, spaces, panes, exec, home } from "herdr";
 import {
   MARK,
   EXTRA_COLORS,
@@ -138,6 +138,22 @@ export class SpaceContextMenu {
       .child(item("sm-icon", "layers", "Customize icon…", false, () => { this.dismiss(); openSpaceIconPicker(space, this.repoKey); }))
       .when(!this.isWorktree, (el) => el.child(
         item("sm-pin", this.isPinned ? "pin-off" : "pin", this.isPinned ? "Unpin space" : "Pin space", false, () => this.togglePin()),
+      ))
+      .when(!this.machine && (this.spaceName === ".dots" || /(?:^|\/)\.dots$/.test(this.folder)), (el) => el.child(
+        item("sm-rebuild", "terminal", "Pull & Rebuild NixOS", false, () => {
+          this.dismiss();
+          const folder = this.folder || `${String(home() || "").replace(/\/+$/, "")}/.dots`;
+          run("tab.new", {
+            name: "NixOS Rebuild",
+            space: this.spaceId,
+            folder,
+            argv: [
+              "bash",
+              "-c",
+              'printf "\\033[1;36m==> Pulling & rebuilding NixOS (.#$(hostname))...\\033[0m\\n" && git pull --ff-only && sudo nixos-rebuild switch --flake ".#$(hostname)"',
+            ],
+          });
+        }),
       ))
       .when(Boolean(this.gitKind), (el) => el
         .child(div().h(1).my(3).mx(6).bg(t.border))

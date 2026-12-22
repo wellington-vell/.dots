@@ -2,7 +2,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, panes, focused, theme, run, exec, hc, keys, window, shared, setShared, appHome, nextCommand, openOverlay, checking, notify } from "herdr";
+import { spaces, agents, panes, focused, theme, run, exec, hc, home, keys, window, shared, setShared, appHome, nextCommand, openOverlay, checking, notify } from "herdr";
 import { USAGE_EVERY, claudeCredsSnapshot, claudeUsage, grokUsage, antigravityUsage, backoff } from "./usage.js";
 import { WINDOW, sample } from "./system.js";
 import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
@@ -139,6 +139,21 @@ export default class CcStatus extends View {
           if (what.length) notify({ title: `Refreshing ${what.join(" & ")}`, level: "info", timeout: 2000 });
         }
         if (c === "usage") this.usage(cx, true);
+        if (c === "nixos-rebuild") {
+          const norm = (s) => String(s || "").replace(/\/+$/, "");
+          const folder = `${norm(home())}/.dots`;
+          const space = spaces().find((s) => !s.machine && (norm(s.folder) === folder || s.name === ".dots")) ?? null;
+          run("tab.new", {
+            name: "NixOS Rebuild",
+            ...(space ? { space: space.id } : {}),
+            folder,
+            argv: [
+              "bash",
+              "-c",
+              'printf "\\033[1;36m==> Pulling & rebuilding NixOS (.#$(hostname))...\\033[0m\\n" && git pull --ff-only && sudo nixos-rebuild switch --flake ".#$(hostname)"',
+            ],
+          });
+        }
         if (c === "settings") openOverlay({ mod: "settings-dialog", kind: "dialog", width: 640, height: 0.78 });
         if (c === "prefix-space" || c === "prefix-b") {
           const key = c === "prefix-space" ? "ctrl-space" : "ctrl-b";

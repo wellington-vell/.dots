@@ -7,7 +7,7 @@
 
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
-import { spaces, panes, exec, run, knownAgents, theme, settings, props, openOverlay, closeOverlay, shared, setShared } from "herdr";
+import { spaces, panes, exec, run, home, knownAgents, theme, settings, props, openOverlay, closeOverlay, shared, setShared } from "herdr";
 import { parseRichBody, } from "./lib/rich/media.js";
 import { prewarmBlocks, estimateBlocksHeight } from "./lib/rich/markdown.js";
 import { highlightCode, getCachedHighlight } from "./lib/rich/highlight.js";
@@ -295,6 +295,7 @@ const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
       canBeRebased
       viewerCanUpdateBranch
       baseRef { target { oid } }
+      headRef { id name }
       headRefOid
       isCrossRepository
       merged
@@ -412,6 +413,7 @@ const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
       timelineItems(first: 100, itemTypes: [
         ADDED_TO_STACK_EVENT, REMOVED_FROM_STACK_EVENT,
         READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT, MERGED_EVENT,
+        HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT,
         REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT,
         ${COMMON_TIMELINE_TYPES}
       ]) {
@@ -444,6 +446,17 @@ const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
             createdAt
             mergeRefName
             commit { oid abbreviatedOid commitUrl }
+            actor { login avatarUrl }
+          }
+          ... on HeadRefDeletedEvent {
+            id
+            createdAt
+            headRefName
+            actor { login avatarUrl }
+          }
+          ... on HeadRefRestoredEvent {
+            id
+            createdAt
             actor { login avatarUrl }
           }
           ... on ReviewRequestedEvent {
@@ -1108,6 +1121,8 @@ export default class GhView extends RichView {
     this.mergeDeleteBranch = false;
     this.mergeAdminBypass = false;
     this.merging = false;
+    this.reverting = false;
+    this.branchBusy = null;
     this.updatingBranch = false;
     this.markingReady = false;
     this.mergeError = null;
@@ -1363,11 +1378,13 @@ export default class GhView extends RichView {
             }
             if (prNode) {
               prMeta = {
+                id: prNode.id || "",
                 mergeable: String(prNode.mergeable || pr?.mergeable || "UNKNOWN").toUpperCase(),
                 mergeStateStatus: String(prNode.mergeStateStatus || pr?.mergeStateStatus || "UNKNOWN").toUpperCase(),
                 canBeRebased: Boolean(prNode.canBeRebased),
                 viewerCanUpdateBranch: Boolean(prNode.viewerCanUpdateBranch),
                 baseRefTipOid: prNode.baseRef?.target?.oid || "",
+                headRefExists: Boolean(prNode.headRef?.name),
                 headRefOid: prNode.headRefOid || "",
                 isCrossRepository: Boolean(prNode.isCrossRepository),
                 merged: Boolean(prNode.merged),
@@ -1580,6 +1597,18 @@ export default class GhView extends RichView {
                   mergeRefName: ev.mergeRefName || pr?.baseRefName || "main",
                   commitShort: ev.commit?.abbreviatedOid || "",
                   commitUrl: ev.commit?.commitUrl || "",
+                  at,
+                });
+                continue;
+              }
+              if (tn === "HeadRefDeletedEvent" || tn === "HeadRefRestoredEvent") {
+                timelineEvents.push({
+                  id: `tev-${ev.id || `${tn}-${ev.createdAt}`}`,
+                  kind: "timeline_event",
+                  eventType: tn === "HeadRefDeletedEvent" ? "head_ref_deleted" : "head_ref_restored",
+                  actor,
+                  avatarUrl,
+                  headRefName: ev.headRefName || pr?.headRefName || "",
                   at,
                 });
                 continue;
@@ -3932,19 +3961,71 @@ export default class GhView extends RichView {
         div().child("reopened this"),
       ];
     } else if (t === "merged") {
-      iconBadge = badge(ICON.prMerged, "#ffffff", gh.mergedBg, null);
-      content = [
-        this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20),
-        actorLink(ev.actor),
-        div().child("merged commit"),
-        ...(ev.commitShort ? [
-          div().font_family(mono).text_size(12).text_color(gh.fg)
-            .when(Boolean(ev.commitUrl), (el) => el.cursor_pointer().hover((s) => s.text_color(gh.link).underline()).on_click(() => openUrl(ev.commitUrl)))
-            .child(ev.commitShort),
-        ] : []),
-        div().child("into"),
-        div().px(6).py(1).rounded(5).bg(gh.branchBg).font_family(mono).text_size(11.5).text_color(gh.branchFg).child(ev.mergeRefName || "main"),
-      ];
+      const viewerPermission = String(this.repoMergeMeta?.viewerPermission || "").toUpperCase();
+      const hasWriteAccess = !viewerPermission || !["READ", "NONE"].includes(viewerPermission);
+      const prState = String(this.pr?.state || this.issue?.state || "").toUpperCase();
+      const canRevert = isPr && prState === "MERGED" && hasWriteAccess && Boolean(this.prMeta?.id);
+      return v_flex().id(ev.id).flex_none().w_full()
+        .child(h_flex().w_full().pl(iconColPad).pr(4).py(6).gap(10).items_center()
+          .child(badge(ICON.prMerged, "#ffffff", gh.mergedBg, null))
+          .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap().text_size(13).text_color(gh.fgMuted)
+            .child(this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20))
+            .child(actorLink(ev.actor))
+            .child(div().child("merged commit"))
+            .when(Boolean(ev.commitShort), (el) => el.child(
+              div().font_family(mono).font_semibold().text_size(12).text_color(gh.fgStrong)
+                .when(Boolean(ev.commitUrl), (c) => c.cursor_pointer().hover((s) => s.text_color(gh.link).underline()).on_click(() => openUrl(ev.commitUrl)))
+                .child(ev.commitShort)
+            ))
+            .child(div().child("into"))
+            .child(div().px(6).py(1).rounded(5).bg(gh.branchBg).font_family(mono).text_size(11.5).text_color(gh.branchFg).child(ev.mergeRefName || "main"))
+            .when(Boolean(ev.at), (el) => el.child(div().child(ago(ev.at)))))
+          .when(canRevert, (el) => el.child(
+            h_flex().id(`${ev.id}-revert`).flex_none().h(28).px(12).rounded(6)
+              .bg(gh.raised).border_1().border_color(gh.border)
+              .text_size(12).font_semibold().text_color(gh.fg).items_center()
+              .tooltip("Create a new pull request to revert these changes")
+              .when(!this.reverting, (b) => b.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click((_e, cx2) => this.revertPullRequest(cx2)))
+              .when(this.reverting, (b) => b.opacity(0.6))
+              .child(this.reverting ? "Reverting…" : "Revert")
+          )))
+        .child(div().w_full().mt(4).h(2).bg(gh.borderMuted));
+    } else if (t === "head_ref_deleted" || t === "head_ref_restored") {
+      const viewerPermission = String(this.repoMergeMeta?.viewerPermission || "").toUpperCase();
+      const hasWriteAccess = !viewerPermission || !["READ", "NONE"].includes(viewerPermission);
+      const branch = ev.headRefName || this.pr?.headRefName || "";
+      const lastDeletedId = t === "head_ref_deleted"
+        ? ([...this.timeline].reverse().find((x) => x.kind === "timeline_event" && x.eventType === "head_ref_deleted")?.id ?? null)
+        : null;
+      const canRestore = t === "head_ref_deleted"
+        && ev.id === lastDeletedId
+        && Boolean(branch)
+        && Boolean(this.prMeta?.headRefOid)
+        && !this.prMeta?.headRefExists
+        && !this.prMeta?.isCrossRepository
+        && hasWriteAccess;
+      return v_flex().id(ev.id).flex_none().w_full()
+        .child(h_flex().w_full().pl(iconColPad).pr(4).py(6).gap(10).items_center()
+          .child(badge(ICON.gitBranch))
+          .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap().text_size(13).text_color(gh.fgMuted)
+            .child(this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20))
+            .child(actorLink(ev.actor))
+            .child(div().child(t === "head_ref_deleted" ? "deleted the" : "restored the"))
+            .when(Boolean(branch), (el) => el.child(
+              div().px(6).py(1).rounded(5).bg(gh.branchBg).font_family(mono).text_size(11.5).text_color(gh.branchFg).child(branch)
+            ))
+            .child(div().child("branch"))
+            .when(Boolean(ev.at), (el) => el.child(div().child(ago(ev.at)))))
+          .when(canRestore, (el) => el.child(
+            h_flex().id(`${ev.id}-restore`).flex_none().h(28).px(12).rounded(6)
+              .bg(gh.raised).border_1().border_color(gh.border)
+              .text_size(12).font_semibold().text_color(gh.fg).items_center()
+              .tooltip(`Restore ${branch} at ${String(this.prMeta.headRefOid).slice(0, 7)}`)
+              .when(!this.branchBusy, (b) => b.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click((_e, cx2) => this.restoreHeadBranch(branch, cx2)))
+              .when(Boolean(this.branchBusy), (b) => b.opacity(0.6))
+              .child(this.branchBusy === "restore" ? "Restoring…" : "Restore branch")
+          )))
+        .when(t === "head_ref_deleted", (el) => el.child(div().w_full().pl(showAvatars ? 48 : 0).mt(2).child(div().w_full().h(1).bg(gh.borderSubtle))));
     } else if (t === "ready_for_review" || t === "convert_to_draft") {
       iconBadge = badge(t === "ready_for_review" ? ICON.eye : ICON.prDraft);
       content = [
@@ -4330,6 +4411,124 @@ export default class GhView extends RichView {
       ));
   }
 
+  revertPullRequest(cx) {
+    const p = this.p;
+    const prId = this.prMeta?.id;
+    if (!p?.repoName || !prId || this.reverting) return;
+    this.reverting = true;
+    this.mergeError = null;
+    cx.notify();
+    const seq = this.seq;
+    cx.spawn(async (cx) => {
+      const mutation = `mutation($id:ID!) {
+        revertPullRequest(input:{ pullRequestId:$id }) {
+          revertPullRequest { number title url }
+        }
+      }`;
+      const r = await exec("gh", ["api", "graphql", "-f", `id=${prId}`, "-f", `query=${mutation}`], { cwd: "/tmp", timeout: 30_000 })
+        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e), stdout: "" }));
+      if (this.seq !== seq) return;
+      this.reverting = false;
+      let rev = null;
+      let errMsg = "";
+      try {
+        const parsed = JSON.parse(r.stdout || "{}");
+        rev = parsed?.data?.revertPullRequest?.revertPullRequest ?? null;
+        if (parsed?.errors?.length) errMsg = String(parsed.errors[0]?.message || "");
+      } catch {}
+      if (r.code !== 0 || !rev?.number) {
+        this.mergeError = (errMsg || r.stderr || "Could not create revert pull request").trim().split("\n")[0].slice(0, 180);
+        cx.notify();
+        return;
+      }
+      setShared("hub.github.request", Date.now());
+      openGhTab("pr", {
+        repoName: p.repoName,
+        repo: p.repo || null,
+        number: Number(rev.number),
+        title: rev.title || `Revert #${p.number}`,
+        url: rev.url || `https://github.com/${p.repoName}/pull/${rev.number}`,
+      });
+      this.load(cx);
+    });
+  }
+
+  restoreHeadBranch(branchName, cx) {
+    const p = this.p;
+    const sha = this.prMeta?.headRefOid;
+    if (!p?.repoName || !branchName || !sha || this.branchBusy) return;
+    this.branchBusy = "restore";
+    this.mergeError = null;
+    cx.notify();
+    const seq = this.seq;
+    cx.spawn(async (cx) => {
+      const r = await exec("gh", [
+        "api", "-X", "POST", `repos/${p.repoName}/git/refs`,
+        "-f", `ref=refs/heads/${branchName}`,
+        "-f", `sha=${sha}`,
+      ], { cwd: "/tmp", timeout: 20_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e), stdout: "" }));
+      if (this.seq !== seq) return;
+      this.branchBusy = null;
+      if (r.code !== 0) {
+        let msg = "";
+        try { msg = JSON.parse(r.stdout || "{}")?.message || ""; } catch {}
+        this.mergeError = (msg || r.stderr || `Could not restore branch ${branchName}`).trim().split("\n")[0].slice(0, 180);
+        cx.notify();
+        return;
+      }
+      setShared("hub.github.request", Date.now());
+      this.load(cx);
+    });
+  }
+
+  deleteHeadBranch(branchName, cx) {
+    const p = this.p;
+    if (!p?.repoName || !branchName || this.branchBusy) return;
+    this.branchBusy = "delete";
+    this.mergeError = null;
+    cx.notify();
+    const seq = this.seq;
+    const refPath = branchName.split("/").map(encodeURIComponent).join("/");
+    cx.spawn(async (cx) => {
+      const r = await exec("gh", [
+        "api", "-X", "DELETE", `repos/${p.repoName}/git/refs/heads/${refPath}`,
+      ], { cwd: "/tmp", timeout: 20_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e), stdout: "" }));
+      if (this.seq !== seq) return;
+      this.branchBusy = null;
+      if (r.code !== 0) {
+        let msg = "";
+        try { msg = JSON.parse(r.stdout || "{}")?.message || ""; } catch {}
+        this.mergeError = (msg || r.stderr || `Could not delete branch ${branchName}`).trim().split("\n")[0].slice(0, 180);
+        cx.notify();
+        return;
+      }
+      setShared("hub.github.request", Date.now());
+      this.load(cx);
+    });
+  }
+
+  isDotsRepo() {
+    return /(?:^|\/)\.dots$/i.test(String(this.p?.repoName || ""))
+      || /(?:^|\/)\.dots$/i.test(String(this.p?.repo || ""));
+  }
+
+  rebuildNixos() {
+    const norm = (s) => String(s || "").replace(/\/+$/, "");
+    const folder = norm(this.p?.repo) || `${norm(home())}/.dots`;
+    const allSpaces = spaces();
+    const space = allSpaces.find((s) => !s.machine && (norm(s.folder) === folder || s.name === ".dots")) ?? null;
+    run("tab.new", {
+      name: "NixOS Rebuild",
+      ...(space ? { space: space.id } : {}),
+      folder,
+      argv: [
+        "bash",
+        "-c",
+        'printf "\\033[1;36m==> Pulling & rebuilding NixOS (.#$(hostname))...\\033[0m\\n" && git pull --ff-only && sudo nixos-rebuild switch --flake ".#$(hostname)"',
+      ],
+    });
+  }
+
   renderMergeBox(gh, mono, showAvatars, checks, failedChecks, pendingChecks, cx) {
     if (!this.pr) return null;
     const state = String(this.pr.state || (this.issue?.state || "open")).toUpperCase();
@@ -4575,16 +4774,47 @@ export default class GhView extends RichView {
         );
       }
     } else if (state === "MERGED") {
-      const mergedBy = this.prMeta?.mergedBy?.login || this.pr?.mergedBy?.login || "";
-      const mergedAt = this.prMeta?.mergedAt || this.pr?.mergedAt || "";
+      const headExists = Boolean(this.prMeta?.headRefExists);
+      const canDeleteBranch = headExists && Boolean(headRef) && !this.prMeta?.isCrossRepository && hasWriteAccess;
+      const mergedSub = canDeleteBranch
+        ? `You're all set — the ${headRef} branch can be safely deleted.`
+        : "You're all set — the branch has been merged.";
       rows.push(
-        h_flex().id("ghv-mb-merged").w_full().px(16).py(14).gap(12).items_center()
-          .child(statusBadge(gh.mergedBg, ICON.prMerged, "#ffffff"))
-          .child(v_flex().flex_1().min_w(0).gap(2)
-            .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("Pull request successfully merged and closed"))
-            .child(div().text_size(12.5).text_color(gh.fgMuted).child(
-              `Merged${mergedBy ? ` by ${mergedBy}` : ""}${mergedAt ? ` ${ago(mergedAt)}` : ""} into ${baseRef}.`
+        v_flex().id("ghv-mb-merged").w_full().px(16).py(14).gap(10)
+          .child(h_flex().w_full().gap(12).items_center()
+            .when(!showAvatars, (el) => el.child(statusBadge(gh.mergedBg, ICON.prMerged, "#ffffff")))
+            .child(v_flex().flex_1().min_w(0).gap(3)
+              .child(div().text_size(14).font_semibold().text_color(gh.fgStrong).child("Pull request successfully merged and closed"))
+              .child(div().text_size(12.5).text_color(gh.fgMuted).child(mergedSub)))
+            .when(canDeleteBranch || this.isDotsRepo(), (el) => el.child(
+              h_flex().flex_none().gap(8).items_center()
+                .when(canDeleteBranch, (b) => b.child(
+                  h_flex().id("ghv-mb-del-branch").flex_none().h(28).px(12).rounded(6)
+                    .bg(gh.raised).border_1().border_color(gh.border)
+                    .text_size(12).font_semibold().text_color(gh.fg).items_center()
+                    .tooltip(`Delete remote branch ${headRef}`)
+                    .when(!this.branchBusy, (btn) => btn.cursor_pointer().hover((s) => s.bg(gh.hover)).on_click((_e, cx2) => this.deleteHeadBranch(headRef, cx2)))
+                    .when(Boolean(this.branchBusy), (btn) => btn.opacity(0.6))
+                    .child(this.branchBusy === "delete" ? "Deleting…" : "Delete branch")
+                ))
+                .when(this.isDotsRepo(), (b) => b.child(
+                  h_flex().id("ghv-mb-rebuild").flex_none().h(28).px(12).gap(6).rounded(6)
+                    .bg(gh.raised).border_1().border_color(gh.border)
+                    .text_size(12).font_semibold().text_color(gh.fg).items_center()
+                    .cursor_pointer().hover((s) => s.bg(gh.hover))
+                    .tooltip("Open a new terminal in .dots and run git pull --ff-only && sudo nixos-rebuild switch --flake .#$(hostname)")
+                    .on_click(() => this.rebuildNixos())
+                    .child(svg("mods/workspace-chrome/terminal.svg").size(12).flex_none().text_color(gh.fgMuted))
+                    .child("Pull & Rebuild")
+                ))
             )))
+          .when(Boolean(this.mergeError), (el) => el.child(
+            h_flex().id("ghv-merge-err").w_full().px(12).py(8).gap(8).items_center().rounded(6)
+              .bg(gh.delBg).border_1().border_color(gh.delFg)
+              .child(div().flex_1().min_w(0).text_size(12).text_color(gh.delFg).child(this.mergeError))
+              .child(div().id("ghv-merge-err-x").px(6).py(2).rounded(4).text_size(11.5).text_color(gh.delFg).cursor_pointer()
+                .on_click((_e, cx2) => { this.mergeError = null; cx2.notify(); }).child("✕"))
+          ))
       );
     } else if (state === "CLOSED") {
       rows.push(
@@ -4859,8 +5089,10 @@ export default class GhView extends RichView {
         div().w_full().when(ri > 0, (el) => el.border_t(1).border_color(gh.borderMuted)).child(row)
       ));
 
-    const connector = div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(20)
-      .child(div().w(2).h_full().bg(gh.borderMuted));
+    const connector = state === "MERGED"
+      ? div().flex_none().w_full().h(12)
+      : div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(20)
+          .child(div().w(2).h_full().bg(gh.borderMuted));
 
     if (!showAvatars) {
       return v_flex().id("ghv-merge-wrap").flex_none().w_full()
@@ -6964,6 +7196,9 @@ export default class GhView extends RichView {
                 .child(div().child(`opened ${ago(this.issue.created_at)} · ${convCount} comment${convCount === 1 ? "" : "s"}`)))))
           // Right controls
           .child(h_flex().flex_none().gap(6).items_center()
+            .when(this.isDotsRepo(), (el) => el.child(
+              headerBtn("ghv-rebuild", "Pull & Rebuild", () => this.rebuildNixos(), "mods/workspace-chrome/terminal.svg")
+            ))
             .when(Boolean(this.issue?.html_url || p.url), (el) => el.child(
               headerBtn("ghv-web", "Open in Browser", () => openUrl(this.issue?.html_url || p.url), ICON.external)
             ))
@@ -7072,9 +7307,13 @@ export default class GhView extends RichView {
             ))
             // Commits, Activity Events, Comments, Reviews, and nested Review Threads timeline
             .children(this.timeline.map((item, idx) => {
+              const prevItem = idx > 0 ? this.timeline[idx - 1] : null;
+              const prevEndedLine = prevItem?.kind === "timeline_event" && prevItem.eventType === "merged";
               const showConn = idx > 0;
-              const connector = div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(16)
-                .child(div().w(2).h_full().bg(gh.borderMuted));
+              const connector = prevEndedLine
+                ? div().flex_none().w_full().h(10)
+                : div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(16)
+                    .child(div().w(2).h_full().bg(gh.borderMuted));
               if (item.kind === "commit_group") {
                 return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
                   .when(showConn, (el) => el.child(connector))

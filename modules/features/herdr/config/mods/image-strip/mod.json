@@ -1,0 +1,20 @@
+{
+  "place": "none",
+  "title": "Image Strip",
+  "link_handlers": [
+    {
+      "kind": "file",
+      "pattern": "(?i)\\.(?:png|jpe?g|jfif|gif|webp|bmp|ico|svg|avif|heic|heif|tiff?)$"
+    }
+  ],
+  "palette": [
+    {
+      "id": "open",
+      "label": "Open Latest Image Preview"
+    },
+    {
+      "id": "dismiss",
+      "label": "Dismiss Image Strip"
+    }
+  ]
+}

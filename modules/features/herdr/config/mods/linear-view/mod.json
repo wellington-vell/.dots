@@ -1,1 +1,11 @@
-{ "place": "none", "focusable": true, "title": "Linear Viewer" }
+{
+  "place": "none",
+  "focusable": true,
+  "title": "Linear Viewer",
+  "link_handlers": [
+    {
+      "kind": "url",
+      "pattern": "(?i)^https?://linear\\.app/[^/]+/issue/[A-Za-z][A-Za-z0-9]*-\\d+(?:[/?#].*)?$"
+    }
+  ]
+}

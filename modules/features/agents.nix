@@ -36,6 +36,14 @@
         voiceEnabled = true;
       };
 
+      # Merged into writable ~/.gemini/antigravity-cli/settings.json on activation
+      # so agy can still mutate runtime keys (model, permissions, workspaces, ...).
+      # `altScreenMode = "always"` enables full-screen (altscreen) rendering, which
+      # pins the active user prompt strip at the top of the viewport while scrolling.
+      agySettingsPatch = jsonFormat.generate "agy-settings-patch.json" {
+        altScreenMode = "always";
+      };
+
       unstable = import inputs.nixpkgs-unstable {
         inherit (pkgs.stdenv.hostPlatform) system;
         config.allowUnfreePredicate =
@@ -122,6 +130,24 @@
           fi
           chown --reference=${lib.escapeShellArg u.home} "$target"
           chmod 644 "$target"
+        '') normalUsers}
+      '';
+
+      system.activationScripts.agySettings = lib.stringAfter [ "users" ] ''
+        ${lib.concatMapStringsSep "\n" (u: ''
+          dir=${lib.escapeShellArg "${u.home}/.gemini/antigravity-cli"}
+          target="$dir/settings.json"
+          mkdir -p "$dir"
+          chown --reference=${lib.escapeShellArg u.home} "$dir"
+          tmp="$target.tmp.$$"
+          if [ -s "$target" ] && ${pkgs.jq}/bin/jq -s '.[0] * .[1]' "$target" ${agySettingsPatch} >"$tmp" 2>/dev/null; then
+            mv "$tmp" "$target"
+          else
+            rm -f "$tmp"
+            cp ${agySettingsPatch} "$target"
+          fi
+          chown --reference=${lib.escapeShellArg u.home} "$target"
+          chmod 600 "$target"
         '') normalUsers}
       '';
     };

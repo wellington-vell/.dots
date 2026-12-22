@@ -79,6 +79,7 @@ export default class ChatBar extends View {
     this.screens = {};         // address -> parsed screen ({ loading, summary, lines, options, card, sent, error })
     this.preview = null;
     this.focusedSlot = -1;
+    this.hoveredOpt = null;    // "${address}:${key}" of hovered option pill
     this.selectedOpt = {};     // address -> highlighted option index when card has options
     this.activeList = [];
     this.reads = 0;
@@ -441,10 +442,16 @@ export default class ChatBar extends View {
 
     const optBtn = (o, idx) => {
       const primary = !typing && idx === selIdx;
+      const optId = `${addr}:${o.key}`;
+      const expanded = !shortOpts && (this.hoveredOpt === optId || (isFocused && primary));
       return div()
         .id(`chat-bar-opt-${addr}-${o.key}`)
+        .when(!shortOpts, (el) => el.w_full())
+        .min_w(0)
+        .max_w_full()
+        .overflow_hidden()
         .px(8)
-        .py(4)
+        .py(expanded ? 6 : 4)
         .min_h(24)
         .flex()
         .items_center()
@@ -456,24 +463,38 @@ export default class ChatBar extends View {
         .border_color(primary ? t.accent : t.border)
         .text_color(t.foreground)
         .hover((el) => el.bg(t.hover).border_color(t.accent))
+        .on_hover((over, cx) => {
+          const next = over ? optId : (this.hoveredOpt === optId ? null : this.hoveredOpt);
+          if (next !== this.hoveredOpt) {
+            this.hoveredOpt = next;
+            cx.notify();
+          }
+        })
         .tooltip(`Responder com opção ${o.key}`)
         .on_click((_e, cx) => {
           this.send(a, ["keys", addr, o.key], `"${o.label}"`, cx);
           if (isFocused) this.returnFocus();
         })
-        .child(div().whitespace_normal().child(o.label));
+        .child(
+          shortOpts
+            ? div().min_w(0).truncate().child(o.label)
+            : expanded
+              ? div().flex_1().min_w(0).whitespace_normal().line_height(1.35).child(o.label)
+              : div().flex_1().min_w(0).truncate().child(o.label),
+        );
     };
 
     const optionsEl = options.length > 0
       ? (shortOpts
-        ? h_flex().w_full().gap(6).flex_wrap().children(options.map(optBtn))
-        : v_flex().w_full().gap(4).children(options.map(optBtn)))
+        ? h_flex().w_full().min_w(0).gap(6).flex_wrap().children(options.map(optBtn))
+        : v_flex().w_full().min_w(0).gap(4).children(options.map(optBtn)))
       : null;
 
     return v_flex()
       .id(`chat-bar-card-${addr}`)
       .w(CARD_W)
       .flex_none()
+      .overflow_hidden()
       .p(12)
       .gap(8)
       .rounded(10)

@@ -1,0 +1,10 @@
+{
+  "place": "none",
+  "focusable": true,
+  "title": "Terminal Search",
+  "overlay": {
+    "kind": "dialog",
+    "width": 780,
+    "height": 0.8
+  }
+}

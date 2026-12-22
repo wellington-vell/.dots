@@ -3,6 +3,11 @@
   "title": "Hub",
   "type": "row",
   "toast": "alert-toast",
+  "link_handlers": [
+    "github-view",
+    "linear-view",
+    "image-strip"
+  ],
   "titlebar": "none",
   "traffic_lights": [
     12,
@@ -100,6 +105,14 @@
                 "mod": "chat-bar"
               },
               "edge": "bottom",
+              "align": "end"
+            },
+            {
+              "id": "image-strip",
+              "content": {
+                "mod": "image-strip"
+              },
+              "edge": "top",
               "align": "end"
             }
           ],
