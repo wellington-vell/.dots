@@ -38,10 +38,11 @@
 
       # Merged into writable ~/.gemini/antigravity-cli/settings.json on activation
       # so agy can still mutate runtime keys (model, permissions, workspaces, ...).
-      # `altScreenMode = "always"` enables full-screen (altscreen) rendering, which
-      # pins the active user prompt strip at the top of the viewport while scrolling.
+      # Keep inline rendering (`"default"`) so agy does not capture the mouse and
+      # Herdr's native highlight-to-copy (`copy_on_select`) works identically to
+      # Claude Code across both chat history and the prompt box.
       agySettingsPatch = jsonFormat.generate "agy-settings-patch.json" {
-        altScreenMode = "always";
+        altScreenMode = "default";
       };
 
       unstable = import inputs.nixpkgs-unstable {
