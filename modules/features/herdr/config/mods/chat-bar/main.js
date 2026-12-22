@@ -4,7 +4,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, spaces, panes, focused, shared, setShared, theme, run, hc, settings, nextCommand, checking } from "herdr";
+import { agents, spaces, panes, terminals, focused, shared, setShared, theme, run, hc, settings, nextCommand, checking } from "herdr";
 import { parseScreen, parseDoneScreen, nextScreen, paragraphs, codey } from "./screen.js";
 
 const API_VERSION = 1;
@@ -20,12 +20,108 @@ function agentIcon(p, size, color) {
     : image(p.icon).w(size).h(size).flex_none();
 }
 
-function agentLabel(a) {
-  const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
-  return clean(a.program?.name)
-    || (a.title !== a.address && clean(a.title))
-    || (!/^\d+$/.test(clean(a.tab_name)) && clean(a.tab_name))
-    || a.address;
+const cleanAgentTitle = (s) => (s ?? "")
+  .replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "")
+  .trim();
+
+function isGenericSessionName(val, progName, progKey, addr) {
+  if (!val) return true;
+  if (val === addr) return true;
+  if (/^(?:tb)?\d+$/.test(val)) return true;
+  if (progName && val.toLowerCase() === progName.toLowerCase()) return true;
+  if (progKey && val.toLowerCase() === progKey.toLowerCase()) return true;
+  if (/^[~/]|^[A-Za-z]:\\/.test(val.replace(/^[^\p{L}\p{N}~/]+/u, ""))) return true;
+  if (val.includes("@")) return true;
+  return false;
+}
+
+function resolveSessionName({ agent, pane, tab, term }) {
+  const progName = agent?.program?.name ?? pane?.program?.name ?? term?.program?.name ?? "";
+  const progKey = agent?.program?.key ?? pane?.program?.key ?? term?.program?.key ?? "";
+  const addr = agent?.address ?? pane?.terminal ?? term?.address ?? "";
+
+  const rawPane = cleanAgentTitle(agent?.pane_name ?? pane?.name);
+  if (rawPane && !isGenericSessionName(rawPane, progName, progKey, addr)) return rawPane;
+
+  const rawTerm = cleanAgentTitle(term?.name);
+  if (rawTerm && !isGenericSessionName(rawTerm, progName, progKey, addr)) return rawTerm;
+
+  const rawTab = cleanAgentTitle(tab?.named ? tab.name : (agent?.tab_name ?? tab?.name));
+  if (rawTab && (tab?.named || !isGenericSessionName(rawTab, progName, progKey, addr))) {
+    if (!/^(?:tb)?\d+$/.test(rawTab) && (!progName || rawTab.toLowerCase() !== progName.toLowerCase())) {
+      return rawTab;
+    }
+  }
+
+  const liveTitle = cleanAgentTitle(agent?.title ?? pane?.title);
+  if (liveTitle && !isGenericSessionName(liveTitle, progName, progKey, addr)) return liveTitle;
+
+  return progName || addr || "Sessão";
+}
+
+function buildContext(allSpaces, allPanes, allTerms, allAgents) {
+  const spaceById = new Map(allSpaces.map((s) => [s.id, s]));
+  const tabById = new Map();
+  const tabNumById = new Map();
+  for (const s of allSpaces) {
+    (s.tabs ?? []).forEach((tb, i) => {
+      tabById.set(tb.id, tb);
+      tabNumById.set(tb.id, i + 1);
+    });
+  }
+  const paneByTerm = new Map();
+  for (const p of allPanes) {
+    if (p.terminal && !paneByTerm.has(p.terminal)) paneByTerm.set(p.terminal, p);
+  }
+  const termByAddr = new Map(allTerms.map((k) => [k.address, k]));
+  const agentByAddr = new Map(allAgents.map((a) => [a.address, a]));
+  const activeSpaceId = allSpaces.find((s) => s.active)?.id ?? null;
+  return { spaceById, tabById, tabNumById, paneByTerm, termByAddr, agentByAddr, activeSpaceId };
+}
+
+function sessionInfo(a, ctx) {
+  const pane = ctx.paneByTerm.get(a.address) ?? null;
+  const tabId = a.tab ?? pane?.tab ?? null;
+  const tab = tabId ? (ctx.tabById.get(tabId) ?? null) : null;
+  const term = ctx.termByAddr.get(a.address) ?? null;
+  const name = resolveSessionName({ agent: a, pane, tab, term });
+  const progName = a.program?.name ?? pane?.program?.name ?? "";
+  const space = a.space_name || (a.space ? ctx.spaceById.get(a.space)?.name : "") || "";
+  const tabNum = (tabId && ctx.tabNumById.get(tabId))
+    ?? (typeof a.tab_num === "number" ? a.tab_num : null);
+
+  // Walk immediate parent terminal to show coordinator breadcrumb when this session is a child/subagent.
+  let parentName = null;
+  const parentAddr = term?.parent ?? null;
+  if (parentAddr) {
+    const pTerm = ctx.termByAddr.get(parentAddr) ?? null;
+    const pPane = ctx.paneByTerm.get(parentAddr) ?? null;
+    const pTab = pPane?.tab ? (ctx.tabById.get(pPane.tab) ?? null) : null;
+    const pAgent = ctx.agentByAddr.get(parentAddr) ?? null;
+    if (pTerm || pPane || pAgent) {
+      const cand = resolveSessionName({ agent: pAgent, pane: pPane, tab: pTab, term: pTerm });
+      if (cand && cand !== name && (!progName || cand.toLowerCase() !== progName.toLowerCase())) {
+        parentName = cand;
+      }
+    }
+  }
+
+  const isGenericFallback = Boolean(progName && name.toLowerCase() === progName.toLowerCase());
+  const parts = [];
+  if (space) parts.push(parentName ? `${space} › ${parentName}` : space);
+  else if (parentName) parts.push(parentName);
+  if (isGenericFallback && a.address && a.address !== "__preview__") parts.push(a.address);
+  else if (!parentName && progName && !isGenericFallback) parts.push(progName);
+
+  const otherSpace = Boolean(a.space && ctx.activeSpaceId && a.space !== ctx.activeSpaceId);
+  return {
+    name,
+    space,
+    parentName,
+    tabNum,
+    subtitle: parts.join(" · "),
+    otherSpace,
+  };
 }
 
 function statusStyle(t, status) {
@@ -39,6 +135,8 @@ const PREVIEW_SAMPLES = {
     address: "__preview__",
     status: "error",
     space_name: "my-game",
+    pane_name: "camera-fix",
+    tab_num: 2,
     program: { name: "Codex", icon: "icons/codex.svg", tint: false },
     summary: "cargo test failed in crates/core_game/src/camera.rs:142 (2 tests failed).",
     options: [
@@ -50,6 +148,8 @@ const PREVIEW_SAMPLES = {
     address: "__preview__",
     status: "blocked",
     space_name: "sepro",
+    pane_name: "harness",
+    tab_num: 4,
     program: { name: "Claude Code", icon: "icons/claude.svg", tint: false },
     summary: "Do you want to apply the OAuth token refresh edit to apps/web/src/auth/login.ts?",
     options: [
@@ -62,6 +162,8 @@ const PREVIEW_SAMPLES = {
     address: "__preview__",
     status: "done",
     space_name: ".dots",
+    pane_name: "herdr-mods",
+    tab_num: 1,
     program: { name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
     summary: "Ajustei o contraste WCAG AA dos 4 spaces e pré-suavizei o ícone da sepro em 36×36.",
     options: [],
@@ -300,9 +402,13 @@ export default class ChatBar extends View {
       });
     }
 
+    const allSpaces = spaces();
+    const allPanes = panes();
+    const allTerms = terminals();
+
     // Agents currently visible on screen never show floating alerts.
-    const shownTab = spaces().find((s) => s.active)?.tabs?.find((tb) => tb.active)?.id;
-    const onScreen = new Set(panes().filter((p) => p.tab === shownTab && p.terminal).map((p) => p.terminal));
+    const shownTab = allSpaces.find((s) => s.active)?.tabs?.find((tb) => tb.active)?.id;
+    const onScreen = new Set(allPanes.filter((p) => p.tab === shownTab && p.terminal).map((p) => p.terminal));
     const focusedT = focused()?.terminal;
     const isVisible = (addr) => onScreen.has(addr) || addr === focusedT;
 
@@ -377,26 +483,28 @@ export default class ChatBar extends View {
 
     if (!active.length) return div();
 
+    const ctx = buildContext(allSpaces, allPanes, allTerms, all);
+
     return v_flex()
       .id("chat-bar")
       .items_end()
       .gap(8)
       .px(4)
       .pb(4)
-      .children(active.map((a) => this.card(t, a)));
+      .children(active.map((a) => this.card(t, a, ctx)));
   }
 
-  card(t, a) {
+  card(t, a, ctx) {
     const addr = a.address;
     const { color: sc, label: statusText } = statusStyle(t, a.status);
-    const name = agentLabel(a);
-    const space = a.space_name || "";
-    const title = space ? `${name} · ${space}` : name;
+    const info = sessionInfo(a, ctx);
+    const name = info.name;
+    const goTip = `Ir para ${name}${info.space ? ` (${info.space})` : ""}${info.tabNum ? ` · aba #${info.tabNum}` : ""}`;
     const screen = this.screens[addr];
     const slot = this.owner.indexOf(addr);
     const blocked = a.status === "blocked";
     const mono = settings().font_family ?? "JetBrains Mono";
-    const pic = agentIcon(a.program, 15, t.foreground);
+    const pic = agentIcon(a.program, 16, t.foreground);
 
     const options = this.optionsFor(a);
     const shortOpts = options.length > 0 && options.every((o) => o.label.length <= 26);
@@ -527,50 +635,93 @@ export default class ChatBar extends View {
           }
         }
       })
-      // Header: agent icon + name · space (click to jump), status pill, subtle close button
+      // Header: agent icon + session name + tab # + space/parent context (click to jump), status pill, close button
       .child(
-        h_flex().w_full().gap(7).items_center()
+        h_flex().w_full().gap(8).items_start()
           .child(
             h_flex()
               .id(`chat-bar-go-${addr}`)
               .flex_1()
               .min_w(0)
-              .gap(7)
+              .gap(8)
               .items_center()
               .cursor_pointer()
-              .tooltip("Ir para este agente")
+              .tooltip(goTip)
               .on_click(() => { if (addr !== "__preview__") run("pane.focus", { terminal: addr }); })
               .when(Boolean(pic), (el) => el.child(pic))
-              .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(title)),
+              .child(
+                v_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(1)
+                  .child(
+                    h_flex()
+                      .w_full()
+                      .min_w(0)
+                      .gap(6)
+                      .items_center()
+                      .child(div().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(name))
+                      .when(Boolean(info.tabNum), (el) => el.child(
+                        div()
+                          .flex_none()
+                          .px(4.5)
+                          .py(0.5)
+                          .rounded(4)
+                          .bg(t.raised)
+                          .border_1()
+                          .border_color(t.border)
+                          .text_size(10)
+                          .font_medium()
+                          .text_color(t.muted)
+                          .child(`#${info.tabNum}`),
+                      )),
+                  )
+                  .when(Boolean(info.subtitle), (el) => el.child(
+                    div()
+                      .w_full()
+                      .min_w(0)
+                      .truncate()
+                      .text_size(11)
+                      .text_color(info.otherSpace ? t.muted : t.dim)
+                      .child(info.subtitle),
+                  )),
+              ),
           )
           .child(
-            div()
+            h_flex()
               .flex_none()
-              .px(5)
-              .py(1)
-              .rounded(4)
-              .bg(sc + "26")
-              .text_size(10)
-              .font_semibold()
-              .text_color(sc)
-              .child(statusText),
-          )
-          .child(
-            div()
-              .id(`chat-bar-x-${addr}`)
-              .size(18)
-              .flex_none()
-              .rounded(4)
-              .flex()
+              .gap(5)
               .items_center()
-              .justify_center()
-              .cursor_pointer()
-              .text_size(11)
-              .text_color(t.dim)
-              .hover((el) => el.bg(t.hover).text_color(t.foreground))
-              .tooltip("Fechar")
-              .on_click((_e, cx) => { this.dismiss(a); cx.notify(); })
-              .child("×"),
+              .pt(1)
+              .child(
+                div()
+                  .flex_none()
+                  .px(5)
+                  .py(1)
+                  .rounded(4)
+                  .bg(sc + "26")
+                  .text_size(10)
+                  .font_semibold()
+                  .text_color(sc)
+                  .child(statusText),
+              )
+              .child(
+                div()
+                  .id(`chat-bar-x-${addr}`)
+                  .size(18)
+                  .flex_none()
+                  .rounded(4)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .cursor_pointer()
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .hover((el) => el.bg(t.hover).text_color(t.foreground))
+                  .tooltip("Fechar")
+                  .on_click((_e, cx) => { this.dismiss(a); cx.notify(); })
+                  .child("×"),
+              ),
           ),
       )
       // Question / finished summary
