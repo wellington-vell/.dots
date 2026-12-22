@@ -1,20 +1,212 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, focused, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, } from "herdr";
+import { spaces, panes, terminals, agents, focused, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
 import { tipWithKey, findNode } from "./lib/workspace.js";
 
 // Side panels: panel-rail draws their buttons and sends clicks here.
 const PANELS = ["inbox", "github", "linear", "files", "search", "changes"];
-const GAP = 3, MORE = 44, NEW_BTN = 26, DRAG_PX = 5;
+const GAP = 6, INNER_GAP = 3, MORE = 44, NEW_BTN = 26, DRAG_PX = 5;
 const OPEN_MS = 180, CLOSE_MS = 160, RAIL_MS = 170, FRAME_MS = 16;
 const DEFAULT_PANEL_W = 392, DEFAULT_SIDEBAR_W = 268;
 // When tabs don't fit, the ones that need you leave the bar last: then finished, working, idle.
 const KEEP = { blocked: 0, done: 1, working: 2 };
 
+const cleanAgentTitle = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
+const withAlpha = (color, aa) => (typeof color === "string" && color.startsWith("#") && color.length >= 7 ? color.slice(0, 7) + aa : color);
+
+function tabDisplayName(tab, pane) {
+  const prog = pane?.program?.name;
+  const rawName = /^tb\d+$/.test(tab.name) ? (prog ?? "Terminal") : tab.name;
+  const live = cleanAgentTitle(pane?.title);
+  const path = /^[~/]|^[A-Za-z]:\\/.test((pane?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const telling = live && live !== pane?.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== pane?.program?.key;
+  if (/^\d+$/.test(rawName) || rawName === prog || !tab.named) {
+    return pane?.name || (telling ? live : rawName) || prog || rawName;
+  }
+  return rawName;
+}
+
 // The Linear issue a tab works on, by its panes' branch (as linear-panel links them).
 function issueOf(tabId, issues, allPanes) {
   const branches = allPanes.filter((p) => p.tab === tabId && p.branch).map((p) => p.branch.toLowerCase());
   return issues.find((i) => branches.some((b) => b === (i.branchName ?? "").toLowerCase() || b.includes(i.identifier.toLowerCase())))?.identifier ?? null;
+}
+
+function subAgentStatus(k, agentStatuses) {
+  if (agentStatuses.has(k.address)) return agentStatuses.get(k.address);
+  const s = k.status;
+  return s === "error" ? "blocked" : s === "working" ? "working" : "idle";
+}
+
+// Build a multi-level hierarchy of tabs + live un-adopted sub-agents for the active space:
+// coordinator -> sub-coordinator -> subagents (arbitrary depth), preserving relative order.
+function buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusState) {
+  const termByAddr = new Map(allTerms.map((k) => [k.address, k]));
+  const agentStatuses = new Map(allAgents.map((a) => [a.address, a.status]));
+  const paneByTerm = new Map();
+  for (const p of allPanes) {
+    if (p.terminal && !paneByTerm.has(p.terminal)) paneByTerm.set(p.terminal, p);
+  }
+
+  const tabByTerm = new Map();
+  const tabNodes = new Map();
+  const orderedTabNodes = [];
+
+  for (let i = 0; i < shown.length; i++) {
+    const c = shown[i];
+    const tabPanes = allPanes.filter((p) => p.tab === c.id);
+    const leadPane = tabPanes.find((p) => p.program?.agent) ?? tabPanes.find((p) => p.focused) ?? tabPanes[0] ?? null;
+    const termAddrs = tabPanes.map((p) => p.terminal).filter(Boolean);
+    const program = leadPane?.program;
+    const node = {
+      kind: "tab",
+      id: `tab:${c.id}`,
+      tabId: c.id,
+      tab: c,
+      index: i + 1,
+      order: i,
+      leadAddr: leadPane?.terminal ?? null,
+      termAddrs,
+      name: tabDisplayName(c, leadPane),
+      icon: program?.icon ?? null,
+      tint: Boolean(program?.tint),
+      issue: issueOf(c.id, issues, allPanes),
+      status: c.status,
+      active: Boolean(c.active),
+      children: [],
+      parent: null,
+    };
+    tabNodes.set(c.id, node);
+    orderedTabNodes.push(node);
+    for (const addr of termAddrs) tabByTerm.set(addr, c.id);
+  }
+
+  // Collect live un-adopted sub-agents descending from any terminal in this space,
+  // skipping terminals that already live in a pane of another space.
+  const subNodes = new Map();
+  const visitedAddrs = new Set();
+  const collectSubs = (parentAddr) => {
+    if (!parentAddr || visitedAddrs.has(parentAddr)) return;
+    visitedAddrs.add(parentAddr);
+    for (const k of allTerms) {
+      if (k.parent !== parentAddr || k.state !== "live") continue;
+      if (tabByTerm.has(k.address)) {
+        collectSubs(k.address);
+        continue;
+      }
+      // If this terminal already has a pane in another space, do not pull it here.
+      if (paneByTerm.has(k.address)) continue;
+      if (!subNodes.has(k.address)) {
+        subNodes.set(k.address, {
+          kind: "sub",
+          id: `sub:${k.address}`,
+          address: k.address,
+          terminal: k,
+          order: shown.length + subNodes.size,
+          leadAddr: k.address,
+          termAddrs: [k.address],
+          name: k.name || k.template || k.program?.name || k.address,
+          icon: k.program?.icon ?? null,
+          tint: Boolean(k.program?.tint),
+          issue: null,
+          status: subAgentStatus(k, agentStatuses),
+          active: Boolean(focusState?.terminal === k.address || focusState?.agent === k.address),
+          children: [],
+          parent: null,
+        });
+      }
+      collectSubs(k.address);
+    }
+  };
+  for (const addr of tabByTerm.keys()) collectSubs(addr);
+
+  const nodeByAddr = new Map();
+  for (const n of orderedTabNodes) {
+    for (const addr of n.termAddrs) nodeByAddr.set(addr, n);
+  }
+  for (const n of subNodes.values()) nodeByAddr.set(n.address, n);
+
+  const isAncestor = (maybeAnc, node) => {
+    let cur = node.parent;
+    while (cur) {
+      if (cur === maybeAnc) return true;
+      cur = cur.parent;
+    }
+    return false;
+  };
+
+  const findParentNode = (n) => {
+    const startAddrs = n.kind === "sub"
+      ? [n.terminal.parent]
+      : [n.leadAddr, ...n.termAddrs].filter(Boolean).map((a) => termByAddr.get(a)?.parent);
+    for (const firstParent of startAddrs) {
+      let cur = firstParent;
+      const seen = new Set();
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        const cand = nodeByAddr.get(cur);
+        if (cand && cand !== n && !isAncestor(n, cand)) return cand;
+        cur = termByAddr.get(cur)?.parent ?? null;
+      }
+    }
+    return null;
+  };
+
+  const allNodes = [...orderedTabNodes, ...subNodes.values()];
+  const roots = [];
+  for (const n of allNodes) {
+    const p = findParentNode(n);
+    if (p) {
+      n.parent = p;
+      p.children.push(n);
+    } else if (n.kind === "tab") {
+      roots.push(n);
+    }
+  }
+
+  const annotate = (n, depth, trail) => {
+    n.depth = depth;
+    n.breadcrumb = [...trail, n.name];
+    n.children.sort((a, b) => a.order - b.order);
+    let anyActive = n.active;
+    let subCount = 0;
+    for (const ch of n.children) {
+      annotate(ch, depth + 1, n.breadcrumb);
+      if (ch.hasActive) anyActive = true;
+      subCount += 1 + ch.descendantCount;
+    }
+    n.hasActive = anyActive;
+    n.descendantCount = subCount;
+  };
+  for (const r of roots) annotate(r, 0, []);
+
+  // Flatten in DFS order for desired tab order and overflow metadata.
+  const dfsNodes = [];
+  const walkDfs = (n) => {
+    dfsNodes.push(n);
+    for (const ch of n.children) walkDfs(ch);
+  };
+  for (const r of roots) walkDfs(r);
+
+  const desiredTabIds = dfsNodes.filter((n) => n.kind === "tab").map((n) => n.tabId);
+  const drawn = Object.fromEntries(
+    orderedTabNodes.map((n) => [
+      n.tabId,
+      {
+        index: n.index,
+        name: n.name,
+        icon: n.icon,
+        tint: n.tint,
+        issue: n.issue,
+        depth: n.depth,
+        breadcrumb: n.breadcrumb,
+        hasChildren: n.children.length > 0,
+        descendantCount: n.descendantCount,
+      },
+    ]),
+  );
+
+  return { roots, dfsNodes, tabNodes, desiredTabIds, drawn };
 }
 
 export default class Tabs extends View {
@@ -27,9 +219,12 @@ export default class Tabs extends View {
     this.detaching = false;
     this.lastDragEndAt = 0;
     this.widths = {};
+    this.rootWidths = {};
     this.stripWidth = 0;
     this.lastPanel = null;
     this.hiddenSnapshot = null;
+    this.syncSig = null;
+    this.syncTries = 0;
     this.panelWidth = Number(localStorage.getItem("panel.width")) || DEFAULT_PANEL_W;
     this.sidebarWidth = Number(localStorage.getItem("sidebar.width")) || DEFAULT_SIDEBAR_W;
     this.anims = {};
@@ -384,28 +579,110 @@ export default class Tabs extends View {
     const d = drawn?.[c.id];
     const num = String(d?.index ?? "");
     return this.widths[c.id]
-      ?? (d?.icon ? 45 : 28) + num.length * 7.5 + (c.status && c.status !== "idle" ? 19 : 0) + (c.active ? 19 : 0);
+      ?? (d?.icon ? 40 : 24) + num.length * 7.5 + (c.status && c.status !== "idle" ? 17 : 0) + (c.active ? 17 : 0);
   }
 
-  computeDropTarget(localX, localY, visible, shown, drawn) {
-    if (!this.pressed || !visible.length) return null;
+  subWidth(node) {
+    return this.widths[node.id] ?? (node.icon ? 32 : 24);
+  }
+
+  // Filter a hierarchy node against hidden tabs; returns a lightweight view tree of visible items.
+  pruneVisible(node, hidden) {
+    const visibleKids = [];
+    for (const ch of node.children) {
+      const pruned = this.pruneVisible(ch, hidden);
+      visibleKids.push(...pruned);
+    }
+    if (node.kind === "tab" && hidden.has(node.tabId)) {
+      return visibleKids;
+    }
+    return [{ node, children: visibleKids }];
+  }
+
+  estimateTreeWidth(item, drawn) {
+    const selfW = item.node.kind === "tab" ? this.tabWidth(item.node.tab, drawn) : this.subWidth(item.node);
+    if (!item.children.length) return selfW;
+    const kidsW = item.children.reduce((sum, ch) => sum + this.estimateTreeWidth(ch, drawn) + INNER_GAP, -INNER_GAP);
+    // Container horizontal padding + border + chevron connector (~16px).
+    return selfW + 18 + kidsW;
+  }
+
+  // Keep space.tabs aligned with the coordinator -> sub-coordinator -> subagent tree order
+  // so Alt+1..9 and Alt+Left/Right match the grouped top bar left-to-right.
+  syncTabOrder(spaceId, shown, desiredTabIds) {
+    if (!spaceId || shown.length < 2 || desiredTabIds.length !== shown.length) return;
+    const currentIds = shown.map((c) => c.id);
+    let mismatch = -1;
+    for (let i = 0; i < desiredTabIds.length; i++) {
+      if (currentIds[i] !== desiredTabIds[i]) {
+        mismatch = i;
+        break;
+      }
+    }
+    if (mismatch === -1) {
+      this.syncSig = null;
+      this.syncTries = 0;
+      return;
+    }
+    const sig = `${spaceId}:${currentIds.join(",")}=>${desiredTabIds.join(",")}`;
+    if (this.syncSig === sig) {
+      if (this.syncTries >= 2) return;
+      this.syncTries += 1;
+    } else {
+      this.syncSig = sig;
+      this.syncTries = 1;
+    }
+    run("tab.move", { id: desiredTabIds[mismatch], index: mismatch + 1 });
+  }
+
+  // Build flat visual slots of visible tabs with approximate X ranges for drag-and-drop.
+  visibleTabSlots(visibleRoots, drawn) {
+    const slots = [];
+    let cursor = 0;
+    const walk = (item, isTop) => {
+      const hasKids = item.children.length > 0;
+      if (hasKids) cursor += 4; // group left padding + border
+      const selfW = item.node.kind === "tab" ? this.tabWidth(item.node.tab, drawn) : this.subWidth(item.node);
+      if (item.node.kind === "tab") {
+        slots.push({ tabId: item.node.tabId, x: cursor, w: selfW });
+      }
+      cursor += selfW;
+      if (hasKids) {
+        cursor += 10; // connector chevron + inner gap
+        for (let i = 0; i < item.children.length; i++) {
+          if (i > 0) cursor += INNER_GAP;
+          walk(item.children[i], false);
+        }
+        cursor += 4; // group right padding + border
+      }
+      if (isTop) cursor += GAP;
+    };
+    for (const r of visibleRoots) {
+      const start = cursor;
+      walk(r, true);
+      const measured = this.rootWidths[r.node.id];
+      if (measured && measured > 0) cursor = start + measured + GAP;
+    }
+    return slots;
+  }
+
+  computeDropTarget(localX, localY, visibleRoots, shown, drawn) {
+    if (!this.pressed) return null;
+    const slots = this.visibleTabSlots(visibleRoots, drawn);
+    if (!slots.length) return null;
     if (localY < -60 || localY > 110) return null;
     const fromIdx = shown.findIndex((x) => x.id === this.pressed);
     if (fromIdx === -1) return null;
-    let cursor = 0;
     let pick = null;
-    for (let i = 0; i < visible.length; i++) {
-      const tab = visible[i];
-      const w = this.tabWidth(tab, drawn);
-      if (localX < cursor + w / 2) {
-        pick = { tabId: tab.id, side: "left", shownIdx: shown.findIndex((x) => x.id === tab.id) };
+    for (const slot of slots) {
+      if (localX < slot.x + slot.w / 2) {
+        pick = { tabId: slot.tabId, side: "left", shownIdx: shown.findIndex((x) => x.id === slot.tabId) };
         break;
       }
-      cursor += w + GAP;
     }
     if (!pick) {
-      const last = visible[visible.length - 1];
-      pick = { tabId: last.id, side: "right", shownIdx: shown.findIndex((x) => x.id === last.id) };
+      const last = slots[slots.length - 1];
+      pick = { tabId: last.tabId, side: "right", shownIdx: shown.findIndex((x) => x.id === last.tabId) };
     }
     if (pick.shownIdx === -1) return null;
     const insertBeforeIdx = pick.side === "left" ? pick.shownIdx : pick.shownIdx + 1;
@@ -414,25 +691,22 @@ export default class Tabs extends View {
     return { tabId: pick.tabId, side: pick.side, finalIdx };
   }
 
-  computePaneDropTarget(localX, localY, visible, shown, drawn) {
+  computePaneDropTarget(localX, localY, visibleRoots, shown, drawn) {
     const stripW = this.stripWidth || 2000;
     if (localY < -40 || localY > 52 || localX < -32 || localX > stripW + 60) return null;
-    if (!visible.length) return { over: true, tabId: null, side: null, targetIndex: 1 };
-    let cursor = 0;
-    for (let i = 0; i < visible.length; i++) {
-      const tab = visible[i];
-      const w = this.tabWidth(tab, drawn);
-      if (localX < cursor + w / 2) {
-        const shownIdx = shown.findIndex((x) => x.id === tab.id);
-        return { over: true, tabId: tab.id, side: "left", targetIndex: Math.max(1, shownIdx + 1) };
+    const slots = this.visibleTabSlots(visibleRoots, drawn);
+    if (!slots.length) return { over: true, tabId: null, side: null, targetIndex: 1 };
+    for (const slot of slots) {
+      if (localX < slot.x + slot.w / 2) {
+        const shownIdx = shown.findIndex((x) => x.id === slot.tabId);
+        return { over: true, tabId: slot.tabId, side: "left", targetIndex: Math.max(1, shownIdx + 1) };
       }
-      cursor += w + GAP;
     }
-    const last = visible[visible.length - 1];
-    const lastIdx = shown.findIndex((x) => x.id === last.id);
+    const last = slots[slots.length - 1];
+    const lastIdx = shown.findIndex((x) => x.id === last.tabId);
     return {
       over: true,
-      tabId: last.id,
+      tabId: last.tabId,
       side: "right",
       targetIndex: lastIdx >= 0 ? lastIdx + 2 : shown.length + 1,
     };
@@ -501,16 +775,19 @@ export default class Tabs extends View {
     }
   }
 
-  overflow(tabs, drawn) {
+  overflow(tabs, roots, drawn) {
     const hidden = new Set();
     if (!this.stripWidth) return hidden;
-    const width = (c) => this.tabWidth(c, drawn);
-    const need = () => tabs.reduce((sum, c) => (hidden.has(c.id) ? sum : sum + width(c) + GAP), -GAP);
+    const need = () => {
+      const visRoots = roots.flatMap((r) => this.pruneVisible(r, hidden));
+      if (!visRoots.length) return 0;
+      return visRoots.reduce((sum, item) => sum + this.estimateTreeWidth(item, drawn) + GAP, -GAP);
+    };
     const avail = Math.max(0, this.stripWidth - NEW_BTN - GAP);
     if (need() <= avail) return hidden;
     const room = avail - MORE - GAP;
     const leaving = tabs.map((c, i) => ({ c, i })).filter((x) => !x.c.active && x.c.id !== this.pressed)
-      .sort((a, b) => ((KEEP[b.c.status] ?? 3) - (KEEP[a.c.status] ?? 3)) || (b.i - a.i));
+      .sort((a, b) => ((KEEP[b.c.status] ?? 3) - (KEEP[a.c.status] ?? 3)) || ((drawn[b.c.id]?.depth ?? 0) - (drawn[a.c.id]?.depth ?? 0)) || (b.i - a.i));
     for (const { c } of leaving) {
       if (need() <= room) break;
       hidden.add(c.id);
@@ -534,46 +811,73 @@ export default class Tabs extends View {
       this.drop = null;
     }
     const stop = (_e, cx) => cx.stop_propagation();
-    const issues = shared("hub.linear")?.issues ?? [], allPanes = panes();
-    const drawn = Object.fromEntries(shown.map((c, i) => {
-      const pane = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
-      const program = pane?.program;
-      const rawName = /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
-      const fullName = /^\d+$/.test(rawName) ? (pane?.name || program?.name || rawName) : rawName;
-      return [c.id, {
-        index: i + 1,
-        name: fullName,
-        icon: program?.icon ?? null,
-        tint: Boolean(program?.tint),
-        issue: issueOf(c.id, issues, allPanes),
-      }];
-    }));
-    for (const id of Object.keys(this.widths)) if (!drawn[id]) delete this.widths[id];
-    const hidden = this.overflow(shown, drawn);
-    const visible = shown.filter((c) => !hidden.has(c.id));
+    const issues = shared("hub.linear")?.issues ?? [];
+    const allPanes = panes();
+    const allTerms = terminals();
+    const allAgents = agents();
+    const focusState = focused();
+    const { roots, dfsNodes, desiredTabIds, drawn } = buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusState);
+
+    if (space?.id && !this.dragging && !paneDrag && !this.detaching) {
+      this.syncTabOrder(space.id, shown, desiredTabIds);
+    }
+
+    const liveWidthKeys = new Set([...Object.keys(drawn), ...dfsNodes.filter((n) => n.kind === "sub").map((n) => n.id)]);
+    for (const id of Object.keys(this.widths)) if (!liveWidthKeys.has(id)) delete this.widths[id];
+    const liveRootIds = new Set(roots.map((r) => r.id));
+    for (const id of Object.keys(this.rootWidths)) if (!liveRootIds.has(id)) delete this.rootWidths[id];
+
+    const hidden = this.overflow(shown, roots, drawn);
+    const visibleRoots = roots.flatMap((r) => this.pruneVisible(r, hidden));
     const waiting = shown.filter((c) => hidden.has(c.id) && c.status === "blocked").length;
     const button = (id, label, tip, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .when(Boolean(tip), el => el.tooltip(tip))
       .on_mouse_down("left", stop).on_click(action).child(label);
     const closeTabTip = tipWithKey("Close tab", "tab.close");
     const newTabTip = tipWithKey("New tab", "tab.new", "<prefix> c");
-    const item = (c) => {
-      const { index, name, icon, tint, issue } = drawn[c.id];
+
+    const renderStatus = (status, showIdleRing = false) => {
+      if (status === "working") return svg("mods/workspace-chrome/spinner.svg").size(11.5).flex_none().text_color(t.working).spin(900);
+      if (status === "blocked" || status === "done") return div().size(6).flex_none().rounded(3).bg(t[status]);
+      if (showIdleRing) return div().size(6).flex_none().rounded(3).border(1.5).border_color(t.dim);
+      return null;
+    };
+
+    const renderTabPill = (node, { inGroup = false, depth = 0, isSubCoord = false } = {}) => {
+      const c = node.tab;
+      const { index, icon, tint, issue, breadcrumb, descendantCount } = drawn[c.id];
       const num = String(index);
-      const tipBase = issue ? `${name} · ${issue}` : name;
+      const pathText = breadcrumb.join(" › ");
+      const countText = descendantCount > 0 ? ` · ${descendantCount} ${descendantCount === 1 ? "subagent" : "subagents"}` : "";
+      const tipBase = `${pathText}${issue ? ` · ${issue}` : ""}${countText}`;
       const tabTip = tipWithKey(tipBase, index <= 9 ? `tab.select:${index}` : null);
       const isDragged = this.dragging && this.pressed === c.id;
       const dropSide = (this.dragging && this.drop?.tabId === c.id)
         ? this.drop.side
         : (paneDrag && this.paneDrop?.over && this.paneDrop?.tabId === c.id ? this.paneDrop.side : null);
-      return h_flex().id(`tab-${c.id}`).relative().h(29).px(10).gap(7).rounded(7).items_center().flex_none().cursor_pointer().text_size(12.8)
+
+      const pillH = !inGroup ? 29 : depth === 0 ? 25 : (isSubCoord || depth >= 2) ? 22 : 24;
+      const pillPx = !inGroup ? 10 : depth === 0 ? 8 : (isSubCoord || depth >= 2) ? 6 : 7;
+      const pillGap = !inGroup ? 7 : depth >= 2 ? 4 : 5;
+      const pillRadius = !inGroup ? 7 : depth >= 2 ? 5 : 6;
+      const iconSize = !inGroup ? 14 : depth === 0 ? 13.5 : 12.5;
+      const fontSize = !inGroup ? 12.8 : depth === 0 ? 12.2 : 11.5;
+      const idleBg = !inGroup ? t.chrome : withAlpha(t.chrome, "00");
+      const idleBorder = !inGroup ? t.chrome : withAlpha(t.chrome, "00");
+      const statusEl = renderStatus(c.status, false);
+
+      return h_flex().id(`tab-${c.id}`).relative().h(pillH).px(pillPx).gap(pillGap).rounded(pillRadius).items_center().flex_none().cursor_pointer().text_size(fontSize)
+        .when(depth === 0 && inGroup, (el) => el.font_medium())
         .tooltip(tabTip)
         .on_size_change((size, cx) => { if (this.widths[c.id] !== size.width) { this.widths[c.id] = size.width; cx.notify(); } })
-        .border(1).border_color(isDragged ? t.accent : c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)
-        .when(!this.dragging, (el) => el.hover((s) => s.bg(t.hover)))
+        .border(1)
+        .border_color(isDragged ? t.accent : c.active ? (inGroup ? withAlpha(t.accent, "aa") : t.border) : idleBorder)
+        .bg(c.active ? t.raised : idleBg)
+        .text_color(c.active ? t.foreground : (depth === 0 ? t.muted : t.dim))
+        .when(!this.dragging, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .when(isDragged, (el) => el.opacity(0.45))
         .when(dropSide !== null, (el) => el.child(
-          div().absolute().top(4).bottom(4).w(2).rounded(1).bg(t.accent)
+          div().absolute().top(3).bottom(3).w(2).rounded(1).bg(t.accent)
             .when(dropSide === "left", (line) => line.left(0))
             .when(dropSide === "right", (line) => line.right(0)),
         ))
@@ -594,19 +898,96 @@ export default class Tabs extends View {
           run("tab.select", { id: c.id });
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
-        .when(Boolean(icon), el => el.child(tint ? svg(icon).size(14).text_color(t.muted) : image(icon).size(14)))
+        .when(Boolean(icon), el => el.child(tint ? svg(icon).size(iconSize).flex_none().text_color(c.active ? t.foreground : t.muted) : image(icon).size(iconSize).flex_none()))
         .child(div().child(c.zoomed ? `${num} Z` : num))
-        .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
-        .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).tooltip(closeTabTip).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+        .when(Boolean(statusEl), (el) => el.child(statusEl))
+        .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).hover((s) => s.text_color(t.foreground)).tooltip(closeTabTip).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(11.5))));
     };
+
+    const renderSubPill = (node, { depth = 1 } = {}) => {
+      const tip = `${node.breadcrumb.join(" › ")} · Click to peek`;
+      const pillH = depth >= 2 ? 22 : 24;
+      const iconSize = 12;
+      const statusEl = renderStatus(node.status, true);
+      return h_flex().id(`subtab-${node.address}`).h(pillH).px(6).gap(4).rounded(depth >= 2 ? 5 : 6).items_center().flex_none().cursor_pointer()
+        .tooltip(tip)
+        .on_size_change((size, cx) => { if (this.widths[node.id] !== size.width) { this.widths[node.id] = size.width; cx.notify(); } })
+        .border(1)
+        .border_color(node.active ? t.accent : withAlpha(t.border, "77"))
+        .bg(node.active ? t.raised : withAlpha(t.chrome, "99"))
+        .hover((s) => s.bg(t.hover).border_color(t.border))
+        .on_mouse_down("left", stop)
+        .on_click(() => run("terminal.peek", { terminal: node.address }))
+        .when(Boolean(node.icon), (el) => el.child(node.tint ? svg(node.icon).size(iconSize).flex_none().text_color(t.muted) : image(node.icon).size(iconSize).flex_none()))
+        .when(Boolean(statusEl), (el) => el.child(statusEl));
+    };
+
+    const renderTreeItem = (item, depth = 0, parentInGroup = false) => {
+      const { node, children } = item;
+      const hasKids = children.length > 0;
+      const isRoot = depth === 0;
+
+      if (!hasKids) {
+        const leaf = node.kind === "tab"
+          ? renderTabPill(node, { inGroup: parentInGroup, depth, isSubCoord: false })
+          : renderSubPill(node, { depth });
+        return isRoot
+          ? div().id(`root-${node.id}`).flex_none()
+              .on_size_change((size, cx) => { if (this.rootWidths[node.id] !== size.width) { this.rootWidths[node.id] = size.width; cx.notify(); } })
+              .child(leaf)
+          : leaf;
+      }
+
+      // Group capsule: depth 0 is an outer coordinator tray; depth >= 1 is a nested sub-coordinator capsule.
+      const anyActive = node.hasActive;
+      const containerH = isRoot ? 32 : depth === 1 ? 26 : 24;
+      const containerPx = isRoot ? 3 : 2;
+      const containerGap = isRoot ? 3 : 2;
+      const containerRadius = isRoot ? 9 : 7;
+      const containerBg = isRoot
+        ? (anyActive ? withAlpha(t.raised, "55") : withAlpha(t.background, "66"))
+        : (anyActive ? withAlpha(t.chrome, "dd") : withAlpha(t.chrome, "bb"));
+      const containerBorder = isRoot
+        ? (anyActive ? withAlpha(t.accent, "55") : t.border)
+        : (anyActive ? withAlpha(t.border, "ff") : withAlpha(t.border, "bb"));
+
+      const headPill = node.kind === "tab"
+        ? renderTabPill(node, { inGroup: true, depth, isSubCoord: !isRoot })
+        : renderSubPill(node, { depth });
+
+      const connector = div()
+        .flex().items_center().justify_center().flex_none()
+        .px(isRoot ? 1 : 0).pb(1)
+        .text_size(isRoot ? 12 : 10.5)
+        .text_color(anyActive ? t.muted : t.dim)
+        .child("›");
+
+      return h_flex()
+        .id(`group-${node.id}`)
+        .h(containerH)
+        .px(containerPx)
+        .gap(containerGap)
+        .rounded(containerRadius)
+        .items_center()
+        .flex_none()
+        .bg(containerBg)
+        .border(1)
+        .border_color(containerBorder)
+        .when(isRoot, (el) => el.on_size_change((size, cx) => {
+          if (this.rootWidths[node.id] !== size.width) { this.rootWidths[node.id] = size.width; cx.notify(); }
+        }))
+        .child(headPill)
+        .child(connector)
+        .children(children.map((ch) => renderTreeItem(ch, depth + 1, true)));
+    };
+
     const more = () => {
       const label = `${hidden.size} more ${hidden.size === 1 ? "tab" : "tabs"}${waiting ? `, ${waiting} ${waiting === 1 ? "needs" : "need"} you` : ""}`;
       return h_flex().id("tab-more").h(26).w(MORE).flex_none().gap(2).items_center().justify_center().rounded(6).cursor_pointer().text_size(11.5).font_semibold()
         .text_color(waiting ? t.blocked : t.muted).hover(s => s.bg(t.hover)).tooltip(label).accessibility_label(label)
         .on_mouse_down("left", stop)
-        .on_click(() => openOverlay({ mod: "tab-overflow", kind: "popup", width: 300, height: Math.min(460, 68 + shown.length * 31),
-          props: { tabs: Object.fromEntries(shown.map((c) => [c.id, { ...drawn[c.id], hidden: hidden.has(c.id) }])) } }))
+        .on_click(() => openOverlay({ mod: "tab-overflow", kind: "popup", width: 320, height: Math.min(460, 68 + shown.length * 31),
+          props: { tabs: Object.fromEntries(desiredTabIds.map((id, order) => [id, { ...drawn[id], order, hidden: hidden.has(id) }])) } }))
         .child(svg("mods/tab-bar/more.svg").size(12)).child(`+${hidden.size}`);
     };
     const root = layout(), sidebar = findNode(root, "sidebar"), w = window();
@@ -631,7 +1012,7 @@ export default class Tabs extends View {
             }
             const localX = (e.local_position ? e.local_position.x : (e.position && e.bounds ? e.position.x - e.bounds.x : 0)) / zoom;
             const localY = (e.local_position ? e.local_position.y : (e.position && e.bounds ? e.position.y - e.bounds.y : 0)) / zoom;
-            const nextPaneDrop = this.computePaneDropTarget(localX, localY, visible, shown, drawn);
+            const nextPaneDrop = this.computePaneDropTarget(localX, localY, visibleRoots, shown, drawn);
             const changed = Boolean(nextPaneDrop?.over) !== Boolean(this.paneDrop?.over)
               || nextPaneDrop?.tabId !== this.paneDrop?.tabId
               || nextPaneDrop?.side !== this.paneDrop?.side
@@ -657,7 +1038,7 @@ export default class Tabs extends View {
           }
           const localX = (e.local_position ? e.local_position.x : (e.position && e.bounds ? e.position.x - e.bounds.x : 0)) / zoom;
           const localY = (e.local_position ? e.local_position.y : (e.position && e.bounds ? e.position.y - e.bounds.y : 0)) / zoom;
-          const nextDrop = this.computeDropTarget(localX, localY, visible, shown, drawn);
+          const nextDrop = this.computeDropTarget(localX, localY, visibleRoots, shown, drawn);
           const changed = nextDrop?.tabId !== this.drop?.tabId || nextDrop?.side !== this.drop?.side || nextDrop?.finalIdx !== this.drop?.finalIdx;
           if (justStarted || changed) {
             this.drop = nextDrop;
@@ -670,7 +1051,7 @@ export default class Tabs extends View {
             const zoom = Number(settings()?.zoom) || 1;
             const localX = (e.local_position ? e.local_position.x : (e.position && e.bounds ? e.position.x - e.bounds.x : 0)) / zoom;
             const localY = (e.local_position ? e.local_position.y : (e.position && e.bounds ? e.position.y - e.bounds.y : 0)) / zoom;
-            const finalDrop = this.computePaneDropTarget(localX, localY, visible, shown, drawn) ?? this.paneDrop;
+            const finalDrop = this.computePaneDropTarget(localX, localY, visibleRoots, shown, drawn) ?? this.paneDrop;
             this.paneDrop = null;
             setShared("hub.pane.drag", null);
             if (finalDrop?.over) {
@@ -693,7 +1074,7 @@ export default class Tabs extends View {
             cx.notify();
           }
         })
-        .children(visible.map(item))
+        .children(visibleRoots.map((item) => renderTreeItem(item, 0, false)))
         .when(hidden.size > 0, el => el.child(more()))
         .child(button("tab-new", "+", newTabTip, () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
         .when(Boolean(paneDrag), (el) => el.child(
