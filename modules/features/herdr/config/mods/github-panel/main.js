@@ -6,8 +6,9 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, shared, setShared, theme, run, exec, knownAgents, checking, props, openOverlay, } from "herdr";
 import { spaceCwd } from "./lib/workspace.js";
-import { openGhTab } from "./lib/issue-tabs.js";
+import { openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
 import { renderSettingsPicker } from "./lib/settings-picker.js";
+import { ghCacheQuery } from "./lib/gh-cache.js";
 import {
   TRANSIENT_ERROR,
   GH_META_QUERY,
@@ -28,6 +29,7 @@ import {
 
 const SEARCH_TTL_MS = 3 * 60_000;
 const DEBOUNCE_MS = 320;
+const CACHE_DEBOUNCE_MS = 45;
 
 async function execGh(args, cwd, timeout = 25_000) {
   let res = await exec("gh", args, { cwd, timeout });
@@ -241,7 +243,7 @@ export default class GitHub extends View {
   }
 
   effectiveMeta(entry) {
-    const fetched = entry?.name ? this.meta.get(entry.name) : null;
+    const fetched = (entry?.name ? this.meta.get(entry.name) : null) ?? entry?.cacheMeta ?? null;
     const labelMap = new Map();
     const userMap = new Map();
     const branchSet = new Set();
@@ -270,6 +272,10 @@ export default class GitHub extends View {
   ensureMeta(entry, cx) {
     const slug = entry?.name;
     if (!slug || this.meta.has(slug) || this.metaLoading.has(slug) || checking()) return;
+    if (entry?.cacheMeta) {
+      this.meta.set(slug, entry.cacheMeta);
+      return;
+    }
     const [owner, name] = slug.split("/");
     if (!owner || !name) return;
     this.metaLoading.add(slug);
@@ -411,7 +417,8 @@ export default class GitHub extends View {
     if (isDefaultView(q)) return;
     // Wait for a value if the user just typed a bare qualifier like `label:` or `author:`.
     if (/(?:^|\s)-?[a-z-]+:$/i.test(q)) return;
-    cx.timer.after(DEBOUNCE_MS, (cx) => {
+    const delay = this._lastEntry?.cacheBacked ? CACHE_DEBOUNCE_MS : DEBOUNCE_MS;
+    cx.timer.after(delay, (cx) => {
       if (this.debounceSeq !== seq || this.tab !== tab) return;
       this.triggerRemoteSearch(1, cx);
     });
@@ -607,14 +614,14 @@ export default class GitHub extends View {
     const refreshingPage1 = Boolean((opts.force || stale) && page === 1 && bucket.pages.length > 0);
 
     if (bucket.loadingPage !== null) return;
-    if (!refreshingPage1 && page <= bucket.pages.length) {
+    if (!refreshingPage1 && bucket.pages[page - 1]) {
       bucket.page = page;
       bucket.error = null;
       this.scroll.scroll_to_item(0);
       cx.notify();
       return;
     }
-    if (!refreshingPage1 && !bucket.hasMore) return;
+    if (!refreshingPage1 && !bucket.hasMore && !entry.cacheBacked) return;
 
     const seq = ++bucket.seq;
     bucket.loadingPage = page;
@@ -623,6 +630,39 @@ export default class GitHub extends View {
 
     cx.spawn(async (cx) => {
       try {
+        if (entry.cacheBacked && !opts.remoteOnly) {
+          const cached = await ghCacheQuery(entry.name, {
+            tab,
+            q: rawQuery,
+            page,
+            pageSize: state.pageSize,
+            space: space?.id ?? "",
+            spaceName: space?.name ?? "",
+            repoPath: entry.repo,
+            cwd: entry.repo,
+          });
+          if (bucket.seq !== seq) return;
+          if (cached?.ok && !cached.notInitialized) {
+            const total = Number(cached.total) || 0;
+            const shouldFallbackRemote = Boolean(
+              !cached.backfillDone && ((total === 0 && !opts.skipFallback) || opts.force),
+            );
+            if (!shouldFallbackRemote) {
+              const nextPages = refreshingPage1 ? [] : [...bucket.pages];
+              nextPages[page - 1] = Array.isArray(cached.items) ? cached.items : [];
+              bucket.pages = nextPages;
+              bucket.hasMore = Boolean(cached.hasMore);
+              bucket.total = total;
+              bucket.source = "sqlite";
+              bucket.fetchedAt = Date.now();
+              bucket.page = Math.min(page, Math.max(1, Math.ceil((total || 1) / state.pageSize)));
+              bucket.error = null;
+              if (!refreshingPage1) this.scroll.scroll_to_item(0);
+              return;
+            }
+          }
+        }
+
         const nextPages = refreshingPage1 ? [] : [...bucket.pages];
         const nextCursors = refreshingPage1 ? [null] : [...bucket.cursors];
         let hasMore = refreshingPage1 ? true : bucket.hasMore;
@@ -656,6 +696,7 @@ export default class GitHub extends View {
         bucket.cursors = nextCursors;
         bucket.hasMore = hasMore;
         bucket.total = total;
+        bucket.source = "github";
         bucket.fetchedAt = Date.now();
         bucket.page = Math.min(page, Math.max(1, bucket.pages.length));
         bucket.error = null;
@@ -717,7 +758,7 @@ export default class GitHub extends View {
     const bucket = state[kind];
     const page = Math.max(1, targetPage);
 
-    if (page <= bucket.pages.length) {
+    if (bucket.pages[page - 1]) {
       state.page[tab] = page;
       state.error = null;
       this.cursorIdx = -1;
@@ -725,7 +766,7 @@ export default class GitHub extends View {
       cx.notify();
       return;
     }
-    if (!bucket.hasMore) return;
+    if (!bucket.hasMore && !entry.cacheBacked) return;
 
     state.loadingPage = page;
     state.error = null;
@@ -734,6 +775,28 @@ export default class GitHub extends View {
 
     cx.spawn(async (cx) => {
       try {
+        if (entry.cacheBacked && entry.name) {
+          const res = await ghCacheQuery(entry.name, {
+            tab,
+            q: "",
+            page,
+            pageSize: state.pageSize,
+            space: space?.id ?? "",
+            spaceName: space?.name ?? "",
+            repoPath: entry.repo,
+            cwd: entry.repo,
+          });
+          if (state.syncAt !== syncAt) return;
+          if (res?.ok && !res.notInitialized) {
+            bucket.pages[page - 1] = Array.isArray(res.items) ? res.items : [];
+            bucket.hasMore = Boolean(res.hasMore);
+            if (Number.isFinite(Number(res.total))) bucket.total = Number(res.total);
+            state.page[tab] = page;
+            this.cursorIdx = -1;
+            this.scroll.scroll_to_item(0);
+            return;
+          }
+        }
         while (state.syncAt === syncAt && bucket.pages.length < page && bucket.hasMore) {
           const ok = await this.fetchBucketNext(kind, entry, state, space);
           if (!ok) break;
@@ -1008,6 +1071,9 @@ export default class GitHub extends View {
         .when((p.labels ?? []).length > 0, (el) => el.child(h_flex().gap(4).flex_wrap().children(
           p.labels.slice(0, 5).map((l, i) => labelPill(l, `gh-prl-${p.number}-${i}`)),
         )))
+        .when(Boolean(p.snippet), (el) => el.child(
+          div().w_full().truncate().text_size(10.5).text_color(t.dim).child(p.snippet),
+        ))
         .when(p.ci === "fail" && st === "OPEN", (el) => el.child(h_flex().pt(2).gap(6)
           .child(button(`gh-fix-${p.number}`, "Fix CI", true, () => this.fixCi(p)))
           .child(button(`gh-log-${p.number}`, "Logs", false, () => openUrl(p.failed?.[0]?.url ?? `${p.url}/checks`)))));
@@ -1030,12 +1096,18 @@ export default class GitHub extends View {
           .when(i.comments > 0, (el) => el.child(div().flex_none().text_color(t.dim).child(`${i.comments} comment${i.comments === 1 ? "" : "s"}`))))
         .when((i.labels ?? []).length > 0, (el) => el.child(h_flex().gap(4).flex_wrap().children(
           i.labels.slice(0, 5).map((l, idxL) => labelPill(l, `gh-isl-${i.number}-${idxL}`)),
-        )));
+        )))
+        .when(Boolean(i.snippet), (el) => el.child(
+          div().w_full().truncate().text_size(10.5).text_color(t.dim).child(i.snippet),
+        ));
     };
 
     const rows = items.map((item, idx) => ((item.kind ?? (tab === "prs" ? "pr" : "issue")) === "pr" ? prRow(item, idx) : issueRow(item, idx)));
 
     const sync = gh.running ? "checking…" : gh.at ? ago(gh.at) : "";
+    const cacheTip = entry?.cacheBacked
+      ? `SQLite cache: ${entry.totalIndexed ?? 0} items, ${entry.commentsIndexed ?? 0} comments${entry.backfillDone ? " (full history)" : " (indexing history…)"}`
+      : "Refresh GitHub";
     const repoLabel = entry?.name ?? space?.name ?? "";
 
     const searchingAny = remoteSearching || pendingDebounce;
@@ -1069,7 +1141,9 @@ export default class GitHub extends View {
           ? `${items.length} local`
           : remoteSearching
             ? `${activeTotal} · updating…`
-            : `${activeTotal} found`;
+            : sb?.source === "sqlite"
+              ? `${activeTotal} · db`
+              : `${activeTotal} found`;
 
     const showSuggest = this.inputFocused && this.suggestOpen && sug.items.length > 0;
 
@@ -1176,7 +1250,9 @@ export default class GitHub extends View {
           .when(Boolean(repoLabel), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(repoLabel)))
           .when(!repoLabel, (el) => el.child(div().flex_1()))
           .child(div().id("gh-refresh").flex_none().text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
-            .on_click((_e, cx) => this.manualRefresh(cx)).child(sync ? `${sync} · refresh` : "refresh"))
+            .tooltip(cacheTip)
+            .on_click((_e, cx) => this.manualRefresh(cx))
+            .child(entry?.backfilling ? `${sync ? `${sync} · ` : ""}indexing…` : sync ? `${sync} · refresh` : "refresh"))
           .child(div().id("gh-settings").size(20).flex_none().flex().items_center().justify_center().rounded(4).cursor_pointer()
             .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
             .tooltip("GitHub settings")
@@ -1189,6 +1265,15 @@ export default class GitHub extends View {
         .child(h_flex().gap(5).items_center()
           .child(tabChip("prs", "PRs", prTotal))
           .child(tabChip("issues", "Issues", issTotal))
+          .when(Boolean(entry?.name), (el) => el.child(
+            h_flex().id("gf-insights").h(24).px(9).gap(4).items_center().rounded(12).text_size(11.5).border_1().cursor_pointer()
+              .border_color(t.border).bg(t.background).text_color(t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(`Open ${entry.name} Insights`)
+              .on_click(() => openGhInsightsTab(entry))
+              .child(svg("assets/octicons/table.svg").size(11).flex_none().text_color(t.dim))
+              .child("Insights"),
+          ))
           .when(Boolean(resultBadge), (el) => el
             .child(div().flex_1())
             .child(h_flex().flex_none().gap(5).items_center()

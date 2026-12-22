@@ -15,7 +15,8 @@ import { ghTheme } from "./theme.js";
 import Lightbox from "./lib/rich/lightbox.js";
 import { RichView } from "./lib/rich/view.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
-import { ghTabs, ghTabKey, openGhTab } from "./lib/issue-tabs.js";
+import { ghTabs, ghTabKey, openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
+import { InsightsView } from "./insights.js";
 
 const ghCompare = globalThis[Symbol.for("herdr.ghComparePick.v1")] ??= { pick: null };
 const ghExpandedComments = globalThis[Symbol.for("herdr.ghExpandedComments.v1")] ??= new Map();
@@ -1004,6 +1005,13 @@ export default class GhView extends RichView {
       this.lightbox.init(this.p, cx);
       return;
     }
+    if (this.p?.kind === "insights") {
+      this.lightbox = null;
+      this.insights = new InsightsView();
+      this.insights.init(this.p, cx);
+      return;
+    }
+    this.insights = null;
     if (this.p?.role === "stack-menu") {
       this.lightbox = null;
       this.handle = cx.focus_handle();
@@ -1154,6 +1162,10 @@ export default class GhView extends RichView {
   }
 
   close() {
+    if (this.insights) {
+      this.insights.close();
+      return;
+    }
     if (this.viewId) ghPickerViews.delete(this.viewId);
     this.convScroll?.release();
     this.commitsScroll?.release();
@@ -6946,6 +6958,7 @@ export default class GhView extends RichView {
 
   render(cx) {
     if (this.lightbox) return this.lightbox.render(cx);
+    if (this.insights) return this.insights.render(cx);
     if (this.p?.role === "conflict-agent-menu" || this.p?.role === "agent-action-menu") return this.renderConflictAgentPopup(cx);
     if (this.p?.role === "stack-menu") return this.renderStackMenuPopup();
     if (this.p?.role === "sidebar-picker") return this.renderSidebarPickerPopup(cx);
@@ -7198,6 +7211,9 @@ export default class GhView extends RichView {
           .child(h_flex().flex_none().gap(6).items_center()
             .when(this.isDotsRepo(), (el) => el.child(
               headerBtn("ghv-rebuild", "Pull & Rebuild", () => this.rebuildNixos(), "mods/workspace-chrome/terminal.svg")
+            ))
+            .when(Boolean(p.repoName), (el) => el.child(
+              headerBtn("ghv-insights", "Insights", () => openGhInsightsTab({ name: p.repoName, repo: p.repo }), ICON.table)
             ))
             .when(Boolean(this.issue?.html_url || p.url), (el) => el.child(
               headerBtn("ghv-web", "Open in Browser", () => openUrl(this.issue?.html_url || p.url), ICON.external)

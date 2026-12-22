@@ -7,6 +7,7 @@ import { USAGE_EVERY, claudeCredsSnapshot, claudeUsage, grokUsage, antigravityUs
 import { WINDOW, sample } from "./system.js";
 import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
 import { spaceCwd } from "./lib/workspace.js";
+import { ghCacheSync, ghCacheBackfill, ghCacheUpsert } from "./lib/gh-cache.js";
 
 // Linear goes through the linear CLI (`linear api`), fetching all open issues across all teams.
 const LINEAR_TIMEOUT = 30_000;
@@ -27,53 +28,6 @@ const LINEAR_SYNC_QUERY = `query($after: String) {
 
 const REVIEWS_EVERY = 5 * 60_000;
 const GH_PAGE_SIZE = 30;
-const FAILED = new Set(["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "ERROR", "STARTUP_FAILURE"]);
-
-const GH_REPO_QUERY = `query($owner:String!, $name:String!, $first:Int!) {
-  repository(owner:$owner, name:$name) {
-    pullRequests(states:OPEN, first:$first, orderBy:{field:CREATED_AT, direction:DESC}) {
-      totalCount
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number title url isDraft headRefName baseRefName additions deletions updatedAt reviewDecision
-        stackEntry { position }
-        stack { number size }
-        author { login }
-        assignees(first:10) { nodes { login } }
-        reviewRequests(first:10) { nodes { requestedReviewer { ... on User { login } } } }
-        labels(first:10) { nodes { name color } }
-        commits(last:1) { nodes { commit { statusCheckRollup { contexts(first:50) { nodes {
-          __typename
-          ... on CheckRun { name status conclusion detailsUrl }
-          ... on StatusContext { context state targetUrl }
-        } } } } } }
-      }
-    }
-    issues(states:OPEN, first:$first, orderBy:{field:CREATED_AT, direction:DESC}) {
-      totalCount
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number title url updatedAt
-        author { login }
-        assignees(first:10) { nodes { login } }
-        labels(first:10) { nodes { name color } }
-        comments { totalCount }
-      }
-    }
-  }
-}`;
-
-function ciState(rollup) {
-  if (!rollup?.length) return { ci: "none", failed: [] };
-  const failed = [];
-  let pending = false;
-  for (const c of rollup) {
-    const result = (c.conclusion || c.state || "").toUpperCase();
-    if (FAILED.has(result)) failed.push({ name: c.name || c.context || "check", url: c.detailsUrl || c.targetUrl || null });
-    else if ((c.__typename === "CheckRun" && (c.status || "").toUpperCase() !== "COMPLETED") || result === "PENDING" || result === "EXPECTED") pending = true;
-  }
-  return { ci: failed.length ? "fail" : pending ? "pending" : "pass", failed };
-}
 
 function parseGithubSlug(remoteUrl) {
   const m = String(remoteUrl || "").trim().match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?\/?$/i);
@@ -98,6 +52,7 @@ export default class CcStatus extends View {
   init(_props, cx) {
     this.roots = {};
     this.slugs = {};
+    this.backfilling = new Set();
     this.busy = false;
     this.ghGen = 0;
     this.refreshQueued = false;
@@ -113,6 +68,7 @@ export default class CcStatus extends View {
     this.handled = {
       request: shared("hub.linear.request") ?? 0,
       githubRequest: shared("hub.github.request") ?? 0,
+      githubMutated: shared("hub.github.mutated")?.at ?? 0,
       usage: shared("hub.usage.request") ?? 0,
       settings: shared("hub.settings.update")?.at ?? 0,
     };
@@ -474,6 +430,16 @@ export default class CcStatus extends View {
     if (request > this.handled.request) { this.handled.request = request; this.linear(cx, true); }
     const ghReq = shared("hub.github.request") ?? 0;
     if (ghReq > this.handled.githubRequest) { this.handled.githubRequest = ghReq; this.refresh(cx, true); }
+    const ghMut = shared("hub.github.mutated");
+    if (ghMut && typeof ghMut.at === "number" && ghMut.at > this.handled.githubMutated) {
+      this.handled.githubMutated = ghMut.at;
+      const nums = Array.isArray(ghMut.numbers) && ghMut.numbers.length ? ghMut.numbers : [ghMut.number];
+      if (ghMut.repoName && nums.length && !checking()) {
+        cx.spawn(async () => {
+          await ghCacheUpsert(ghMut.repoName, nums, { cwd: ghMut.repo }).catch(() => null);
+        });
+      }
+    }
     const ureq = shared("hub.usage.request") ?? 0;
     if (ureq > this.handled.usage) { this.handled.usage = ureq; this.usage(cx, true); }
   }
@@ -529,6 +495,48 @@ export default class CcStatus extends View {
     return { spaceRepos, targets: [...byRepo.values()] };
   }
 
+  scheduleBackfill(slug, repoPath, cx) {
+    if (!slug || this.backfilling.has(slug) || checking()) return;
+    this.backfilling.add(slug);
+    cx.spawn(async (cx) => {
+      try {
+        for (let round = 0; round < 60; round++) {
+          const res = await ghCacheBackfill(slug, { cwd: repoPath, maxPages: 3 });
+          if (!res?.ok || res.busy) break;
+          const cur = shared("hub.github");
+          if (cur?.repos?.[repoPath]) {
+            const entry = cur.repos[repoPath];
+            const prevIdx = Number(entry.totalIndexed || 0);
+            const prevCom = Number(entry.commentsIndexed || 0);
+            const nextEntry = {
+              ...entry,
+              totalIndexed: prevIdx + Number(res.addedPrs || 0) + Number(res.addedIssues || 0),
+              commentsIndexed: prevCom + Number(res.addedComments || 0),
+              backfillDone: Boolean(res.backfillDone),
+              backfilling: !res.backfillDone,
+            };
+            setShared("hub.github", {
+              ...cur,
+              at: res.backfillDone ? Date.now() : cur.at,
+              repos: { ...cur.repos, [repoPath]: nextEntry },
+            });
+          }
+          if (res.backfillDone) break;
+        }
+      } catch {} finally {
+        this.backfilling.delete(slug);
+        const cur = shared("hub.github");
+        if (cur?.repos?.[repoPath]?.backfilling) {
+          setShared("hub.github", {
+            ...cur,
+            repos: { ...cur.repos, [repoPath]: { ...cur.repos[repoPath], backfilling: false } },
+          });
+        }
+        cx.notify();
+      }
+    });
+  }
+
   refresh(cx, forceReviews) {
     if (this.busy && Date.now() - this.lastRun < 90_000) {
       if (forceReviews) this.refreshQueued = true;
@@ -545,6 +553,7 @@ export default class CcStatus extends View {
         if (gen !== this.ghGen) return;
         const repos = {};
         const allPrs = [];
+        const needsBackfill = [];
 
         await Promise.all(targets.map(async (t) => {
           const slug = await this.slugOf(t.repo);
@@ -552,74 +561,49 @@ export default class CcStatus extends View {
             repos[t.repo] = { repo: t.repo, name: null, prs: [], issues: [], prTotal: 0, issueTotal: 0, prPageInfo: null, issuePageInfo: null, pageSize: GH_PAGE_SIZE, error: "No GitHub remote found" };
             return;
           }
-          const [owner, name] = slug.split("/");
-          const gqlRes = await exec("gh", [
-            "api", "graphql",
-            "-f", `owner=${owner}`,
-            "-f", `name=${name}`,
-            "-F", `first=${GH_PAGE_SIZE}`,
-            "-f", `query=${GH_REPO_QUERY}`,
-          ], { cwd: t.repo, timeout: 30_000 }).catch((e) => ({ code: 1, stderr: String(e), stdout: "" }));
-
-          if (gqlRes.code !== 0) {
-            const err = (gqlRes.stderr || "gh api graphql failed").trim().split("\n")[0].slice(0, 140);
-            repos[t.repo] = { repo: t.repo, name: slug, prs: [], issues: [], prTotal: 0, issueTotal: 0, prPageInfo: null, issuePageInfo: null, pageSize: GH_PAGE_SIZE, error: err };
-            return;
-          }
-
-          const parsed = JSON.parse(gqlRes.stdout || "{}");
-          const repoData = parsed?.data?.repository;
-          if (!repoData) {
-            const err = (parsed?.errors?.[0]?.message || "Repository not found").slice(0, 140);
-            repos[t.repo] = { repo: t.repo, name: slug, prs: [], issues: [], prTotal: 0, issueTotal: 0, prPageInfo: null, issuePageInfo: null, pageSize: GH_PAGE_SIZE, error: err };
-            return;
-          }
-
-          const prConn = repoData.pullRequests ?? {};
-          const issConn = repoData.issues ?? {};
-          const prs = (prConn.nodes ?? []).map((p) => {
-            const rollup = p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
-            return {
-              space: t.space, spaceName: t.spaceName, repo: t.repo, repoName: slug,
-              number: p.number, title: p.title, url: p.url, draft: Boolean(p.isDraft),
-              branch: p.headRefName ?? "", base: p.baseRefName ?? "",
-              author: p.author?.login ?? "",
-              assignees: (p.assignees?.nodes ?? []).map((u) => u?.login).filter(Boolean),
-              reviewRequests: (p.reviewRequests?.nodes ?? []).map((r) => r?.requestedReviewer?.login).filter(Boolean),
-              labels: (p.labels?.nodes ?? []).map((l) => ({ name: l.name, color: l.color ?? "" })),
-              additions: Number(p.additions) || 0, deletions: Number(p.deletions) || 0,
-              updatedAt: p.updatedAt ? Date.parse(p.updatedAt) : 0,
-              review: p.reviewDecision ?? "",
-              stack: p.stack?.size ? { number: Number(p.stack.number || 0), size: Number(p.stack.size), position: Number(p.stackEntry?.position || 0) } : null,
-              ...ciState(rollup),
-            };
+          const syncRes = await ghCacheSync(slug, {
+            mode: "incremental",
+            pageSize: GH_PAGE_SIZE,
+            space: t.space,
+            spaceName: t.spaceName,
+            repoPath: t.repo,
+            cwd: t.repo,
           });
-          const issues = (issConn.nodes ?? []).map((i) => ({
-            space: t.space, spaceName: t.spaceName, repo: t.repo, repoName: slug,
-            number: i.number, title: i.title, url: i.url,
-            author: i.author?.login ?? "",
-            assignees: (i.assignees?.nodes ?? []).map((u) => u?.login).filter(Boolean),
-            labels: (i.labels?.nodes ?? []).map((l) => ({ name: l.name, color: l.color ?? "" })),
-            comments: Number(i.comments?.totalCount) || 0,
-            updatedAt: i.updatedAt ? Date.parse(i.updatedAt) : 0,
-          }));
+
+          if (!syncRes?.ok) {
+            const err = String(syncRes?.error || "gh-cache sync failed").slice(0, 140);
+            repos[t.repo] = { repo: t.repo, name: slug, prs: [], issues: [], prTotal: 0, issueTotal: 0, prPageInfo: null, issuePageInfo: null, pageSize: GH_PAGE_SIZE, error: err };
+            return;
+          }
+
+          const prs = Array.isArray(syncRes.prs) ? syncRes.prs : [];
+          const issues = Array.isArray(syncRes.issues) ? syncRes.issues : [];
+          const backfillDone = Boolean(syncRes.backfillDone);
+          if (!backfillDone) needsBackfill.push({ slug, repo: t.repo });
 
           repos[t.repo] = {
             repo: t.repo,
             name: slug,
             prs,
             issues,
-            prTotal: Number(prConn.totalCount) || prs.length,
-            issueTotal: Number(issConn.totalCount) || issues.length,
+            prTotal: Number(syncRes.prTotal) || prs.length,
+            issueTotal: Number(syncRes.issueTotal) || issues.length,
             prPageInfo: {
-              hasNextPage: Boolean(prConn.pageInfo?.hasNextPage),
-              endCursor: prConn.pageInfo?.endCursor ?? null,
+              hasNextPage: Boolean(syncRes.prHasMore),
+              endCursor: null,
             },
             issuePageInfo: {
-              hasNextPage: Boolean(issConn.pageInfo?.hasNextPage),
-              endCursor: issConn.pageInfo?.endCursor ?? null,
+              hasNextPage: Boolean(syncRes.issueHasMore),
+              endCursor: null,
             },
-            pageSize: GH_PAGE_SIZE,
+            pageSize: Number(syncRes.pageSize) || GH_PAGE_SIZE,
+            cacheBacked: true,
+            totalIndexed: Number(syncRes.totalIndexed) || (prs.length + issues.length),
+            commentsIndexed: Number(syncRes.commentsIndexed) || 0,
+            backfillDone,
+            backfilling: !backfillDone || this.backfilling.has(slug),
+            cacheMeta: syncRes.meta ?? null,
+            syncedAt: Number(syncRes.syncedAt) || Date.now(),
             error: null,
           };
           allPrs.push(...prs);
@@ -662,6 +646,9 @@ export default class CcStatus extends View {
         const next = { repos, spaceRepos, prs: allPrs, reviews, at: Date.now(), running: false, error: null };
         setShared("hub.github", next);
         this.error = null;
+        for (const item of needsBackfill) {
+          this.scheduleBackfill(item.slug, item.repo, cx);
+        }
       } catch (e) {
         if (gen !== this.ghGen) return;
         const error = String(e?.message ?? e).slice(0, 120);

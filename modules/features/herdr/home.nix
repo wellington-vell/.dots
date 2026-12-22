@@ -121,6 +121,20 @@
         '';
       };
 
+      # Local SQLite + FTS5 cache CLI for GitHub Issues & PRs (shared by Herdr
+      # mods and coding agents).
+      ghCache = pkgs.writeShellApplication {
+        name = "gh-cache";
+        runtimeInputs = [
+          pkgs.python3
+          pkgs.gh
+          pkgs.git
+        ];
+        text = ''
+          exec python3 ${./config/tools/gh-cache.py} "$@"
+        '';
+      };
+
       herdrLint =
         pkgs.runCommand "herdr-config-lint"
           {
@@ -133,7 +147,10 @@
           '';
     in
     {
-      environment.systemPackages = [ herdrSync ];
+      environment.systemPackages = [
+        herdrSync
+        ghCache
+      ];
 
       system.checks = [ herdrLint ];
 

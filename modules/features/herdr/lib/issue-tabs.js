@@ -5,7 +5,12 @@ import { spaces, panes, run } from "herdr";
 export const ghTabs = globalThis[Symbol.for("herdr.ghTabs.v1")] ??= new Map();
 export const linearTabs = globalThis[Symbol.for("herdr.linearTabs.v1")] ??= new Map();
 
-export const ghTabKey = (spaceId, p) => (p?.repoName && p?.number ? `${spaceId}:${p.repoName}:${p.kind || "issue"}:${p.number}` : null);
+export const ghTabKey = (spaceId, p) =>
+  p?.kind === "insights" && p?.repoName
+    ? `${spaceId}:${p.repoName}:insights`
+    : p?.repoName && p?.number
+      ? `${spaceId}:${p.repoName}:${p.kind || "issue"}:${p.number}`
+      : null;
 export const linearTabKey = (spaceId, identifier) => (identifier ? `${spaceId}:${String(identifier).toUpperCase()}` : null);
 
 // `named` recognizes a tab restored from an earlier session, which the registry has not seen.
@@ -28,6 +33,21 @@ export function openGhTab(kind, item) {
   const name = `#${number} · ${String(title || "").slice(0, 22)}`;
   openTab(ghTabs, (spaceId) => `${spaceId}:${repoName}:${kind}:${number}`, "github-view", name, (n) => n === name,
     { kind, repo: item.repo || null, repoName, number, title, url });
+}
+
+export function openGhInsightsTab(entry) {
+  if (!entry?.name) return;
+  const repoName = entry.name;
+  const short = repoName.includes("/") ? repoName.split("/")[1] : repoName;
+  const name = `Insights · ${short}`;
+  openTab(
+    ghTabs,
+    (spaceId) => `${spaceId}:${repoName}:insights`,
+    "github-view",
+    name,
+    (n) => n === name || n.startsWith("Insights · "),
+    { kind: "insights", repo: entry.repo || null, repoName, title: `${repoName} Insights` },
+  );
 }
 
 export function openLinearTab(issue) {
