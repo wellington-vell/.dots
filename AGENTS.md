@@ -257,3 +257,19 @@ sudo nixos-rebuild switch --flake .#alpha
 
 `nix flake check` may print `unknown flake output 'modules'`; that is expected — the
 dendritic `flake.modules` grouping also gets published as a flake output. Harmless.
+
+### Herdr mods
+
+From `modules/features/herdr` (the system build runs the first three as well):
+
+```console
+herdr-sync --lint
+node --import ./tests/support/register.js --test tests/*.test.js
+python3 tests/test_tools.py
+python3 tools/herdr-bench.py
+```
+
+Every mod on screen redraws whenever anything in the workspace changes, and each read
+(`panes()`, `shared()`, `keys()`, …) copies the whole value. In `render()`, read once and pass
+it on; use `lib/published.js` for large shared values. `tests/render.test.js` enforces this, and
+`herdr-bench.py` times it in Herdr's own engine.

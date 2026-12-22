@@ -10,7 +10,8 @@
   # "./lib/rich/markdown.js". Herdr's loader only takes real files inside the
   # mod folder, so the deploy follows those links and copies. `herdr-sync` does
   # the same from the working tree for hot reload, and lints every reference
-  # between mods, layouts and keys; the same lint gates the system build.
+  # between mods, layouts and keys; the same lint gates the system build, and so
+  # do the tests in ./tests.
   flake.modules.nixos.herdr =
     {
       pkgs,
@@ -145,6 +146,22 @@
             python3 ${./tools/herdr-sync.py} --lint --src ${./.} --dst /var/empty
             touch $out
           '';
+
+      # The mods run against stand-ins for Herdr's modules (./tests/support).
+      herdrTests =
+        pkgs.runCommand "herdr-config-tests"
+          {
+            nativeBuildInputs = [
+              pkgs.nodejs
+              pkgs.python3
+            ];
+          }
+          ''
+            cd ${./.}
+            node --import ./tests/support/register.js --test tests/*.test.js
+            python3 tests/test_tools.py
+            touch $out
+          '';
     in
     {
       environment.systemPackages = [
@@ -152,7 +169,10 @@
         ghCache
       ];
 
-      system.checks = [ herdrLint ];
+      system.checks = [
+        herdrLint
+        herdrTests
+      ];
 
       hjem.extraModules = [
         {

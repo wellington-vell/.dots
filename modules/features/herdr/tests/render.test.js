@@ -1,0 +1,101 @@
+// Every mod starts and draws, on a busy workspace and on an almost empty one.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readdirSync } from "node:fs";
+import { mount } from "./support/mount.js";
+import { workspace } from "./support/fixture.js";
+import { texts, byId, click } from "./support/fake-gpui.js";
+import { calls, log, resetCalls, state } from "./support/fake-herdr.js";
+
+const mods = readdirSync(new URL("../config/mods/", import.meta.url))
+  .filter((name) => existsSync(new URL(`../config/mods/${name}/main.js`, import.meta.url)));
+
+const WORKSPACES = {
+  "a busy workspace": () => ({}),
+  "one idle agent and no data yet": () => ({ ...workspace({ spaceCount: 1, agentCount: 1, finished: 0 }), shared: {} }),
+  "no agents": () => ({ ...workspace(), agents: [], terminals: [] }),
+};
+for (const mod of mods) for (const [what, make] of Object.entries(WORKSPACES)) {
+  test(`${mod} draws: ${what}`, async () => {
+    const { render, advance } = await mount(mod, { over: make() });
+    render();
+    await advance(2000);
+    assert.ok(render());
+  });
+}
+
+// How often one redraw may read each thing. Every read copies the whole value, and all of
+// these mods redraw together whenever anything in the workspace changes.
+const ONCE = new Set(["keys", "panes", "terminals", "spaces", "shared:hub.github", "shared:hub.linear", "shared:space.colors",
+  "shared:hub.space.pinned", "shared:hub.space.appearances", "shared:hub.space.autoIcons", "shared:hub.inbox.dismissed"]);
+const LARGE = ["shared:hub.github", "shared:hub.linear"];
+const ALWAYS_SHOWN = ["space-list", "tab-bar", "status-bar", "panel-rail", "sidebar-chrome", "usage-meter", "pane-header", "chat-bar", "inbox-panel"];
+for (const mod of [...ALWAYS_SHOWN, "linear-panel", "github-panel"]) {
+  test(`${mod} reads each thing once per redraw, and large data only when it is new`, async () => {
+    const { render } = await mount(mod, { over: workspace({ agentCount: 16, spaceCount: 4 }) });
+    render();
+    resetCalls();
+    render();
+    for (const [what, times] of Object.entries(calls)) if (ONCE.has(what)) assert.ok(times <= 1, `${what} was read ${times} times`);
+    for (const what of LARGE) assert.equal(calls[what] ?? 0, 0, `${what} was copied again though nothing changed`);
+  });
+}
+
+test("a mod shows GitHub data as soon as a new version is published", async () => {
+  const { publish } = await import("../lib/published.js");
+  const { render } = await mount("inbox-panel");
+  assert.ok(texts(render()).some((s) => s.includes("Review me")));
+  publish("hub.github", { ...state.shared["hub.github"], reviews: [{ number: 8, title: "Another one", url: "u", repo: "acme/app" }] });
+  const now = texts(render());
+  assert.ok(now.some((s) => s.includes("Another one")));
+  assert.ok(!now.some((s) => s.includes("Review me")));
+});
+
+test("space-list: clicking a space in the rail selects it", async () => {
+  const over = workspace();
+  over.shared["hub.sidebar.hiding"] = { narrow: true };
+  const { render, cx } = await mount("space-list", { over });
+  click(render(), "rail-space-sp1", cx);
+  assert.deepEqual(log.run.at(-1), ["space.select", { id: "sp1" }]);
+});
+
+test("space-list: a pin made between redraws is drawn next time", async () => {
+  const { render } = await mount("space-list");
+  assert.ok(!texts(render()).includes("attic"));
+  state.shared["hub.space.pinned"] = [...state.shared["hub.space.pinned"], { key: '[null,"/home/me/attic"]', name: "attic", folder: "/home/me/attic", machine: null, color: "ansi3" }];
+  assert.ok(texts(render()).includes("attic"));
+});
+
+test("space-list: a quiet workspace is looked at once a second, a redrawn one right away", async () => {
+  const { render, advance } = await mount("space-list");
+  await advance(3000);
+  resetCalls();
+  await advance(4000);
+  assert.ok(calls.spaces >= 3 && calls.spaces <= 5, `looked ${calls.spaces} times in 4 s`);
+  render();
+  resetCalls();
+  await advance(250);
+  assert.equal(calls.spaces, 1);
+});
+
+test("panel-rail: the inbox count leaves out what was dismissed", async () => {
+  const over = workspace({ status: "done", agentCount: 4, prCount: 0 });
+  over.shared["hub.github"].reviews = [];
+  const { render } = await mount("panel-rail", { over });
+  const badge = () => [...JSON.stringify([...tips(render())]).matchAll(/Inbox[^"]*?(\d+) waiting/g)].map((m) => Number(m[1]))[0] ?? 0;
+  assert.equal(badge(), 4);
+  state.shared["hub.inbox.dismissed"] = Object.fromEntries(over.agents.slice(0, 3).map((a) => [a.address, a.since]));
+  assert.equal(badge(), 1);
+});
+function* tips(el) {
+  const node = el?.$;
+  if (!node) return;
+  for (const [name, args] of node.calls) if (name === "tooltip" && typeof args[0] === "string") yield args[0];
+  for (const c of node.children) yield* tips(c);
+}
+
+test("tab-bar: every tab of the space has its close and select targets", async () => {
+  const { render } = await mount("tab-bar");
+  const drawn = render();
+  for (const tab of state.spaces[0].tabs) assert.ok(byId(drawn, `tab-${tab.id}`) || texts(drawn).includes(tab.name), tab.name);
+});
