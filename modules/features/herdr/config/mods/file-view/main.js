@@ -362,6 +362,11 @@ function applyMatchHighlights(spans, text, rowMatches, charStart, charEnd, activ
   return out;
 }
 
+function withAlpha(hex, aa) {
+  const s = String(hex || "");
+  return /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(s) ? s.slice(0, 7) + aa : s;
+}
+
 function mdPalette(t, light) {
   if (light) {
     return {
@@ -373,6 +378,7 @@ function mdPalette(t, light) {
       hover: t.hover || "#eaeef2",
       border: t.border || "#d0d7de",
       borderMuted: t.border || "#d8dee4",
+      borderSubtle: t.border || "#eaeef2",
       fg: t.foreground || "#1f2328",
       fgStrong: t.foreground || "#1f2328",
       fgMuted: t.dim || "#59636e",
@@ -381,7 +387,7 @@ function mdPalette(t, light) {
       linkHover: t.accent || "#0969da",
       codeBg: "#afb8c133",
       codeBlockBg: t.chrome || "#f6f8fa",
-      branchBg: (t.accent || "#0969da") + "1a",
+      branchBg: withAlpha(t.accent || "#0969da", "1a"),
       branchFg: t.accent || "#0969da",
       accent: t.accent || "#0969da",
       accentFg: "#ffffff",
@@ -392,6 +398,11 @@ function mdPalette(t, light) {
       addFg: t.ansi2 || "#1a7f37",
       delFg: t.ansi1 || "#cf222e",
       warnFg: t.ansi3 || "#9a6700",
+      alertNote: t.accent || "#0969da",
+      alertTip: t.ansi2 || "#1a7f37",
+      alertImportant: t.ansi5 || "#8250df",
+      alertWarning: t.ansi3 || "#9a6700",
+      alertCaution: t.ansi1 || "#cf222e",
       batTheme: "Catppuccin Latte",
     };
   }
@@ -404,6 +415,7 @@ function mdPalette(t, light) {
     hover: t.hover || "#262c36",
     border: t.border || "#30363d",
     borderMuted: t.border || "#21262d",
+    borderSubtle: t.border || "#262c36",
     fg: t.foreground || "#e6edf3",
     fgStrong: t.foreground || "#f0f6fc",
     fgMuted: t.dim || "#8b949e",
@@ -412,7 +424,7 @@ function mdPalette(t, light) {
     linkHover: t.accent || "#79c0ff",
     codeBg: "#6e768133",
     codeBlockBg: t.chrome || "#161b22",
-    branchBg: (t.accent || "#58a6ff") + "22",
+    branchBg: withAlpha(t.accent || "#58a6ff", "22"),
     branchFg: t.accent || "#58a6ff",
     accent: t.accent || "#58a6ff",
     accentFg: "#ffffff",
@@ -423,6 +435,11 @@ function mdPalette(t, light) {
     addFg: t.ansi2 || "#3fb950",
     delFg: t.ansi1 || "#f85149",
     warnFg: t.ansi3 || "#d29922",
+    alertNote: t.accent || "#4493f8",
+    alertTip: t.ansi2 || "#3fb950",
+    alertImportant: t.ansi5 || "#a371f7",
+    alertWarning: t.ansi3 || "#d29922",
+    alertCaution: t.ansi1 || "#f85149",
     batTheme: "Catppuccin Mocha",
   };
 }

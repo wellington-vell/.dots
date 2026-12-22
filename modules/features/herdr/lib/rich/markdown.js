@@ -1862,6 +1862,8 @@ export function renderMarkdownBlocks(blocks, opts) {
 
   if (!blocks || !blocks.length) return [];
 
+  const borderSubtle = gh.borderSubtle || gh.borderMuted || gh.border;
+
   return blocks.map((b, idx) => {
     const id = `${scopeId}-b${idx}`;
 
@@ -1897,7 +1899,7 @@ export function renderMarkdownBlocks(blocks, opts) {
       const isCopied = copiedKey === id;
       const formatted = formatLatexMath(b.tex);
       return div().id(id).flex_none().w_full().relative().rounded(6)
-        .bg(gh.codeBlockBg).border_1().border_color(gh.borderSubtle).px(20).py(14).pr(48)
+        .bg(gh.codeBlockBg).border_1().border_color(borderSubtle).px(20).py(14).pr(48)
         .child(
           v_flex().w_full().items_center().gap(4).children(
             formatted.split("\n").map((ln, li) =>
@@ -1946,9 +1948,9 @@ export function renderMarkdownBlocks(blocks, opts) {
       }
 
       return v_flex().id(id).flex_none().w_full().rounded(6)
-        .bg(gh.codeBlockBg).border_1().border_color(gh.borderSubtle).overflow_hidden()
+        .bg(gh.codeBlockBg).border_1().border_color(borderSubtle).overflow_hidden()
         .child(
-          h_flex().w_full().px(12).py(6).gap(8).items_center().bg(gh.surface).border_b(1).border_color(gh.borderSubtle)
+          h_flex().w_full().px(12).py(6).gap(8).items_center().bg(gh.surface).border_b(1).border_color(borderSubtle)
             .child(div().font_family(mono).text_size(11.5).font_medium().text_color(gh.fgMuted).child("mermaid"))
             .when(mmd?.status === "error", (el) => el.child(
               div().text_size(11).text_color(gh.fgSubtle).child("(source fallback)")
@@ -2037,9 +2039,9 @@ export function renderMarkdownBlocks(blocks, opts) {
 
       if (headerLabel) {
         return v_flex().id(id).flex_none().w_full().rounded(6)
-          .bg(gh.codeBlockBg).border_1().border_color(gh.borderSubtle).overflow_hidden()
+          .bg(gh.codeBlockBg).border_1().border_color(borderSubtle).overflow_hidden()
           .child(
-            h_flex().w_full().px(12).py(5).gap(6).items_center().bg(gh.surface).border_b(1).border_color(gh.borderSubtle)
+            h_flex().w_full().px(12).py(5).gap(6).items_center().bg(gh.surface).border_b(1).border_color(borderSubtle)
               .child(div().font_family(mono).text_size(11).font_medium().text_color(gh.fgMuted).child(headerLabel))
               .child(div().flex_1())
               .child(
@@ -2064,7 +2066,7 @@ export function renderMarkdownBlocks(blocks, opts) {
       }
 
       return div().id(id).flex_none().w_full().relative().rounded(6)
-        .bg(gh.codeBlockBg).border_1().border_color(gh.borderSubtle).overflow_hidden()
+        .bg(gh.codeBlockBg).border_1().border_color(borderSubtle).overflow_hidden()
         .child(codeBody)
         .child(
           h_flex().absolute().top(8).right(8).gap(4).items_center()
@@ -2168,7 +2170,7 @@ export function renderMarkdownBlocks(blocks, opts) {
 
       const stepBtn = (btnId, label, enabled, delta) =>
         div().id(btnId).px(7).py(1.5).rounded(4).border_1()
-          .border_color(enabled ? gh.border : gh.borderSubtle)
+          .border_color(enabled ? gh.border : borderSubtle)
           .bg(enabled ? gh.raised : gh.surface)
           .text_size(11).font_semibold()
           .text_color(enabled ? gh.fg : gh.fgSubtle)
@@ -2221,7 +2223,7 @@ export function renderMarkdownBlocks(blocks, opts) {
             )
             .when(needsScroll, (el) => el.child(
               div().id(`${id}-track`).w_full().h(14).px(trackPad).py(3)
-                .bg(gh.surface).border_t(1).border_color(gh.borderSubtle)
+                .bg(gh.surface).border_t(1).border_color(borderSubtle)
                 .cursor_pointer()
                 .on_mouse_down("left", (ev, cx) => {
                   cx.stop_propagation();
@@ -2303,7 +2305,7 @@ export function renderMarkdownBlocks(blocks, opts) {
     // 10. Blockquote / GitHub Alert (with Primer Octicon!)
     if (b.type === "blockquote") {
       const alertInfo = b.alert ? ALERT_META[b.alert] : null;
-      const barColor = alertInfo ? gh[alertInfo.colorKey] : gh.border;
+      const barColor = (alertInfo && gh[alertInfo.colorKey]) || gh.border;
       return v_flex().id(id).flex_none().w_full().pl(14).py(2).gap(6).border_l(3).border_color(barColor)
         .when(Boolean(alertInfo), (el) => el.child(
           h_flex().gap(7).items_center()
