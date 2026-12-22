@@ -158,6 +158,15 @@
         {
           xdg.config.files = configFiles // {
             "herdr-app/material-icons".source = materialIcons.dir;
+            "herdr-core/config.toml".text = ''
+              # Hold incoming `hc send` and parent notes while a typed draft sits in the
+              # prompt (default 60s expires if you pause to read or think).
+              draft_wait = 3600
+
+              # Quiet pause after any key (default 3s) before delivering when no typed draft
+              # is detected.
+              notes_quiet = 3
+            '';
           };
           files = {
             ".agents/skills/gh-cache/SKILL.md" = {

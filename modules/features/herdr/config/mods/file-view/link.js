@@ -1,6 +1,5 @@
 // Terminal link handler: Ctrl-clicking a Markdown file path opens it inside Herdr's file-view tab.
-import * as fs from "fs/promises";
-import { home, spaces } from "herdr";
+import { exec, home, spaces } from "herdr";
 import { normPath, openViewerTab } from "./lib/viewer-tabs.js";
 
 const MD_EXT_RE = /\.(?:md|markdown|mdx)$/i;
@@ -9,7 +8,8 @@ function resolvePath(raw, cwd) {
   let p = String(raw || "").trim();
   if (!p) return null;
   if (p.startsWith("file://")) {
-    try { p = decodeURIComponent(p.slice(7)); } catch { p = p.slice(7); }
+    p = p.replace(/^file:\/\/(?:localhost)?/i, "");
+    try { p = decodeURIComponent(p); } catch {}
   }
   if (p === "~") p = home();
   else if (p.startsWith("~/")) p = `${home()}/${p.slice(2)}`;
@@ -33,7 +33,7 @@ function splitRootAndRel(absPath, spaceFolder) {
 export async function handleLink(click) {
   if (click?.link?.kind !== "file") return "pass";
 
-  const candidate = click.link.path || click.link.raw;
+  const candidate = click.link.path || String(click.link.raw || "").replace(/(?:#L\d+(?:-\d+)?|:\d+(?::\d+|-\d+)?)$/i, "");
   if (!candidate || !MD_EXT_RE.test(String(candidate))) return "pass";
 
   const machine = click.source?.machine ?? null;
@@ -41,8 +41,8 @@ export async function handleLink(click) {
   if (!abs) return "pass";
 
   if (!machine) {
-    const exists = await fs.exists(abs).catch(() => false);
-    if (!exists) return "pass";
+    const res = await exec("test", ["-f", abs], { timeout: 2000 }).catch(() => null);
+    if (res?.code !== 0) return "pass";
   }
 
   const space = spaces().find((s) => (click.source?.space ? s.id === click.source.space : s.active));

@@ -117,6 +117,17 @@ function parseImageDimensions(u8) {
   return { width: 0, height: 0 };
 }
 
+async function readLocalBytes(absPath) {
+  const h = home();
+  if (absPath === h || absPath.startsWith(h + "/")) {
+    try {
+      return await fs.readFile(absPath);
+    } catch {}
+  }
+  const r = await exec("sh", ["-c", 'base64 < "$1" | tr -d "\\n"', "sh", absPath], { timeout: 15_000 }).catch(() => null);
+  return r?.code === 0 && r.stdout ? decodeBase64(r.stdout) : null;
+}
+
 async function cacheRasterImage(bytes, filePath, tag) {
   if (!bytes || !bytes.length) return null;
   const rawExt = (String(filePath || "").split(".").pop() || "png").toLowerCase();
@@ -855,7 +866,7 @@ export default class Viewer extends View {
                   : u.startsWith("/")
                     ? normPath(u)
                     : normPath(`${curDir}/${u}`);
-              fs.readFile(src).then(async (bytes) => {
+              readLocalBytes(src).then(async (bytes) => {
                 if (!bytes?.length || this.mdSeq !== seq) return;
                 const info = await cacheRasterImage(bytes, src, "md");
                 if (info && this.mdSeq === seq) {
@@ -1235,7 +1246,7 @@ export default class Viewer extends View {
     const fullPath = under(p.root, p.path);
 
     const readWorktreeBytes = async () => {
-      if (!p.on) return fs.readFile(fullPath).catch(() => null);
+      if (!p.on) return readLocalBytes(fullPath);
       const r = await exec("sh", ["-c", 'base64 < "$1" | tr -d "\\n"', "sh", fullPath], { cwd: p.root, on: p.on, timeout: 15_000 }).catch(() => null);
       return r?.code === 0 && r.stdout ? decodeBase64(r.stdout) : null;
     };

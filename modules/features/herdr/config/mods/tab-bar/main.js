@@ -380,8 +380,9 @@ export default class Tabs extends View {
 
   tabWidth(c, drawn) {
     const d = drawn?.[c.id];
+    const num = String(d?.index ?? "");
     return this.widths[c.id]
-      ?? 45 + Math.min(170, (d?.name?.length ?? 6) * 6.6) + (d?.issue ? 52 : 0) + (c.status && c.status !== "idle" ? 19 : 0) + (c.active ? 19 : 0);
+      ?? (d?.icon ? 45 : 28) + num.length * 7.5 + (c.status && c.status !== "idle" ? 19 : 0) + (c.active ? 19 : 0);
   }
 
   computeDropTarget(localX, localY, visible, shown, drawn) {
@@ -440,9 +441,18 @@ export default class Tabs extends View {
     }
     const stop = (_e, cx) => cx.stop_propagation();
     const issues = shared("hub.linear")?.issues ?? [], allPanes = panes();
-    const drawn = Object.fromEntries(shown.map((c) => {
-      const program = allPanes.find(p => p.tab === c.id && p.program?.agent)?.program ?? allPanes.find(p => p.tab === c.id)?.program;
-      return [c.id, { name: /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name, icon: program?.icon ?? null, tint: Boolean(program?.tint), issue: issueOf(c.id, issues, allPanes) }];
+    const drawn = Object.fromEntries(shown.map((c, i) => {
+      const pane = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
+      const program = pane?.program;
+      const rawName = /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
+      const fullName = /^\d+$/.test(rawName) ? (pane?.name || program?.name || rawName) : rawName;
+      return [c.id, {
+        index: i + 1,
+        name: fullName,
+        icon: program?.icon ?? null,
+        tint: Boolean(program?.tint),
+        issue: issueOf(c.id, issues, allPanes),
+      }];
     }));
     for (const id of Object.keys(this.widths)) if (!drawn[id]) delete this.widths[id];
     const hidden = this.overflow(shown, drawn);
@@ -454,10 +464,14 @@ export default class Tabs extends View {
     const closeTabTip = tipWithKey("Close tab", "tab.close");
     const newTabTip = tipWithKey("New tab", "tab.new", "<prefix> c");
     const item = (c) => {
-      const { name, icon, tint, issue } = drawn[c.id];
+      const { index, name, icon, tint, issue } = drawn[c.id];
+      const num = String(index);
+      const tipBase = issue ? `${name} · ${issue}` : name;
+      const tabTip = tipWithKey(tipBase, index <= 9 ? `tab.select:${index}` : null);
       const isDragged = this.dragging && this.pressed === c.id;
       const dropSide = this.dragging && this.drop?.tabId === c.id ? this.drop.side : null;
       return h_flex().id(`tab-${c.id}`).relative().h(29).px(10).gap(7).rounded(7).items_center().flex_none().cursor_pointer().text_size(12.8)
+        .tooltip(tabTip)
         .on_size_change((size, cx) => { if (this.widths[c.id] !== size.width) { this.widths[c.id] = size.width; cx.notify(); } })
         .border(1).border_color(isDragged ? t.accent : c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)
         .when(!this.dragging, (el) => el.hover((s) => s.bg(t.hover)))
@@ -485,8 +499,7 @@ export default class Tabs extends View {
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(icon), el => el.child(tint ? svg(icon).size(14).text_color(t.muted) : image(icon).size(14)))
-        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
-        .when(Boolean(issue), el => el.child(div().text_size(11).text_color(t.accent).child(issue)))
+        .child(div().child(c.zoomed ? `${num} Z` : num))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
         .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).tooltip(closeTabTip).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
