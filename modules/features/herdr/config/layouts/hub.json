@@ -6,7 +6,8 @@
   "link_handlers": [
     "github-view",
     "linear-view",
-    "image-strip"
+    "image-strip",
+    "file-view"
   ],
   "titlebar": "none",
   "traffic_lights": [

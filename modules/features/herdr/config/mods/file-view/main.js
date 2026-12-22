@@ -4,17 +4,22 @@
 // Supports VS Code-style word wrap (Alt+Z), horizontal scrollbar, Ctrl+F in-file search, and line jump.
 import * as fs from "fs/promises";
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, Scrollbar, v_virtual_list, VirtualListScrollHandle, InputState, Input } from "gpui-base";
-import { exec, readTextFile, watchFolder, theme, settings, props, spaces, nextCommand, shared, appHome, checking } from "herdr";
+import { v_flex, h_flex, Editor, EditorState, ScrollHandle, Scrollbar, v_virtual_list, VirtualListScrollHandle, InputState, Input } from "gpui-base";
+import { exec, readTextFile, watchFolder, theme, settings, props, spaces, nextCommand, shared, appHome, checking, home, openOverlay } from "herdr";
 import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
-import { viewerResourceKey, openViewerTab, hydrateViewerTabs } from "./lib/viewer-tabs.js";
-import { parseAnsi } from "./lib/rich/highlight.js";
-import { hashStr } from "./lib/rich/util.js";
+import { normPath, viewerResourceKey, openViewerTab, hydrateViewerTabs } from "./lib/viewer-tabs.js";
+import { parseAnsi, highlightCode, highlightKey } from "./lib/rich/highlight.js";
+import { hashStr, openExternal } from "./lib/rich/util.js";
+import { parseRichBody } from "./lib/rich/media.js";
+import { renderMarkdownBlocks, prewarmBlocks } from "./lib/rich/markdown.js";
+import { renderMermaidDiagram, mermaidKey } from "./lib/rich/diagrams.js";
+import Lightbox from "./lib/rich/lightbox.js";
 
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
 const isSvgPath = (path) => Boolean(path && /\.svg$/i.test(String(path)));
+const isMarkdownPath = (path) => Boolean(path && /\.(?:md|markdown|mdx)$/i.test(String(path)));
 const RASTER_IMG_RE = /\.(png|jpe?g|jfif|gif|webp|bmp|ico|avif|heic|heif|tiff?|tga|pbm|pgm|ppm|qoi|jxl)$/i;
 const NATIVE_IMG_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
 const isRasterImagePath = (path) => Boolean(path && RASTER_IMG_RE.test(String(path)));
@@ -346,9 +351,86 @@ function applyMatchHighlights(spans, text, rowMatches, charStart, charEnd, activ
   return out;
 }
 
+function mdPalette(t, light) {
+  if (light) {
+    return {
+      isLight: true,
+      canvas: t.background || "#ffffff",
+      surface: t.chrome || "#f6f8fa",
+      surfaceAlt: t.raised || "#f3f4f6",
+      raised: t.raised || "#eff1f3",
+      hover: t.hover || "#eaeef2",
+      border: t.border || "#d0d7de",
+      borderMuted: t.border || "#d8dee4",
+      fg: t.foreground || "#1f2328",
+      fgStrong: t.foreground || "#1f2328",
+      fgMuted: t.dim || "#59636e",
+      fgSubtle: t.muted || "#6e7781",
+      link: t.accent || "#0969da",
+      linkHover: t.accent || "#0969da",
+      codeBg: "#afb8c133",
+      codeBlockBg: t.chrome || "#f6f8fa",
+      branchBg: (t.accent || "#0969da") + "1a",
+      branchFg: t.accent || "#0969da",
+      accent: t.accent || "#0969da",
+      accentFg: "#ffffff",
+      openIcon: t.ansi2 || "#1a7f37",
+      mergedIcon: t.ansi5 || "#8250df",
+      closedIcon: t.ansi1 || "#cf222e",
+      draftIcon: t.dim || "#6e7781",
+      addFg: t.ansi2 || "#1a7f37",
+      delFg: t.ansi1 || "#cf222e",
+      warnFg: t.ansi3 || "#9a6700",
+      batTheme: "Catppuccin Latte",
+    };
+  }
+  return {
+    isLight: false,
+    canvas: t.background || "#0d1117",
+    surface: t.chrome || "#161b22",
+    surfaceAlt: t.raised || "#161b22",
+    raised: t.raised || "#21262d",
+    hover: t.hover || "#262c36",
+    border: t.border || "#30363d",
+    borderMuted: t.border || "#21262d",
+    fg: t.foreground || "#e6edf3",
+    fgStrong: t.foreground || "#f0f6fc",
+    fgMuted: t.dim || "#8b949e",
+    fgSubtle: t.muted || "#6e7681",
+    link: t.accent || "#58a6ff",
+    linkHover: t.accent || "#79c0ff",
+    codeBg: "#6e768133",
+    codeBlockBg: t.chrome || "#161b22",
+    branchBg: (t.accent || "#58a6ff") + "22",
+    branchFg: t.accent || "#58a6ff",
+    accent: t.accent || "#58a6ff",
+    accentFg: "#ffffff",
+    openIcon: t.ansi2 || "#3fb950",
+    mergedIcon: t.ansi5 || "#a371f7",
+    closedIcon: t.ansi1 || "#f85149",
+    draftIcon: t.dim || "#8b949e",
+    addFg: t.ansi2 || "#3fb950",
+    delFg: t.ansi1 || "#f85149",
+    warnFg: t.ansi3 || "#d29922",
+    batTheme: "Catppuccin Mocha",
+  };
+}
+
+function shortHomePath(abs) {
+  const s = String(abs || "");
+  const h = home();
+  return s === h ? "~" : s.startsWith(h + "/") ? "~" + s.slice(h.length) : s;
+}
+
 export default class Viewer extends View {
   init(initialProps, cx) {
     this.p = initialProps ?? props() ?? {};
+    if (this.p?.role === "lightbox") {
+      this.lightbox = new Lightbox();
+      this.lightbox.init(this.p, cx);
+      return;
+    }
+    this.lightbox = null;
     this.code = null;
     this.rows = [];
     this.rowsVer = 0;
@@ -374,6 +456,24 @@ export default class Viewer extends View {
     this.svgBg = isLightTheme(theme()) ? "light" : "dark";
     this.svgSize = 128;
     this.svgMode = "auto"; // "auto" | "mono" | "color"
+
+    // Rich Markdown preview toggle (open .md/.markdown/.mdx files rendered unless jumping to a line/search match)
+    this.mdPreview = this.p.kind === "file" && isMarkdownPath(this.p.path) && typeof this.p.line !== "number" && !this.p.query;
+    this.mdParsed = null;
+    this.mdLoading = false;
+    this.mdError = null;
+    this.mdMedia = new Map();
+    this.mdViewportW = 0;
+    this.mdScroll = ScrollHandle.new();
+    this.openDetails = new Map();
+    this.expandedCode = new Set();
+    this.wrappedCode = new Set();
+    this.mermaidSourceMode = new Set();
+    this.tableScrollX = new Map();
+    this.tableDrag = null;
+    this.copiedKey = null;
+    this._hiRequested = new Set();
+    this._mmdRequested = new Set();
 
     // Raster image preview (.png, .jpg, .webp, .gif, .bmp, .ico, .avif, .heic, .tiff, ...)
     this.imgData = null;
@@ -568,6 +668,7 @@ export default class Viewer extends View {
   }
 
   openFind(cx) {
+    if (this.mdPreview) this.mdPreview = false;
     this.findOpen = true;
     const val = this.findInput.value();
     this.findInput.focus();
@@ -628,6 +729,301 @@ export default class Viewer extends View {
       this.loadSvgPreview(cx);
     }
     cx.notify();
+  }
+
+  toggleMdPreview(cx) {
+    if (!isMarkdownPath(this.p?.path)) return;
+    this.mdPreview = !this.mdPreview;
+    if (this.mdPreview && this.findOpen) this.closeFind(cx);
+    if (this.mdPreview && !this.mdParsed && !this.mdLoading) {
+      this.loadMarkdownPreview(cx);
+    }
+    cx.notify();
+  }
+
+  copyWithFeedback(key, text, cx) {
+    if (!text) return;
+    cx.write_to_clipboard(String(text));
+    this.copiedKey = key;
+    cx.notify();
+    cx.timer.after(1500, (cx2) => {
+      if (this.copiedKey === key) {
+        this.copiedKey = null;
+        cx2.notify();
+      }
+    });
+  }
+
+  openMdLightbox(entry) {
+    if (!entry?.relPath) return;
+    openOverlay({
+      mod: "file-view",
+      kind: "dialog",
+      frame: "none",
+      width: 1,
+      height: 1,
+      props: {
+        role: "lightbox",
+        items: [entry],
+        gallery: [entry],
+        contextTitle: entry.label || this.p?.path || "Image",
+      },
+    });
+  }
+
+  openMarkdownLink(url) {
+    const raw = String(url || "").trim();
+    if (!raw || raw.startsWith("#")) return;
+    if (/^(?:https?:|mailto:)/i.test(raw)) {
+      openExternal(raw);
+      return;
+    }
+    if (isMarkdownPath(raw.split("#")[0].split("?")[0]) && this.p?.root) {
+      const clean = raw.split("#")[0].split("?")[0];
+      const curFull = under(this.p.root, this.p.path || "");
+      const curDir = curFull.slice(0, Math.max(0, curFull.lastIndexOf("/")));
+      const abs = clean.startsWith("/") ? normPath(clean) : normPath(`${curDir}/${clean}`);
+      const idx = abs.lastIndexOf("/");
+      const root = idx <= 0 ? "/" : abs.slice(0, idx);
+      const rel = idx <= 0 ? abs.replace(/^\/+/, "") : abs.slice(idx + 1);
+      openViewerTab(rel, { kind: "file", root, path: rel, on: this.p.on ?? null }, { space: this.p.space });
+      return;
+    }
+    openExternal(raw);
+  }
+
+  prewarmRichBlocks(blocks, pal, cx) {
+    const walk = (list) => {
+      for (const b of list ?? []) {
+        if (b.type === "code" && b.code) {
+          if (b.mermaid) {
+            const k = mermaidKey(b.code, pal.isLight);
+            if (!this._mmdRequested.has(k)) {
+              this._mmdRequested.add(k);
+              renderMermaidDiagram(b.code, pal.isLight).then((res) => { if (res) cx.notify(); }).catch(() => {});
+            }
+          } else {
+            const k = highlightKey(b.code, b.lang || "txt", pal.batTheme);
+            if (!this._hiRequested.has(k)) {
+              this._hiRequested.add(k);
+              highlightCode(b.code, b.lang || "txt", pal.batTheme).then((res) => { if (res) cx.notify(); }).catch(() => {});
+            }
+          }
+        } else if (b.type === "details" || b.type === "blockquote") {
+          walk(b.blocks);
+        } else if (b.type === "list") {
+          for (const li of b.items ?? []) walk(li.children);
+        }
+      }
+    };
+    walk(blocks);
+  }
+
+  loadMarkdownPreview(cx) {
+    const p = this.p;
+    if (!p?.root || p.kind !== "file" || !isMarkdownPath(p.path)) return;
+    this.mdLoading = true;
+    this.mdError = null;
+    const seq = (this.mdSeq = (this.mdSeq ?? 0) + 1);
+    const fullPath = under(p.root, p.path);
+    const curDir = fullPath.slice(0, Math.max(0, fullPath.lastIndexOf("/")));
+    const pal = mdPalette(theme(), isLightTheme(theme()));
+
+    cx.spawn(async (cx) => {
+      try {
+        const text = await readTextFile(fullPath, { on: p.on }).catch(() => null);
+        if (this.mdSeq !== seq) return;
+        if (text === null) {
+          this.mdParsed = null;
+          this.mdError = "This file is no longer available";
+          return;
+        }
+        const parsed = parseRichBody(text, null);
+        prewarmBlocks(parsed.blocks, { refDefs: parsed.refDefs });
+        this.mdParsed = parsed;
+        this.mdMedia = new Map();
+        if (!checking()) {
+          this.prewarmRichBlocks(parsed.blocks, pal, cx);
+          if (!p.on && Array.isArray(parsed.media) && parsed.media.length) {
+            for (const item of parsed.media) {
+              const u = String(item?.url || "").trim();
+              if (!u || /^https?:\/\//i.test(u)) continue;
+              const src = u.startsWith("file://")
+                ? decodeURIComponent(u.slice(7))
+                : u.startsWith("~/")
+                  ? `${home()}/${u.slice(2)}`
+                  : u.startsWith("/")
+                    ? normPath(u)
+                    : normPath(`${curDir}/${u}`);
+              fs.readFile(src).then(async (bytes) => {
+                if (!bytes?.length || this.mdSeq !== seq) return;
+                const info = await cacheRasterImage(bytes, src, "md");
+                if (info && this.mdSeq === seq) {
+                  this.mdMedia.set(u, { ...info, absPath: src, label: item.alt || src.split("/").pop() || "image" });
+                  cx.notify();
+                }
+              }).catch(() => {});
+            }
+          }
+        }
+      } catch (e) {
+        if (this.mdSeq !== seq) return;
+        this.mdError = String(e?.message ?? e);
+      } finally {
+        if (this.mdSeq === seq) {
+          this.mdLoading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  renderMarkdownPreview(t, light, cx) {
+    const pal = mdPalette(t, light);
+    const zoom = settings().zoom || 1;
+    const mono = settings().font_family ?? "JetBrains Mono";
+    const availW = this.mdViewportW > 0 ? this.mdViewportW - 64 : 820;
+    const contentW = Math.max(360, Math.min(880, availW));
+
+    if (this.mdError) {
+      return div().p(20).text_color(t.ansi1).child(this.mdError);
+    }
+    if (this.mdLoading && !this.mdParsed) {
+      return div().p(20).text_color(t.dim).child("Rendering Markdown…");
+    }
+
+    const parsed = this.mdParsed;
+    const blocks = parsed?.blocks ?? [];
+    const ctx = { refDefs: parsed?.refDefs, htmlLinks: null };
+
+    const rendered = blocks.length
+      ? renderMarkdownBlocks(blocks, {
+          gh: pal,
+          mono,
+          contentW,
+          scopeId: "fv-md",
+          ctx,
+          openUrl: (u) => this.openMarkdownLink(u),
+          openDetails: this.openDetails,
+          toggleDetails: (detKey, defOpen, cx2, innerBlocks) => {
+            const cur = this.openDetails.has(detKey) ? this.openDetails.get(detKey) : Boolean(defOpen);
+            this.openDetails.set(detKey, !cur);
+            if (!cur && innerBlocks) this.prewarmRichBlocks(innerBlocks, pal, cx2);
+            cx2.notify();
+          },
+          expandedCode: this.expandedCode,
+          toggleExpandCode: (codeId, cx2) => {
+            if (this.expandedCode.has(codeId)) this.expandedCode.delete(codeId);
+            else this.expandedCode.add(codeId);
+            cx2.notify();
+          },
+          wrappedCode: this.wrappedCode,
+          toggleWrapCode: (codeId, cx2) => {
+            if (this.wrappedCode.has(codeId)) this.wrappedCode.delete(codeId);
+            else this.wrappedCode.add(codeId);
+            cx2.notify();
+          },
+          mermaidSourceMode: this.mermaidSourceMode,
+          toggleMermaidMode: (mmdId, cx2) => {
+            if (this.mermaidSourceMode.has(mmdId)) this.mermaidSourceMode.delete(mmdId);
+            else this.mermaidSourceMode.add(mmdId);
+            cx2.notify();
+          },
+          zoom,
+          tableScrollX: this.tableScrollX,
+          tableDrag: this.tableDrag,
+          onSetTableScroll: (tblId, nextX, maxScroll, cx2) => {
+            const clamped = Math.max(0, Math.min(maxScroll, Math.round(nextX)));
+            if ((this.tableScrollX.get(tblId) ?? 0) !== clamped) {
+              this.tableScrollX.set(tblId, clamped);
+              cx2.notify();
+            }
+          },
+          onScrollTableBy: (tblId, deltaX, maxScroll, cx2) => {
+            const cur = this.tableScrollX.get(tblId) ?? 0;
+            const clamped = Math.max(0, Math.min(maxScroll, Math.round(cur + deltaX)));
+            if (clamped !== cur) {
+              this.tableScrollX.set(tblId, clamped);
+              cx2.notify();
+            }
+          },
+          onStartTableDrag: (dragState, cx2) => {
+            this.tableDrag = dragState;
+            if (cx2) cx2.notify();
+          },
+          onEndTableDrag: (cx2) => {
+            if (!this.tableDrag) return;
+            this.tableDrag = null;
+            if (cx2) cx2.notify();
+          },
+          onOpenMermaidLightbox: (mmd) => {
+            if (!mmd?.relPath) return;
+            this.openMdLightbox({
+              kind: "image",
+              url: mmd.relPath,
+              relPath: mmd.relPath,
+              absPath: mmd.absPath,
+              width: mmd.width || 720,
+              height: mmd.height || 360,
+              alt: "Mermaid diagram",
+              label: "Mermaid diagram",
+            });
+          },
+          copiedKey: this.copiedKey,
+          onCopyCode: (key, code, cx2) => this.copyWithFeedback(key, code, cx2),
+          onToggleTask: null,
+          requestHighlight: null,
+          renderMediaBlock: (b, _idx, id) => {
+            const items = (b.items ?? []).map((item, j) => {
+              const m = this.mdMedia.get(String(item?.url || "").trim());
+              if (!m) {
+                return div().id(`${id}-lnk-${j}`).text_size(12.5).text_color(pal.link).cursor_pointer()
+                  .on_click(() => this.openMarkdownLink(item.url))
+                  .child(item.alt ? `${item.alt} (${item.url})` : String(item.url || ""));
+              }
+              const maxW = Math.min(contentW, 760);
+              const maxH = 480;
+              const iw = Math.max(1, m.width || 640);
+              const ih = Math.max(1, m.height || 360);
+              const scale = Math.min(maxW / iw, maxH / ih, 1);
+              const drawW = Math.max(32, Math.round(iw * scale));
+              const drawH = Math.max(24, Math.round(ih * scale));
+              return div().id(`${id}-img-${j}`).rounded(6).overflow_hidden().border_1().border_color(pal.border).cursor_pointer()
+                .on_click(() => this.openMdLightbox({
+                  kind: "image",
+                  url: item.url,
+                  relPath: m.relPath,
+                  absPath: m.absPath,
+                  width: m.width,
+                  height: m.height,
+                  alt: item.alt || "",
+                  label: m.label,
+                }))
+                .child(image(m.relPath).w(drawW).h(drawH).flex_none());
+            });
+            return v_flex().id(id).flex_none().w_full().gap(10).children(items);
+          },
+          renderMediaGridBlock: () => div(),
+        })
+      : [div().text_size(13).text_color(pal.fgMuted).child("Empty Markdown file")];
+
+    return div().id("viewer-md-wrap").flex_1().min_h(0).w_full().relative().bg(pal.canvas)
+      .on_mouse_down("left", () => this.handle.focus())
+      .on_size_change((sz, cx2) => {
+        const w = Math.floor((sz?.width ?? 0) / zoom);
+        if (w > 0 && Math.abs(w - this.mdViewportW) >= 4) {
+          this.mdViewportW = w;
+          cx2.notify();
+        }
+      })
+      .child(
+        div().id("viewer-md-scroll").size_full().overflow_y_scroll().track_scroll(this.mdScroll)
+          .child(
+            v_flex().w_full().items_center().px(28).py(24)
+              .child(v_flex().w(contentW).max_w_full().gap(12).children(rendered))
+          )
+      )
+      .child(Scrollbar.vertical("viewer-md-scroll").viewport_from_layout().absolute().inset_0());
   }
 
   loadSvgPreview(cx) {
@@ -793,6 +1189,7 @@ export default class Viewer extends View {
       this.jumpLine = typeof j.line === "number" ? j.line : null;
       this.pendingLine = this.jumpLine;
       const nextQuery = typeof j.query === "string" && j.query ? j.query : null;
+      if (this.mdPreview && (this.jumpLine || nextQuery)) this.mdPreview = false;
       if (nextQuery) {
         this.findQuery = nextQuery;
         this.recomputeMatches(false);
@@ -991,6 +1388,7 @@ export default class Viewer extends View {
     }
     const batTheme = isLightTheme(theme()) ? "Catppuccin Latte" : "Catppuccin Mocha";
     if (this.svgPreview && isSvgPath(p.path)) this.loadSvgPreview(cx);
+    if (this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)) this.loadMarkdownPreview(cx);
 
     cx.spawn(async (cx) => {
       try {
@@ -1177,6 +1575,7 @@ export default class Viewer extends View {
   }
 
   render(cx) {
+    if (this.lightbox) return this.lightbox.render(cx);
     const p = this.p;
     const t = theme(), light = isLightTheme(t), font = settings(), size = font.font_size ?? 14;
     const zoom = font.zoom ?? 1;
@@ -1250,7 +1649,19 @@ export default class Viewer extends View {
         .when(p.kind === "commit", (el) => el.child(div().size(9).rounded(5).flex_none().bg(p.color ?? t.accent)))
         .when(p.kind === "commit", (el) => el.child(div().flex_none().font_semibold().text_size(12.5).child(String(p.hash ?? ""))))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().text_color(p.kind === "commit" ? t.dim : t.foreground)
-          .child(p.kind === "commit" ? `${p.author ?? ""} · ${p.when ?? ""}` : String(p.path ?? "")))
+          .child(
+            p.kind === "commit"
+              ? `${p.author ?? ""} · ${p.when ?? ""}`
+              : (() => {
+                  const spFolder = spaces().find((s) => s.id === p.space)?.folder;
+                  const normRoot = p.root ? normPath(p.root) : "";
+                  const normSp = spFolder ? normPath(spFolder) : "";
+                  if (normRoot && normSp && normRoot !== normSp && !normRoot.startsWith(normSp + "/")) {
+                    return shortHomePath(under(normRoot, p.path ?? ""));
+                  }
+                  return String(p.path ?? "");
+                })()
+          ))
         .when(p.kind === "file" && this.lineCount > 0, (el) => el.child(div().text_size(11).text_color(t.dim).child(`${this.lineCount} lines`)))
         .when(p.kind === "diff", (el) => el.child(
           div().px(6).h(19).flex().items_center().rounded(4).bg(t.raised).text_size(10.5).text_color(this.staged ? t.ansi2 : t.muted)
@@ -1263,7 +1674,9 @@ export default class Viewer extends View {
           .child(headerBtn("v-stage", this.staged ? "Unstage" : "Stage", this.staged ? "Unstage file" : "Stage file", (cx) => this.toggleStage(cx))))
         .when(p.kind !== "commit" && isSvgPath(p.path), (el) => el
           .child(headerBtn("v-svg-preview", "Preview", this.svgPreview ? "Show SVG source" : "Preview SVG icon", (cx) => this.toggleSvgPreview(cx), this.svgPreview)))
-        .when(!(p.kind !== "commit" && isRasterImagePath(p.path)), (el) => el
+        .when(p.kind === "file" && isMarkdownPath(p.path), (el) => el
+          .child(headerBtn("v-md-preview", "Preview", this.mdPreview ? "Show Markdown source" : "Render Markdown preview", (cx) => this.toggleMdPreview(cx), this.mdPreview)))
+        .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)), (el) => el
           .child(headerBtn("v-find", "Find", "Find in file (Ctrl+F)", (cx) => this.findOpen ? this.closeFind(cx) : this.openFind(cx), this.findOpen))
           .child(headerBtn("v-wrap", "Wrap", this.wrap ? "Word wrap ON (Alt+Z to disable)" : "Word wrap OFF (Alt+Z to enable)", (cx) => this.toggleWrap(cx), this.wrap)))
         .child(headerBtn("v-reload", "↻", "Reload", (cx) => this.load(cx))))
@@ -1292,15 +1705,16 @@ export default class Viewer extends View {
             ))
           ))
       ))
-      // Body: raster image preview, SVG preview, bat-highlighted virtualized code/diff view, or fallback Editor
+      // Body: raster image preview, SVG preview, Markdown preview, bat-highlighted virtualized code/diff view, or fallback Editor
       .when(p.kind !== "commit" && isRasterImagePath(p.path), (el) => el.child(this.renderImagePreview(t)))
       .when(this.svgPreview && isSvgPath(p.path), (el) => el.child(this.renderSvgPreview(t, cx)))
-      .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.svgPreview && isSvgPath(p.path)) && !useVirtual, (el) => el.child(
+      .when(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path), (el) => el.child(this.renderMarkdownPreview(t, light, cx)))
+      .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.svgPreview && isSvgPath(p.path)) && !(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)) && !useVirtual, (el) => el.child(
         this.code
           ? Editor.new(this.code).font_family(font.font_family ?? "JetBrains Mono").text_size(size).flex_1().min_h(0)
           : div().p(16).text_color(t.dim).child(this.error || (this.loading ? "Loading…" : "Empty file"))
       ))
-      .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.svgPreview && isSvgPath(p.path)) && useVirtual, (el) => el.child(
+      .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.svgPreview && isSvgPath(p.path)) && !(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)) && useVirtual, (el) => el.child(
         this.error
           ? div().p(16).text_color(t.ansi1).child(String(this.error))
           : div().id("viewer-body").flex_1().min_h(0).relative().py(6).font_family(font.font_family ?? "JetBrains Mono").text_size(size)

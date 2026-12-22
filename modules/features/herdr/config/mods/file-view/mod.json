@@ -1,1 +1,11 @@
-{ "place": "none", "focusable": true }
+{
+  "place": "none",
+  "focusable": true,
+  "title": "File Viewer",
+  "link_handlers": [
+    {
+      "kind": "file",
+      "pattern": "(?i)\\.(?:md|markdown|mdx)$"
+    }
+  ]
+}
