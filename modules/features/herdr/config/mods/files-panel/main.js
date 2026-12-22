@@ -301,6 +301,7 @@ async function directory(path, on) {
 
 export default class Files extends View {
   init(_props, cx) {
+    this.panel = "files";
     this.saved = new Map();
     this.entries = new Map();
     this.folders = new Set();

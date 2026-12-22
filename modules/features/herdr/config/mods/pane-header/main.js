@@ -4,7 +4,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, props, run, theme, home, layout, settings, shared, setShared } from "herdr";
-import { tipWithKey } from "./lib/workspace.js";
+import { shortcuts } from "./lib/workspace.js";
 
 const DRAG_PX = 6;
 
@@ -110,6 +110,7 @@ export default class Pane extends View {
       && this.hovered,
     );
     const bottom = paneFrame(layout())?.header?.position === "bottom";
+    const { tipWithKey } = this.hovered && !isDragging ? shortcuts() : {};
 
     const grip = div()
       .flex_none()

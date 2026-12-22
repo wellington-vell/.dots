@@ -5,6 +5,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { shared, setShared, theme, run, props, openOverlay, closeOverlay } from "herdr";
 import { narrow } from "./lib/workspace.js";
+import { nextReading, systemReading } from "./lib/system-feed.js";
 
 const AGENTS = [
   { key: "claude", name: "Claude", short: "Claude", icon: "icons/claude.svg", tint: false },
@@ -102,7 +103,14 @@ export default class Usage extends View {
     try { saved = JSON.parse(localStorage.getItem("ui") || "{}"); } catch {}
     this.open = saved.open !== false;
     this.collapsed = saved.collapsed && typeof saved.collapsed === "object" ? saved.collapsed : {};
-    if (!this.isPicker) cx.timer.every(60_000, (cx) => cx.notify());
+    if (this.isPicker) return;
+    cx.timer.every(60_000, (cx) => cx.notify());
+    cx.spawn(async (cx) => {
+      for (;;) {
+        await nextReading();
+        cx.notify();
+      }
+    });
   }
 
   toggleUsageSetting(key, cx) {
@@ -168,7 +176,7 @@ export default class Usage extends View {
     if (this.isPicker) return this.renderPicker(t);
     const collapsed = narrow();
     const data = shared("hub.usage") ?? {};
-    const sys = shared("hub.system");
+    const sys = systemReading();
     const usageCfg = shared("hub.settings")?.usage ?? { claude: true, grok: true, antigravity: true };
     const shown = AGENTS.filter((a) => usageCfg[a.key] !== false && (visibleWindows(a.key, data[a.key]).length || data[a.key]?.error));
     const sysLevel = (hot, warm) => (hot ? t.blocked : warm ? t.working : t.muted);

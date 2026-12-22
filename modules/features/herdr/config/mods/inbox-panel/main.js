@@ -4,6 +4,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, spaces, shared, setShared, theme, run, exec, knownAgents } from "herdr";
+import { published } from "./lib/published.js";
 import { openGhTab } from "./lib/issue-tabs.js";
 
 const FILTERS = [
@@ -22,9 +23,10 @@ function since(ms) {
 const openUrl = (url) => url && exec("xdg-open", [url]);
 // Finished agents you dismissed: address -> the finish it was for, so the next finish shows again. panel-rail's count reads it too.
 const finish = (a) => a.since ?? a.seq;
-const dismissed = (a) => shared("hub.inbox.dismissed")?.[a.address] === finish(a);
+const dismissed = (a, all) => all[a.address] === finish(a);
 function dismiss(address) {
-  const kept = agents().filter((a) => a.status === "done" && (a.address === address || dismissed(a)));
+  const before = shared("hub.inbox.dismissed") ?? {};
+  const kept = agents().filter((a) => a.status === "done" && (a.address === address || dismissed(a, before)));
   setShared("hub.inbox.dismissed", Object.fromEntries(kept.map((a) => [a.address, finish(a)])));
 }
 
@@ -51,7 +53,8 @@ export default class Inbox extends View {
   items() {
     const tabs = new Map(spaces().flatMap((s) => s.tabs.map((t) => [t.id, t])));
     const snippets = shared("hub.snippets") ?? {};
-    const gh = shared("hub.github") ?? {};
+    const gh = published("hub.github") ?? {};
+    const hidden = shared("hub.inbox.dismissed") ?? {};
     const out = [];
     for (const a of agents()) {
       const focus = () => run("agent.focus", { terminal: a.address });
@@ -59,7 +62,7 @@ export default class Inbox extends View {
       if (a.status === "blocked") {
         out.push({ key: `a-${a.address}`, group: "agents", section: 0, kind: "AGENT", tone: "blocked", time, open: focus,
           title: `${a.space_name} · ${a.tab_name}`, body: snippets[a.address] || "Waiting for you", actions: [] });
-      } else if (a.status === "done" && !dismissed(a)) {
+      } else if (a.status === "done" && !dismissed(a, hidden)) {
         out.push({ key: `a-${a.address}`, group: "agents", section: 1, kind: "DONE", tone: "done", time, open: focus, dismiss: () => dismiss(a.address),
           title: `${a.space_name} · ${a.tab_name} finished`, body: a.title || a.program?.name || "", actions: [] });
       }

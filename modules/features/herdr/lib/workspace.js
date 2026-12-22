@@ -17,9 +17,8 @@ export function location() {
 }
 
 const KEY_LABEL = { escape: "Esc", enter: "Enter", space: "Space", tab: "Tab", backspace: "Backspace", up: "↑", down: "↓", left: "←", right: "→" };
-function formatKey(spec) {
+function formatKey(spec, mac) {
   if (!spec) return "";
-  const mac = window()?.platform === "macos";
   const mod = { cmd: mac ? "⌘" : "Ctrl+", ctrl: mac ? "⌃" : "Ctrl+", shift: mac ? "⇧" : "Shift+", alt: mac ? "⌥" : "Alt+", option: mac ? "⌥" : "Alt+" };
   const parts = spec.endsWith("--") ? [...spec.slice(0, -2).split("-"), "-"] : spec.split("-");
   return parts.map((p) => {
@@ -28,16 +27,18 @@ function formatKey(spec) {
   }).join("");
 }
 
-// The shortcut bound to an action, as shown to the user ("Ctrl+Shift+P"), or "".
-export function keyFor(action, section = "global") {
-  const b = keys().find((k) => k.section === section && k.action === action);
-  return formatKey(b?.keys);
+// Looks up shortcuts as shown to the user ("Ctrl+Shift+P"). keys() copies every binding, so a
+// render that names several calls this once and asks the result.
+export function shortcuts() {
+  const all = keys(), mac = window()?.platform === "macos";
+  const keyFor = (action, section = "global") => formatKey(all.find((k) => k.section === section && k.action === action)?.keys, mac);
+  const tipWithKey = (label, action, fallback = "") => {
+    const k = (action ? keyFor(action) : "") || fallback;
+    return k ? `${label} (${k})` : label;
+  };
+  const sidebarKey = () => keyFor("tab-bar.sidebar-rail") || keyFor("tab-bar.sidebar-toggle") || keyFor("layout.toggle:sidebar");
+  return { keyFor, tipWithKey, sidebarKey };
 }
-export const tipWithKey = (label, action, fallback = "") => {
-  const k = (action ? keyFor(action) : "") || fallback;
-  return k ? `${label} (${k})` : label;
-};
-export const sidebarKey = () => keyFor("tab-bar.sidebar-rail") || keyFor("tab-bar.sidebar-toggle") || keyFor("layout.toggle:sidebar");
 
 export function findNode(node, id) {
   if (node?.id === id) return node;
@@ -54,12 +55,20 @@ export const narrow = () => {
   return h ? Boolean(h.narrow) : (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 };
 
+// Whether side panel `id` is closed or behind another. Panels stay alive while hidden.
+export function panelHidden(id) {
+  const root = layout(), body = findNode(root, "panel-body");
+  if (!body?.children?.some((c) => c.id === id)) return false;
+  return Boolean(findNode(root, "panel")?.hidden) || body.active !== id;
+}
+
 export const toggleSidebar = () => run("tab-bar.sidebar-rail");
 
 // A panel that follows a folder keeps a `context` for the place it shows, and refreshes when
 // the folder changes, every ten seconds, and when the window comes back.
 
 // Whether it is time to refresh. `view` has context, loading and, when it runs commands, busy.
+// With `panel`, its id in the layout, it waits while that panel is hidden and catches up once shown.
 export function refreshDue(view) {
   const active = window()?.active !== false, context = view.context;
   const refocused = active && view.windowActive === false;
@@ -68,7 +77,8 @@ export function refreshDue(view) {
   if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
   if (!active || view.loading || view.busy) return false;
   const now = Date.now();
-  return Boolean(context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt);
+  const due = context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt;
+  return Boolean(due) && !(view.panel && panelHidden(view.panel));
 }
 
 // Marks the context dirty when something under `root` changes (local folders only).

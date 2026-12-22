@@ -561,7 +561,6 @@ export default class ChatBar extends View {
 
     const allSpaces = spaces();
     const allPanes = panes();
-    const allTerms = terminals();
 
     // Agents currently visible on screen never show floating alerts.
     const shownTab = allSpaces.find((s) => s.active)?.tabs?.find((tb) => tb.active)?.id;
@@ -640,7 +639,7 @@ export default class ChatBar extends View {
 
     if (!active.length) return div();
 
-    const ctx = buildContext(allSpaces, allPanes, allTerms, all);
+    const ctx = buildContext(allSpaces, allPanes, terminals(), all);
 
     return v_flex()
       .id("chat-bar")

@@ -149,6 +149,9 @@ fi
 printf '%s %s %s %s %s %s\\n' "$dt" "$di" "$mem_total" "$mem_avail" "$psi" "$cpu_temp"
 `;
 
+// As fine as the meter shows; anything finer would make every reading look new.
+const tenth = (gb) => (gb === null ? null : Math.round(gb * 10) / 10);
+
 export async function sample() {
   const diskPromise = readDisk();
   const gpuPromise = readGpu();
@@ -172,15 +175,15 @@ export async function sample() {
     gpu: gpuInfo?.gpu ?? null,
     gpuName: gpuInfo?.gpuName ?? null,
     gpuTemp: gpuInfo?.gpuTemp ?? null,
-    vramUsedGb: gpuInfo?.vramUsedGb ?? null,
-    vramTotalGb: gpuInfo?.vramTotalGb ?? null,
+    vramUsedGb: tenth(gpuInfo?.vramUsedGb ?? null),
+    vramTotalGb: tenth(gpuInfo?.vramTotalGb ?? null),
     vramPct: gpuInfo?.vramPct ?? null,
     ram,
     disk: disk.disk,
-    usedGb: usedKb / (1024 * 1024),
-    totalGb: totalKb / (1024 * 1024),
-    diskUsedGb: disk.usedGb,
-    diskTotalGb: disk.totalGb,
+    usedGb: tenth(usedKb / (1024 * 1024)),
+    totalGb: tenth(totalKb / (1024 * 1024)),
+    diskUsedGb: tenth(disk.usedGb),
+    diskTotalGb: tenth(disk.totalGb),
     pressure,
   };
 }

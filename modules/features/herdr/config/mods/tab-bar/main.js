@@ -1,7 +1,8 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, terminals, agents, focused, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
-import { tipWithKey, findNode } from "./lib/workspace.js";
+import { published } from "./lib/published.js";
+import { shortcuts, findNode } from "./lib/workspace.js";
 
 // Side panels: panel-rail draws their buttons and sends clicks here.
 const PANELS = ["inbox", "github", "linear", "files", "search", "changes"];
@@ -27,8 +28,9 @@ function tabDisplayName(tab, pane) {
 }
 
 // The Linear issue a tab works on, by its panes' branch (as linear-panel links them).
-function issueOf(tabId, issues, allPanes) {
-  const branches = allPanes.filter((p) => p.tab === tabId && p.branch).map((p) => p.branch.toLowerCase());
+function issueOf(tabPanes, issues) {
+  const branches = tabPanes.filter((p) => p.branch).map((p) => p.branch.toLowerCase());
+  if (!branches.length) return null;
   return issues.find((i) => branches.some((b) => b === (i.branchName ?? "").toLowerCase() || b.includes(i.identifier.toLowerCase())))?.identifier ?? null;
 }
 
@@ -43,9 +45,16 @@ function subAgentStatus(k, agentStatuses) {
 function buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusState) {
   const termByAddr = new Map(allTerms.map((k) => [k.address, k]));
   const agentStatuses = new Map(allAgents.map((a) => [a.address, a.status]));
-  const paneByTerm = new Map();
+  const paneByTerm = new Map(), panesByTab = new Map(), liveChildren = new Map();
   for (const p of allPanes) {
     if (p.terminal && !paneByTerm.has(p.terminal)) paneByTerm.set(p.terminal, p);
+    if (panesByTab.has(p.tab)) panesByTab.get(p.tab).push(p);
+    else panesByTab.set(p.tab, [p]);
+  }
+  for (const k of allTerms) {
+    if (!k.parent || k.state !== "live") continue;
+    if (liveChildren.has(k.parent)) liveChildren.get(k.parent).push(k);
+    else liveChildren.set(k.parent, [k]);
   }
 
   const tabByTerm = new Map();
@@ -54,7 +63,7 @@ function buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusSt
 
   for (let i = 0; i < shown.length; i++) {
     const c = shown[i];
-    const tabPanes = allPanes.filter((p) => p.tab === c.id);
+    const tabPanes = panesByTab.get(c.id) ?? [];
     const leadPane = tabPanes.find((p) => p.program?.agent) ?? tabPanes.find((p) => p.focused) ?? tabPanes[0] ?? null;
     const termAddrs = tabPanes.map((p) => p.terminal).filter(Boolean);
     const program = leadPane?.program;
@@ -70,7 +79,7 @@ function buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusSt
       name: tabDisplayName(c, leadPane),
       icon: program?.icon ?? null,
       tint: Boolean(program?.tint),
-      issue: issueOf(c.id, issues, allPanes),
+      issue: issueOf(tabPanes, issues),
       status: c.status,
       active: Boolean(c.active),
       children: [],
@@ -88,8 +97,7 @@ function buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusSt
   const collectSubs = (parentAddr) => {
     if (!parentAddr || visitedAddrs.has(parentAddr)) return;
     visitedAddrs.add(parentAddr);
-    for (const k of allTerms) {
-      if (k.parent !== parentAddr || k.state !== "live") continue;
+    for (const k of liveChildren.get(parentAddr) ?? []) {
       if (tabByTerm.has(k.address)) {
         collectSubs(k.address);
         continue;
@@ -811,7 +819,7 @@ export default class Tabs extends View {
       this.drop = null;
     }
     const stop = (_e, cx) => cx.stop_propagation();
-    const issues = shared("hub.linear")?.issues ?? [];
+    const issues = published("hub.linear")?.issues ?? [];
     const allPanes = panes();
     const allTerms = terminals();
     const allAgents = agents();
@@ -833,6 +841,7 @@ export default class Tabs extends View {
     const button = (id, label, tip, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .when(Boolean(tip), el => el.tooltip(tip))
       .on_mouse_down("left", stop).on_click(action).child(label);
+    const { tipWithKey } = shortcuts();
     const closeTabTip = tipWithKey("Close tab", "tab.close");
     const newTabTip = tipWithKey("New tab", "tab.new", "<prefix> c");
 

@@ -3,9 +3,10 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { theme, settings, checking, shared, spaces, run, knownAgents } from "herdr";
+import { theme, settings, checking, spaces, run, knownAgents } from "herdr";
 import { ghTheme } from "./theme.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
+import { published } from "./lib/published.js";
 import { openGhTab } from "./lib/issue-tabs.js";
 import { ghCacheInsights, ghCacheSync } from "./lib/gh-cache.js";
 
@@ -100,7 +101,7 @@ export class InsightsView {
     this.error = null;
     this.data = null;
     this.seq = 0;
-    this.lastHubAt = shared("hub.github")?.at ?? 0;
+    this.lastHubAt = published("hub.github")?.at ?? 0;
 
     if (!checking()) {
       this.load(cx);
@@ -224,7 +225,7 @@ export class InsightsView {
     const slug = this.p?.repoName || "";
 
     // Silently refresh insights when background status-bar finishes a new sync/backfill.
-    const hubAt = shared("hub.github")?.at ?? 0;
+    const hubAt = published("hub.github")?.at ?? 0;
     if (hubAt > this.lastHubAt && !this.loading && !checking()) {
       this.lastHubAt = hubAt;
       cx.timer.after(50, (cx2) => this.load(cx2));

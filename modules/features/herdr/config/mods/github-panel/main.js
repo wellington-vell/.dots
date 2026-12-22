@@ -6,6 +6,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, shared, setShared, theme, run, exec, knownAgents, checking, props, openOverlay, } from "herdr";
 import { spaceCwd } from "./lib/workspace.js";
+import { published } from "./lib/published.js";
 import { openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
 import { renderSettingsPicker } from "./lib/settings-picker.js";
 import { ghCacheQuery } from "./lib/gh-cache.js";
@@ -82,9 +83,10 @@ function ago(ms) {
 
 function activeCwd(space) {
   const f = focused();
-  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
+  const all = panes();
+  const pane = f?.pane ? all.find((p) => p.pane === f.pane) : null;
   const tabIds = new Set((space?.tabs ?? []).map((t) => t.id));
-  const spacePaneCwd = panes().find((p) => tabIds.has(p.tab) && p.cwd)?.cwd;
+  const spacePaneCwd = all.find((p) => tabIds.has(p.tab) && p.cwd)?.cwd;
   const liveCwd = pane?.cwd || f?.cwd || spacePaneCwd;
   if (space?.id && liveCwd) spaceCwd.set(space.id, liveCwd);
   return liveCwd || (space?.id ? spaceCwd.get(space.id) : null) || space?.folder || null;
@@ -863,7 +865,7 @@ export default class GitHub extends View {
       cx.timer.after(0, (cx2) => this.focusSearch(cx2));
     }
     const space = spaces().find((s) => s.active);
-    const gh = shared("hub.github") ?? {};
+    const gh = published("hub.github") ?? {};
     const entry = repoForSpace(gh, space);
     const state = this.getRepoState(entry, gh.at ?? 0);
     this._lastEntry = entry;

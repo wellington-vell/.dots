@@ -4,7 +4,8 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex } from "gpui-base";
 import { agents, exec, checking, run, theme, shared, setShared, layout, } from "herdr";
-import { location, keyFor, findNode, refreshDue, watchRoot } from "./lib/workspace.js";
+import { published } from "./lib/published.js";
+import { location, shortcuts, findNode, refreshDue, watchRoot } from "./lib/workspace.js";
 
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 
@@ -45,10 +46,12 @@ function publishChanges(key, root, count) {
 }
 
 // Keep in step with inbox-panel's sections.
-const inboxCount = () =>
-  agents().filter((a) => a.status === "blocked" || (a.status === "done" && shared("hub.inbox.dismissed")?.[a.address] !== (a.since ?? a.seq))).length +
-  (shared("hub.github")?.prs ?? []).filter((p) => p.ci === "fail").length +
-  (shared("hub.github")?.reviews ?? []).length;
+function inboxCount() {
+  const dismissed = shared("hub.inbox.dismissed") ?? {}, gh = published("hub.github");
+  return agents().filter((a) => a.status === "blocked" || (a.status === "done" && dismissed[a.address] !== (a.since ?? a.seq))).length +
+    (gh?.prs ?? []).filter((p) => p.ci === "fail").length +
+    (gh?.reviews ?? []).length;
+}
 
 export default class Rail extends View {
   init(_props, cx) {
@@ -118,16 +121,18 @@ export default class Rail extends View {
   }
 
   render(cx) {
+    const here = locKey();
     if (!checking()) {
-      if (locKey() !== this.context?.key) this.refreshChanges(cx);
+      if (here !== this.context?.key) this.refreshChanges(cx);
       else this.refreshIfDue(cx);
     }
     const t = theme();
     const root = layout(), panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     const count = inboxCount();
     const ch = shared("hub.changes");
-    const changesCount = ch?.key === locKey() ? (ch.count ?? 0) : 0;
+    const changesCount = ch?.key === here ? (ch.count ?? 0) : 0;
     const st = shared("hub.settings") ?? {};
+    const { keyFor } = shortcuts();
     const panelOpen = Boolean(panel && !panel.hidden);
     const closeKey = keyFor("tab-bar.panel-toggle") || keyFor("tab-bar.panel-close");
     const closeTip = closeKey ? `Close panel (${closeKey})` : "Close panel";

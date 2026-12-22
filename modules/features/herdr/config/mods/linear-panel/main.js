@@ -5,6 +5,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, panes, shared, setShared, theme, run, props, openOverlay, } from "herdr";
+import { published } from "./lib/published.js";
 import { openLinearTab } from "./lib/issue-tabs.js";
 import { renderSettingsPicker } from "./lib/settings-picker.js";
 
@@ -70,8 +71,8 @@ export default class Linear extends View {
       key: "linear", name: "Linear", defaults: { enabled: true, everyMin: 10 },
       choices: [{ id: "everyMin", label: "Check every", options: [5, 10, 15, 30].map((m) => ({ id: m, label: `${m}m` })) }],
     });
-    const data = shared("hub.linear") ?? {};
-    const prs = shared("hub.github")?.prs ?? [];
+    const data = published("hub.linear") ?? {};
+    const prs = published("hub.github")?.prs ?? [];
     const allPanes = panes(), allSpaces = spaces();
     const allIssues = [...(data.issues ?? [])];
     const teamNames = [...new Set([...(data.teams ?? []), ...allIssues.map((i) => i.team).filter(Boolean)])];

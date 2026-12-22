@@ -6,7 +6,8 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, HoverCard } from "gpui-base";
 import { spaces, machines, panes, agents, terminals, focused, props, run, openOverlay, exec, hc, notify, theme, shared, setShared, setAgentOrder, watchFolder, window, nextCommand, checking } from "herdr";
-import { narrow, tipWithKey, sidebarKey, toggleSidebar } from "./lib/workspace.js";
+import { published } from "./lib/published.js";
+import { narrow, shortcuts, toggleSidebar } from "./lib/workspace.js";
 import {
   MARK,
   spaceAvatar,
@@ -23,11 +24,22 @@ import {
 } from "./icons.js";
 import { SpaceContextMenu, SpaceIconPicker } from "./picker.js";
 
+const firstPanes = new WeakMap(); // a panes() result -> tab -> its first pane with a folder
+
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
 function place(s, ps) {
-  const tabs = new Set((s.tabs ?? []).map((c) => c.id));
-  return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
+  let byTab = firstPanes.get(ps);
+  if (!byTab) {
+    firstPanes.set(ps, byTab = new Map());
+    ps.forEach((p, i) => { if (p.cwd && !byTab.has(p.tab)) byTab.set(p.tab, { i, cwd: p.cwd }); });
+  }
+  let first = null;
+  for (const c of s.tabs ?? []) {
+    const p = byTab.get(c.id);
+    if (p && (!first || p.i < first.i)) first = p;
+  }
+  return first?.cwd || s.folder;
 }
 const rowHeight = ({ tree }) => (tree ? 26 : 28);
 // A space's name and its git tail never shrink below this, so a short one ("api")
@@ -94,13 +106,24 @@ function kidStatus(k, listed) {
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 }
 
-function subAgentTree(all, addr, lead = []) {
-  const kids = all.filter((k) => k.parent === addr && k.state === "live");
+// Live terminals by the terminal that started them.
+function liveChildren(all) {
+  const out = new Map();
+  for (const k of all) {
+    if (!k.parent || k.state !== "live") continue;
+    if (out.has(k.parent)) out.get(k.parent).push(k);
+    else out.set(k.parent, [k]);
+  }
+  return out;
+}
+
+function subAgentTree(children, addr, lead = []) {
+  const kids = children.get(addr) ?? [];
   return kids.flatMap((k, i) => {
     const last = i === kids.length - 1;
     return [
       { t: k, lines: [...lead, last ? "└" : "├"] },
-      ...subAgentTree(all, k.address, [...lead, last ? "" : "│"]),
+      ...subAgentTree(children, k.address, [...lead, last ? "" : "│"]),
     ];
   });
 }
@@ -173,6 +196,8 @@ export default class Spaces extends View {
     this.busy = {}; // pane -> an agent working or a program in front of its shell
     this.ready = {}; // machine -> its layout was readable at the last look
     this.at = {}; // space -> its where() at the last look
+    this.lookedAt = 0;
+    this.redrawn = true;
     this.watching = new Map(); // local repos' pending folder watches
     // Spaces made while this runs wait (at most a moment) for their git, so a
     // worktree appears under its repo instead of jumping there.
@@ -225,8 +250,12 @@ export default class Spaces extends View {
     this.overlay?.close?.();
   }
 
+  // A redraw means something changed; otherwise once a second is enough.
   checkNew(cx) {
     const now = Date.now();
+    if (!this.redrawn && now - this.lookedAt < 1000) return;
+    this.redrawn = false;
+    this.lookedAt = now;
     const sp = spaces();
     const ps = panes();
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
@@ -302,8 +331,8 @@ export default class Spaces extends View {
   markForSpace(w, g, ps, colors, { size = 18, radius = 5, fontSize = 10.5 } = {}, t) {
     const key = appearanceKey(w.machine, place(w, ps));
     const repoKey = this.repoAppearanceKey(w, g);
-    const appearance = getSpaceAppearance(key, repoKey);
-    const auto = getAutoIcons();
+    const appearance = getSpaceAppearance(key, repoKey, this.reads?.appearances);
+    const auto = this.reads?.autoIcons ?? getAutoIcons();
     const autoIconPath = auto[key]?.path ?? (repoKey ? auto[repoKey]?.path : null) ?? null;
     return renderSpaceMark({
       name: w.name,
@@ -318,6 +347,7 @@ export default class Spaces extends View {
   }
 
   pinnedList() {
+    if (this.reads) return this.reads.pinned;
     const raw = shared("hub.space.pinned");
     return Array.isArray(raw) ? raw.filter((p) => p && typeof p.folder === "string" && p.folder) : [];
   }
@@ -383,7 +413,7 @@ export default class Spaces extends View {
   // Exact visual order of open + sleeping pinned spaces, so Ctrl+1..9 and Alt+Up/Down
   // can switch directly to (and wake) pinned spaces as well as open ones.
   navigableEntries(ps = panes()) {
-    const rows = this.ordered();
+    const rows = this.ordered(spaces(), ps);
     const pinned = this.pinnedList();
     const openKeys = new Set(rows.map((r) => where(r.w, ps)));
     const openNames = new Set(rows.map((r) => `${r.w.machine ?? ""}|${r.w.name}`));
@@ -649,8 +679,7 @@ export default class Spaces extends View {
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
-  ordered() {
-    const sp = spaces(), ps = panes();
+  ordered(sp = spaces(), ps = panes()) {
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));
@@ -719,9 +748,9 @@ export default class Spaces extends View {
     const rawAgents = agents();
     this.trackAgents(rawAgents, now);
     const listed = new Map(rawAgents.map((a) => [a.address, a.status]));
-    const allTerms = terminals();
+    const children = liveChildren(terminals());
     const shownAgent = focused()?.agent ?? null;
-    const nested = new Set(rawAgents.flatMap((a) => subAgentTree(allTerms, a.address).map((s) => s.t.address)));
+    const nested = new Set(rawAgents.flatMap((a) => subAgentTree(children, a.address).map((s) => s.t.address)));
     const topAgents = rawAgents.filter((a) => a.pinned || !nested.has(a.address));
     const pinnedAgents = topAgents.filter((a) => a.pinned);
     const pinAddrs = new Set(pinnedAgents.map((a) => a.address));
@@ -745,7 +774,7 @@ export default class Spaces extends View {
       return /^\d+$/.test(raw) ? (a.program?.name || raw) : raw;
     };
 
-    return { listed, allTerms, shownAgent, pinnedAgents, bySpace, labelOf };
+    return { listed, children, shownAgent, pinnedAgents, bySpace, labelOf };
   }
 
   subAgentRow(t, s, indentPx, listed, shownAgent) {
@@ -776,7 +805,7 @@ export default class Spaces extends View {
   }
 
   agentRowsWithSubs(a, indentPx, showSpace, ctx, t, now) {
-    const subs = subAgentTree(ctx.allTerms, a.address);
+    const subs = subAgentTree(ctx.children, a.address);
     const open = !this.foldedAgents.has(a.address);
     const label = ctx.labelOf(a);
     const when = this.since(a);
@@ -883,8 +912,8 @@ export default class Spaces extends View {
   }
 
   // The rows, under a header per machine once one isn't this computer, with each space's agents nested beneath it.
-  grouped(t, sp, ps, gh, now) {
-    const rows = this.ordered();
+  grouped(t, sp, ps, gh, colors, now) {
+    const rows = this.ordered(sp, ps);
     const ctx = this.agentContext(sp, ps, now);
     const agentOrder = ctx.pinnedAgents.map((a) => a.address);
     const drawPin = (p) => this.pinnedRow(p, t);
@@ -922,7 +951,7 @@ export default class Spaces extends View {
         const hasChildren = spaceAgents.length > 0 || worktrees.length > 0;
 
         if (r.w.active && activeIdx === -1) activeIdx = baseOffset + out.length;
-        out.push(this.row(r, t, ps, gh, spaceAgents, hiddenAgents, hasChildren, folded));
+        out.push(this.row(r, t, ps, gh, colors, spaceAgents, hiddenAgents, hasChildren, folded));
 
         if (folded) {
           for (const wt of worktrees) {
@@ -1160,13 +1189,10 @@ export default class Spaces extends View {
       .when(showBehind, (el) => el.child(syncBtn("pull", "\u2193", g.behind, t.ansi1)));
   }
 
-  row({ w, i, g, tree }, t, ps, gh, spaceAgents = [], hiddenAgents = [], hasChildren = false, folded = false) {
+  row({ w, i, g, tree }, t, ps, gh, colors, spaceAgents = [], hiddenAgents = [], hasChildren = false, folded = false) {
     // One thing lit: when a visible agent beneath this space is focused, leave the highlight to that agent.
     const on = w.active && (folded || !spaceAgents.some((a) => a.focused));
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
-    const colors = shared("space.colors") ?? {};
-    const color = colors[w.id] ?? "ansi6";
-    const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     const isPinned = Boolean(this.pinForSpace(w, ps));
     const hovered = this.hoveredRow === w.id;
     const showPinBtn = !tree && (hovered || isPinned);
@@ -1352,8 +1378,8 @@ export default class Spaces extends View {
           .child(renderSpaceMark({
             name: pin.name,
             color,
-            appearance: getSpaceAppearance(key),
-            autoIconPath: getAutoIcons()[key]?.path ?? null,
+            appearance: getSpaceAppearance(key, null, this.reads?.appearances),
+            autoIconPath: (this.reads?.autoIcons ?? getAutoIcons())[key]?.path ?? null,
             size: 18,
             radius: 5,
             fontSize: 10.5,
@@ -1574,8 +1600,8 @@ export default class Spaces extends View {
       .child(renderSpaceMark({
         name: pin.name,
         color,
-        appearance: getSpaceAppearance(key),
-        autoIconPath: getAutoIcons()[key]?.path ?? null,
+        appearance: getSpaceAppearance(key, null, this.reads?.appearances),
+        autoIconPath: (this.reads?.autoIcons ?? getAutoIcons())[key]?.path ?? null,
         size: 22,
         radius: 6,
         fontSize: 10.5,
@@ -1834,7 +1860,7 @@ export default class Spaces extends View {
           .child(this.agentStatusBadge(t, a.status, true)),
       );
 
-      for (const s of subAgentTree(ctx.allTerms, a.address)) {
+      for (const s of subAgentTree(ctx.children, a.address)) {
         const k = s.t;
         const st = kidStatus(k, ctx.listed);
         const on = k.address === ctx.shownAgent || (recentFocusScroll && k.address === activeAddr);
@@ -1952,7 +1978,7 @@ export default class Spaces extends View {
   }
 
   renderRail(t, sp, ps, colors, now) {
-    const rows = this.ordered();
+    const rows = this.ordered(sp, ps);
     const ctx = this.agentContext(sp, ps, now);
     const pinnedAgents = ctx.pinnedAgents;
 
@@ -1972,7 +1998,7 @@ export default class Spaces extends View {
           label: ctx.labelOf(a),
           agent: a,
         });
-        for (const s of subAgentTree(ctx.allTerms, a.address)) {
+        for (const s of subAgentTree(ctx.children, a.address)) {
           const k = s.t;
           flat.push({
             kind: "sub",
@@ -2011,7 +2037,7 @@ export default class Spaces extends View {
         || sp.some((s) => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
 
-    const gh = shared("hub.github");
+    const gh = published("hub.github");
     const order = pinnedAgents.map((a) => a.address);
     const cards = [];
     if (pinnedAgents.length) {
@@ -2090,6 +2116,7 @@ export default class Spaces extends View {
 
     setAgentOrder(order);
 
+    const { tipWithKey, sidebarKey } = shortcuts();
     const railBtn = (id, iconName, tip, action) => div()
       .id(id)
       .size(26)
@@ -2153,6 +2180,14 @@ export default class Spaces extends View {
 
   render() {
     if (this.overlay) return this.overlay.render();
+    // Read once here; handlers and timers, which run later, read afresh.
+    this.reads = { pinned: this.pinnedList(), appearances: loadAppearances(), autoIcons: getAutoIcons() };
+    try { return this.draw(); }
+    finally { this.reads = null; }
+  }
+
+  draw() {
+    this.redrawn = true;
     const t = theme();
     const collapsed = narrow();
     const now = Date.now();
@@ -2160,8 +2195,9 @@ export default class Spaces extends View {
     const sp = spaces();
     const ps = panes();
     const ids = new Set(sp.map(p => p.id));
-    const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
-    let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
+    const saved = Object.entries(shared("space.colors") ?? {});
+    const kept = Object.fromEntries(saved.filter(([id]) => ids.has(id)));
+    let changed = Object.keys(kept).length !== saved.length;
     for (const p of sp) {
       if (kept[p.id] || p.name === "~") continue;
       const key = where(p, ps);
@@ -2179,7 +2215,7 @@ export default class Spaces extends View {
     if (collapsed) {
       return this.renderRail(t, sp, ps, kept, now);
     }
-    const list = this.grouped(t, sp, ps, shared("hub.github"), now);
+    const list = this.grouped(t, sp, ps, published("hub.github"), kept, now);
     // Bring the active space (or focused agent) into view when it changes; a row already in view stays put.
     const activeKey = `${sp.find(p => p.active)?.id ?? ""}:${focused()?.agent ?? ""}`;
     if (activeKey !== this.revealed || this.activeAt !== this.revealedAt) {

@@ -87,8 +87,7 @@ export function setSpaceAppearance(key, entry) {
   saveAppearances(cur);
 }
 
-export function getSpaceAppearance(key, fallbackKey = null) {
-  const all = loadAppearances();
+export function getSpaceAppearance(key, fallbackKey = null, all = loadAppearances()) {
   return all[key] ?? (fallbackKey ? all[fallbackKey] : null) ?? null;
 }
 

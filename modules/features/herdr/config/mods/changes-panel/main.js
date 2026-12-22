@@ -184,6 +184,7 @@ export default class Changes extends View {
     this.graphScroll = VirtualListScrollHandle.new();
     this.branchScroll = VirtualListScrollHandle.new();
     this.paths = new Map();
+    this.panel = "changes";
     this.panelWidth = 392;
     this.panelHeight = 720;
     this.closingSections = new Set();

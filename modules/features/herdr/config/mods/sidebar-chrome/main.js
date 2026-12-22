@@ -1,7 +1,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, run, props, window, updates, } from "herdr";
-import { tipWithKey, sidebarKey, narrow, toggleSidebar } from "./lib/workspace.js";
+import { shortcuts, narrow, toggleSidebar } from "./lib/workspace.js";
 
 export default class WorkspaceChrome extends View {
   button(id, label, tip, action) {
@@ -13,6 +13,7 @@ export default class WorkspaceChrome extends View {
   render() {
     const t = theme();
     const collapsed = narrow();
+    const { tipWithKey, sidebarKey } = shortcuts();
     if (props()?.footer) {
       const row = (id, icon, label, tip, dim, action) => h_flex().id(id).h(28).px(8).gap(9).items_center().rounded(8)
         .tooltip(tip ?? label)

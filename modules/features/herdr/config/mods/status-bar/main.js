@@ -7,6 +7,8 @@ import { USAGE_EVERY, claudeCredsSnapshot, claudeUsage, grokUsage, antigravityUs
 import { WINDOW, sample } from "./system.js";
 import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
 import { spaceCwd } from "./lib/workspace.js";
+import { publishReading } from "./lib/system-feed.js";
+import { publish } from "./lib/published.js";
 import { ghCacheSync, ghCacheBackfill, ghCacheUpsert } from "./lib/gh-cache.js";
 import { runSmoothTerminalJump } from "./lib/terminal-jump.js";
 
@@ -316,14 +318,13 @@ export default class CcStatus extends View {
   readSystem(cx) {
     if (this.sampling || checking() || window()?.visible === false) return;
     this.sampling = true;
-    cx.spawn(async (cx) => {
+    cx.spawn(async () => {
       const next = await sample().catch(() => null);
       this.sampling = false;
       const published = next ? { ...next, window: WINDOW } : null;
       if (!same(published, this.system ?? null)) {
         this.system = published;
-        setShared("hub.system", published);
-        cx.notify();
+        publishReading(published);
       }
     });
   }
@@ -356,7 +357,7 @@ export default class CcStatus extends View {
     this.linearStarted = Date.now();
     cx.spawn(async (cx) => {
       const prev = shared("hub.linear") ?? {};
-      setShared("hub.linear", { ...prev, running: true, error: null });
+      publish("hub.linear", { ...prev, running: true, error: null });
       try {
         let teams = [];
         const issues = [];
@@ -367,7 +368,7 @@ export default class CcStatus extends View {
           args.push(LINEAR_SYNC_QUERY);
           const r = await exec("linear", args, { timeout: LINEAR_TIMEOUT });
           if (r.code === 4) {
-            setShared("hub.linear", { ...prev, running: false, notConnected: true, error: null, failedAt: Date.now() });
+            publish("hub.linear", { ...prev, running: false, notConnected: true, error: null, failedAt: Date.now() });
             return;
           }
           if (r.code !== 0) {
@@ -399,9 +400,9 @@ export default class CcStatus extends View {
           if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) break;
           after = conn.pageInfo.endCursor;
         }
-        setShared("hub.linear", { teams, issues, at: Date.now(), running: false, notConnected: false, error: null });
+        publish("hub.linear", { teams, issues, at: Date.now(), running: false, notConnected: false, error: null });
       } catch (e) {
-        setShared("hub.linear", { ...prev, running: false, error: String(e?.message ?? e).slice(0, 160), failedAt: Date.now() });
+        publish("hub.linear", { ...prev, running: false, error: String(e?.message ?? e).slice(0, 160), failedAt: Date.now() });
       } finally {
         this.linearBusy = false;
         cx.notify();
@@ -524,7 +525,7 @@ export default class CcStatus extends View {
               backfillDone: Boolean(res.backfillDone),
               backfilling: !res.backfillDone,
             };
-            setShared("hub.github", {
+            publish("hub.github", {
               ...cur,
               at: res.backfillDone ? Date.now() : cur.at,
               repos: { ...cur.repos, [repoPath]: nextEntry },
@@ -536,7 +537,7 @@ export default class CcStatus extends View {
         this.backfilling.delete(slug);
         const cur = shared("hub.github");
         if (cur?.repos?.[repoPath]?.backfilling) {
-          setShared("hub.github", {
+          publish("hub.github", {
             ...cur,
             repos: { ...cur.repos, [repoPath]: { ...cur.repos[repoPath], backfilling: false } },
           });
@@ -556,7 +557,7 @@ export default class CcStatus extends View {
     this.lastRun = Date.now();
     cx.spawn(async (cx) => {
       const prev = shared("hub.github") ?? {};
-      setShared("hub.github", { ...prev, running: true });
+      publish("hub.github", { ...prev, running: true });
       try {
         const { spaceRepos, targets } = await this.repoTargets();
         if (gen !== this.ghGen) return;
@@ -653,7 +654,7 @@ export default class CcStatus extends View {
         }
         if (gen !== this.ghGen) return;
         const next = { repos, spaceRepos, prs: allPrs, reviews, at: Date.now(), running: false, error: null };
-        setShared("hub.github", next);
+        publish("hub.github", next);
         this.error = null;
         for (const item of needsBackfill) {
           this.scheduleBackfill(item.slug, item.repo, cx);
@@ -662,7 +663,7 @@ export default class CcStatus extends View {
         if (gen !== this.ghGen) return;
         const error = String(e?.message ?? e).slice(0, 120);
         this.error = error;
-        setShared("hub.github", { ...(shared("hub.github") ?? {}), running: false, error });
+        publish("hub.github", { ...(shared("hub.github") ?? {}), running: false, error });
       } finally {
         if (gen === this.ghGen) {
           this.busy = false;
@@ -714,6 +715,7 @@ export default class CcStatus extends View {
     const prefixActive = Boolean(this.prefix);
     const list = agents();
     const needs = list.filter((a) => a.status === "blocked").length;
+    const hint = this.hint();
     const label = (icon, text) => h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);
     return h_flex()
       .id("status-bar")
@@ -741,7 +743,7 @@ export default class CcStatus extends View {
           )),
       )
       .child(div().id("palette").cursor_pointer().text_color(t.dim).hover((s) => s.text_color(t.foreground))
-        .tooltip(`Command palette (${this.hint().replace(/\s+commands$/, "")})`)
-        .on_click(() => run("app.palette")).child(this.hint()));
+        .tooltip(`Command palette (${hint.replace(/\s+commands$/, "")})`)
+        .on_click(() => run("app.palette")).child(hint));
   }
 }
