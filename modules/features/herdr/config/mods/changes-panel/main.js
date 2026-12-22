@@ -664,6 +664,32 @@ export default class Changes extends View {
     }
     this.runGitAction([args], cx);
   }
+  stashStaged(cx) {
+    if (!this.root || this.busy || this.staged.length === 0) return;
+    const args = ["stash", "push", "--staged"];
+    const msg = this.message.trim();
+    if (msg) args.push("-m", msg);
+    if (this.collapsed.stashes) {
+      this.collapsed.stashes = false;
+      this.closingSections.delete("stashes");
+      this.saveUi();
+    }
+    this.runGitAction([args], cx);
+  }
+  stashFile(f, cx) {
+    if (!this.root || this.busy || !f?.path) return;
+    const args = ["stash", "push", "-u"];
+    const msg = this.message.trim();
+    if (msg) args.push("-m", msg);
+    args.push("--", f.path);
+    if (f.from && f.from !== f.path) args.push(f.from);
+    if (this.collapsed.stashes) {
+      this.collapsed.stashes = false;
+      this.closingSections.delete("stashes");
+      this.saveUi();
+    }
+    this.runGitAction([args], cx);
+  }
   applyStash(ref, cx) { if (ref) this.runGitAction([["stash", "apply", ref]], cx); }
   popStash(ref, cx) { if (ref) this.runGitAction([["stash", "pop", ref]], cx); }
   askDropStash(s, cx) {
@@ -816,6 +842,7 @@ export default class Changes extends View {
       f.staged
         ? { label: "Unstage Changes", icon: "mods/workspace-chrome/minus.svg", onClick: (cx) => this.unstageFile(f.path, cx) }
         : { label: "Stage Changes", icon: "mods/workspace-chrome/plus.svg", onClick: (cx) => this.stageFile(f.path, cx) },
+      { label: "Stash Changes", icon: "mods/workspace-chrome/archive.svg", onClick: (cx) => this.stashFile(f, cx) },
       ...(!f.staged ? [{
         label: f.fresh ? "Delete Untracked File" : "Discard Changes",
         icon: "mods/changes-panel/discard.svg",
@@ -1494,6 +1521,7 @@ export default class Changes extends View {
                 { id: "unstage-all", icon: "mods/workspace-chrome/minus.svg", tip: "Unstage all changes", onClick: (cx) => this.unstageAll(cx) },
               ], t, [
                 { label: "Unstage All Changes", icon: "mods/workspace-chrome/minus.svg", onClick: (cx) => this.unstageAll(cx) },
+                { label: "Stash Staged Changes", icon: "mods/workspace-chrome/archive.svg", onClick: (cx) => this.stashStaged(cx) },
               ]))
               .child(
                 div().id("sec-body-staged").w_full().flex_none().overflow_hidden()
