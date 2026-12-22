@@ -533,7 +533,7 @@ export default class Viewer extends View {
     this.vlistScroll = VirtualListScrollHandle.new();
     this.handle = cx.focus_handle();
     this.myKey = null;
-    this.registerTab();
+    this.registerTab(cx);
 
     cx.spawn(async (cx) => {
       for (;;) {
@@ -557,10 +557,17 @@ export default class Viewer extends View {
     try { this.vlistScroll?.release(); } catch {}
   }
 
-  registerTab() {
+  registerTab(cx) {
     const spaceId = this.p?.space || spaces().find((s) => s.active)?.id || "";
     this.myKey = viewerResourceKey(spaceId, this.p);
-    if (!checking()) void hydrateViewerTabs();
+    if (!checking()) {
+      cx.spawn(async (cx2) => {
+        const reg = await hydrateViewerTabs();
+        if (this.myKey && !Object.values(reg).some((e) => e?.key === this.myKey)) {
+          cx2.timer.after(400, (cx3) => cx3.spawn(() => hydrateViewerTabs()));
+        }
+      });
+    }
   }
 
   startWatch(cx) {

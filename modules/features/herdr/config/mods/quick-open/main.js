@@ -3,7 +3,7 @@
 // supports `file:line` jump syntax, and opens matches in file-view tabs.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { exec, theme, props, closeOverlay, shared, checking } from "herdr";
+import { exec, theme, props, closeOverlay, shared, setShared, checking } from "herdr";
 import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
 import { openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
@@ -11,12 +11,14 @@ import { ghCacheQuery } from "./lib/gh-cache.js";
 import { location } from "./lib/workspace.js";
 
 const MAX_SHOWN = 60;
+const RECENT_KEY = "hub.quickOpen.recent";
 
 function readRecent(root) {
   if (!root) return [];
   try {
-    const all = JSON.parse(localStorage.getItem("quickOpen.recent") ?? "{}");
-    return Array.isArray(all[root]) ? all[root] : [];
+    const all = shared(RECENT_KEY);
+    const list = all && typeof all === "object" ? all[root] : null;
+    return Array.isArray(list) ? list : [];
   } catch {
     return [];
   }
@@ -25,10 +27,11 @@ function readRecent(root) {
 function recordRecent(root, path) {
   if (!root || !path) return;
   try {
-    const all = JSON.parse(localStorage.getItem("quickOpen.recent") ?? "{}");
+    const raw = shared(RECENT_KEY);
+    const all = raw && typeof raw === "object" && !Array.isArray(raw) ? { ...raw } : {};
     const prev = Array.isArray(all[root]) ? all[root] : [];
     all[root] = [path, ...prev.filter((p) => p !== path)].slice(0, 30);
-    localStorage.setItem("quickOpen.recent", JSON.stringify(all));
+    setShared(RECENT_KEY, all);
   } catch {}
 }
 
@@ -85,10 +88,10 @@ function parseQuery(raw) {
 }
 
 function openFileInViewer(root, on, path, line) {
-  if (!root || !path) return;
+  if (!root || !path) return Promise.resolve(null);
   recordRecent(root, path);
   const name = path.split("/").pop();
-  void openViewerTab(
+  return openViewerTab(
     name,
     { kind: "file", root, path, on, ...(line ? { line } : {}) },
     line ? { jump: { line, query: "" } } : {},
@@ -147,6 +150,7 @@ export default class QuickOpen extends View {
     this.ghDebounceSeq = 0;
     this.at = 0;
     this.loading = true;
+    this.opening = false;
     this.error = null;
     this.scroll = ScrollHandle.new();
     this.handle = cx.focus_handle();
@@ -330,8 +334,9 @@ export default class QuickOpen extends View {
     cx.notify();
   }
 
-  openItem(item) {
-    if (!item) return;
+  openItem(item, cx) {
+    if (!item || this.opening) return;
+    this.opening = true;
     if (item.qoKind === "gh-insights") {
       this.dismiss();
       openGhInsightsTab(item.entry);
@@ -343,12 +348,19 @@ export default class QuickOpen extends View {
       return;
     }
     const { line } = parseQuery(this.rawQuery);
-    this.dismiss();
-    openFileInViewer(this.root, this.on, item.path, line);
+    const runOpen = async () => {
+      try {
+        await openFileInViewer(this.root, this.on, item.path, line);
+      } finally {
+        this.dismiss();
+      }
+    };
+    if (cx?.spawn) cx.spawn(runOpen);
+    else void runOpen();
   }
 
-  openSelected() {
-    this.openItem(this.activeList()[this.at]);
+  openSelected(cx) {
+    this.openItem(this.activeList()[this.at], cx);
   }
 
   render() {
@@ -400,6 +412,11 @@ export default class QuickOpen extends View {
           this.move(-1, cx);
           return;
         }
+        if (k === "enter" || k === "kp_enter") {
+          cx.stop_propagation();
+          this.openSelected(cx);
+          return;
+        }
       })
       // Input bar
       .child(h_flex().h(44).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
@@ -419,7 +436,7 @@ export default class QuickOpen extends View {
             return h_flex().id(`qo-${idx}`).h(32).flex_none().px(10).gap(8).items_center().rounded(6).cursor_pointer()
               .when(active, (el) => el.bg(t.selected))
               .hover((s) => s.bg(active ? t.selected : t.hover))
-              .on_click(() => this.openItem(item))
+              .on_click((_e, cx) => this.openItem(item, cx))
               .child(svg("assets/octicons/table.svg").size(14).flex_none().text_color(t.accent))
               .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.foreground).child(item.title))
               .child(div().flex_none().text_size(10.5).text_color(t.dim).child("dashboard"));
@@ -431,7 +448,7 @@ export default class QuickOpen extends View {
             return h_flex().id(`qo-${idx}`).h(32).flex_none().px(10).gap(8).items_center().rounded(6).cursor_pointer()
               .when(active, (el) => el.bg(t.selected))
               .hover((s) => s.bg(active ? t.selected : t.hover))
-              .on_click(() => this.openItem(item))
+              .on_click((_e, cx) => this.openItem(item, cx))
               .child(svg(ic.icon).size(14).flex_none().text_color(ic.color))
               .child(div().flex_none().text_size(11.5).text_color(t.dim).child(`#${it.number}`))
               .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(it.title))
@@ -450,7 +467,7 @@ export default class QuickOpen extends View {
             .cursor_pointer()
             .when(active, (el) => el.bg(t.selected))
             .hover((s) => s.bg(active ? t.selected : t.hover))
-            .on_click(() => this.openItem(item))
+            .on_click((_e, cx) => this.openItem(item, cx))
             .child(image(fileIcon(item.name, light, item.path)).size(16).flex_none())
             .child(renderMatchedText(item.name, item.indexSet, nameOffset, t.foreground, t.accent))
             .when(Boolean(item.dir), (el) => el.child(

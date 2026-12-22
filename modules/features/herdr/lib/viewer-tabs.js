@@ -186,7 +186,6 @@ export async function hydrateViewerTabs(space = null) {
   if (checking()) return reg;
   const targetSpaces = space ? [space] : spaces();
   const machines = [...new Set(targetSpaces.map((s) => s?.machine ?? null))];
-  const liveTabs = liveViewerTabIds();
 
   let changed = false;
   await Promise.all(machines.map(async (on) => {
@@ -198,6 +197,7 @@ export async function hydrateViewerTabs(space = null) {
       const firstLine = res.stdout.split("\n").find((l) => l.trim());
       doc = JSON.parse(firstLine || "{}")?.result?.value;
     } catch { return; }
+    const liveTabs = liveViewerTabIds();
     for (const s of doc?.spaces ?? []) {
       const sid = on ? `${on}/${s.id}` : s.id;
       for (const t of s.tabs ?? []) {
