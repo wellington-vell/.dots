@@ -23,6 +23,8 @@ export default class Tabs extends View {
     this.dragStart = null;
     this.dragging = false;
     this.drop = null;
+    this.paneDrop = null;
+    this.detaching = false;
     this.lastDragEndAt = 0;
     this.widths = {};
     this.stripWidth = 0;
@@ -412,6 +414,93 @@ export default class Tabs extends View {
     return { tabId: pick.tabId, side: pick.side, finalIdx };
   }
 
+  computePaneDropTarget(localX, localY, visible, shown, drawn) {
+    const stripW = this.stripWidth || 2000;
+    if (localY < -40 || localY > 52 || localX < -32 || localX > stripW + 60) return null;
+    if (!visible.length) return { over: true, tabId: null, side: null, targetIndex: 1 };
+    let cursor = 0;
+    for (let i = 0; i < visible.length; i++) {
+      const tab = visible[i];
+      const w = this.tabWidth(tab, drawn);
+      if (localX < cursor + w / 2) {
+        const shownIdx = shown.findIndex((x) => x.id === tab.id);
+        return { over: true, tabId: tab.id, side: "left", targetIndex: Math.max(1, shownIdx + 1) };
+      }
+      cursor += w + GAP;
+    }
+    const last = visible[visible.length - 1];
+    const lastIdx = shown.findIndex((x) => x.id === last.id);
+    return {
+      over: true,
+      tabId: last.id,
+      side: "right",
+      targetIndex: lastIdx >= 0 ? lastIdx + 2 : shown.length + 1,
+    };
+  }
+
+  async detachPaneToTab(paneDrag, targetIndex, cx) {
+    const term = paneDrag?.terminal;
+    if (!term || this.detaching) return;
+    this.detaching = true;
+    const sleep = (ms) => new Promise((r) => cx.timer.after(ms, r));
+    try {
+      const before = panes().find((p) => p.terminal === term);
+      if (!before) return;
+      if (panes().filter((p) => p.tab === before.tab).length <= 1) return;
+
+      const savedName = before.name || null;
+
+      // 1. Park removes the split pane while keeping the terminal (and any sub-agents) running.
+      run("terminal.park", { terminal: term });
+      const parkDeadline = Date.now() + 2500;
+      while (Date.now() < parkDeadline) {
+        await sleep(25);
+        if (!panes().some((p) => p.terminal === term)) break;
+      }
+      if (panes().some((p) => p.terminal === term)) return;
+
+      // Brief settle so Herdr clears the in-flight park state before keep.
+      await sleep(70);
+
+      // 2. Keep re-adopts the running terminal into its own new tab and restores core keep.
+      run("terminal.keep", { terminal: term, place: "tab" });
+      let created = null;
+      let retried = false;
+      const keepStart = Date.now();
+      const keepDeadline = keepStart + 2500;
+      while (Date.now() < keepDeadline) {
+        await sleep(25);
+        created = panes().find((p) => p.terminal === term) ?? null;
+        if (created) break;
+        if (!retried && Date.now() - keepStart > 450) {
+          retried = true;
+          run("terminal.keep", { terminal: term, place: "tab" });
+        }
+      }
+      if (!created) return;
+
+      // 3. Place the new tab at the exact dropped position in the top bar.
+      const activeSpace = spaces().find((s) => s.active);
+      const tabList = activeSpace?.tabs ?? [];
+      if (targetIndex && tabList.length >= 1) {
+        const clamped = Math.max(1, Math.min(tabList.length, targetIndex));
+        const curIdx = tabList.findIndex((tb) => tb.id === created.tab) + 1;
+        if (curIdx > 0 && curIdx !== clamped) {
+          run("tab.move", { id: created.tab, index: clamped });
+        }
+      }
+
+      if (savedName && created.name !== savedName) {
+        run("pane.rename", { pane: created.pane, name: savedName });
+      }
+      run("tab.select", { id: created.tab });
+      run("pane.focus", { pane: created.pane });
+      cx.notify();
+    } finally {
+      this.detaching = false;
+    }
+  }
+
   overflow(tabs, drawn) {
     const hidden = new Set();
     if (!this.stripWidth) return hidden;
@@ -433,6 +522,11 @@ export default class Tabs extends View {
     const t = theme();
     const space = spaces().find(p => p.active);
     const shown = space?.tabs ?? [];
+    const rawPaneDrag = shared("hub.pane.drag");
+    const paneDrag = rawPaneDrag && typeof rawPaneDrag === "object" && rawPaneDrag.terminal && Date.now() - (Number(rawPaneDrag.startedAt) || 0) < 30_000
+      ? rawPaneDrag
+      : null;
+    if (!paneDrag && this.paneDrop) this.paneDrop = null;
     if (this.pressed !== null && !shown.some((c) => c.id === this.pressed)) {
       this.pressed = null;
       this.dragStart = null;
@@ -469,7 +563,9 @@ export default class Tabs extends View {
       const tipBase = issue ? `${name} · ${issue}` : name;
       const tabTip = tipWithKey(tipBase, index <= 9 ? `tab.select:${index}` : null);
       const isDragged = this.dragging && this.pressed === c.id;
-      const dropSide = this.dragging && this.drop?.tabId === c.id ? this.drop.side : null;
+      const dropSide = (this.dragging && this.drop?.tabId === c.id)
+        ? this.drop.side
+        : (paneDrag && this.paneDrop?.over && this.paneDrop?.tabId === c.id ? this.paneDrop.side : null);
       return h_flex().id(`tab-${c.id}`).relative().h(29).px(10).gap(7).rounded(7).items_center().flex_none().cursor_pointer().text_size(12.8)
         .tooltip(tabTip)
         .on_size_change((size, cx) => { if (this.widths[c.id] !== size.width) { this.widths[c.id] = size.width; cx.notify(); } })
@@ -518,17 +614,39 @@ export default class Tabs extends View {
       ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 10;
     this.syncPanel(space, findNode(root, "panel"), findNode(root, "panel-body"), PANELS);
-    return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+    return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center()
+      .bg(paneDrag && this.paneDrop?.over ? t.accent + "14" : t.chrome)
+      .border_b(1)
+      .border_color(paneDrag ? (this.paneDrop?.over ? t.accent : t.accent + "55") : t.border)
       .on_scroll_wheel(e => { if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next"); })
       .child(h_flex().id("tab-strip").flex_1().min_w(0).h_full().items_center().gap(GAP).overflow_hidden()
         .on_size_change((size, cx) => { if (this.stripWidth !== size.width) { this.stripWidth = size.width; cx.notify(); } })
         .on_window_mouse_move((e, cx) => {
+          const zoom = Number(settings()?.zoom) || 1;
+          const activePaneDrag = shared("hub.pane.drag");
+          if (activePaneDrag?.terminal) {
+            if (e.pressed_button !== "left") {
+              if (this.paneDrop) { this.paneDrop = null; cx.notify(); }
+              return;
+            }
+            const localX = (e.local_position ? e.local_position.x : (e.position && e.bounds ? e.position.x - e.bounds.x : 0)) / zoom;
+            const localY = (e.local_position ? e.local_position.y : (e.position && e.bounds ? e.position.y - e.bounds.y : 0)) / zoom;
+            const nextPaneDrop = this.computePaneDropTarget(localX, localY, visible, shown, drawn);
+            const changed = Boolean(nextPaneDrop?.over) !== Boolean(this.paneDrop?.over)
+              || nextPaneDrop?.tabId !== this.paneDrop?.tabId
+              || nextPaneDrop?.side !== this.paneDrop?.side
+              || nextPaneDrop?.targetIndex !== this.paneDrop?.targetIndex;
+            if (changed) {
+              this.paneDrop = nextPaneDrop;
+              cx.notify();
+            }
+            return;
+          }
           if (this.pressed === null) return;
           if (e.pressed_button !== "left") {
             this.clearDrag(cx);
             return;
           }
-          const zoom = Number(settings()?.zoom) || 1;
           let justStarted = false;
           if (!this.dragging) {
             if (!e.position || !this.dragStart) return;
@@ -546,7 +664,21 @@ export default class Tabs extends View {
             cx.notify();
           }
         })
-        .on_window_mouse_up("left", (_e, cx) => {
+        .on_window_mouse_up("left", (e, cx) => {
+          const activePaneDrag = shared("hub.pane.drag");
+          if (activePaneDrag?.terminal) {
+            const zoom = Number(settings()?.zoom) || 1;
+            const localX = (e.local_position ? e.local_position.x : (e.position && e.bounds ? e.position.x - e.bounds.x : 0)) / zoom;
+            const localY = (e.local_position ? e.local_position.y : (e.position && e.bounds ? e.position.y - e.bounds.y : 0)) / zoom;
+            const finalDrop = this.computePaneDropTarget(localX, localY, visible, shown, drawn) ?? this.paneDrop;
+            this.paneDrop = null;
+            setShared("hub.pane.drag", null);
+            if (finalDrop?.over) {
+              cx.spawn((cx2) => this.detachPaneToTab(activePaneDrag, finalDrop.targetIndex, cx2));
+            }
+            cx.notify();
+            return;
+          }
           if (this.pressed === null) return;
           const from = this.pressed;
           const wasDragging = this.dragging;
@@ -563,6 +695,29 @@ export default class Tabs extends View {
         })
         .children(visible.map(item))
         .when(hidden.size > 0, el => el.child(more()))
-        .child(button("tab-new", "+", newTabTip, () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))));
+        .child(button("tab-new", "+", newTabTip, () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
+        .when(Boolean(paneDrag), (el) => el.child(
+          h_flex()
+            .id("tab-pane-drop-hint")
+            .h(26)
+            .ml(6)
+            .px(9)
+            .gap(6)
+            .rounded(6)
+            .items_center()
+            .flex_none()
+            .border_1()
+            .border_color(this.paneDrop?.over ? t.accent : t.border)
+            .bg(this.paneDrop?.over ? t.accent + "28" : t.raised)
+            .text_size(11.5)
+            .font_medium()
+            .text_color(this.paneDrop?.over ? t.accent : t.muted)
+            .when(Boolean(paneDrag.icon), (b) => b.child(
+              paneDrag.tint
+                ? svg(paneDrag.icon).size(13).flex_none().text_color(this.paneDrop?.over ? t.accent : t.muted)
+                : image(paneDrag.icon).size(13).flex_none(),
+            ))
+            .child(this.paneDrop?.over ? `Solte para separar "${paneDrag.label || "pane"}"` : "Arraste aqui para separar em nova aba"),
+        )));
   }
 }

@@ -121,6 +121,7 @@
             {
               "id": "main",
               "type": "block",
+              "movable": false,
               "content": {
                 "tab": "active",
                 "pane": {
