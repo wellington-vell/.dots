@@ -159,6 +159,16 @@
           xdg.config.files = configFiles // {
             "herdr-app/material-icons".source = materialIcons.dir;
           };
+          files = {
+            ".agents/skills/gh-cache/SKILL.md" = {
+              source = ./skills/gh-cache/SKILL.md;
+              type = "copy";
+            };
+            ".claude/skills/gh-cache/SKILL.md" = {
+              source = ./skills/gh-cache/SKILL.md;
+              type = "copy";
+            };
+          };
         }
       ];
 

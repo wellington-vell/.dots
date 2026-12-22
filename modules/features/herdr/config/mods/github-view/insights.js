@@ -3,7 +3,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { theme, settings, checking, shared } from "herdr";
+import { theme, settings, checking, shared, spaces, run, knownAgents } from "herdr";
 import { ghTheme } from "./theme.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
 import { openGhTab } from "./lib/issue-tabs.js";
@@ -92,6 +92,9 @@ export class InsightsView {
     this.days = 30;
     this.section = "pulse";
     this.chartMetric = "prsMerged";
+    this.filterAuthor = "";
+    this.filterLabel = "";
+    this.claude = ["claude"];
     this.loading = false;
     this.syncing = false;
     this.error = null;
@@ -101,6 +104,10 @@ export class InsightsView {
 
     if (!checking()) {
       this.load(cx);
+      cx.spawn(async () => {
+        const found = (await knownAgents().catch(() => [])).find((a) => a.key === "claude");
+        if (found?.run?.length) this.claude = found.run;
+      });
     }
   }
 
@@ -118,7 +125,12 @@ export class InsightsView {
 
     cx.spawn(async (cx2) => {
       try {
-        const res = await ghCacheInsights(slug, { days: this.days, cwd: this.p?.repo || undefined });
+        const res = await ghCacheInsights(slug, {
+          days: this.days,
+          author: this.filterAuthor || undefined,
+          label: this.filterLabel || undefined,
+          cwd: this.p?.repo || undefined,
+        });
         if (this.seq !== seq) return;
         if (!res?.ok) {
           this.error = String(res?.error || "Failed to load local insights");
@@ -163,6 +175,37 @@ export class InsightsView {
     if (this.days === days) return;
     this.days = days;
     this.load(cx);
+  }
+
+  toggleAuthorFilter(author, cx) {
+    const next = String(author || "");
+    this.filterAuthor = this.filterAuthor.toLowerCase() === next.toLowerCase() ? "" : next;
+    this.load(cx);
+  }
+
+  toggleLabelFilter(label, cx) {
+    const next = String(label || "");
+    this.filterLabel = this.filterLabel.toLowerCase() === next.toLowerCase() ? "" : next;
+    this.load(cx);
+  }
+
+  clearFilters(cx) {
+    if (!this.filterAuthor && !this.filterLabel) return;
+    this.filterAuthor = "";
+    this.filterLabel = "";
+    this.load(cx);
+  }
+
+  fixCi(pr) {
+    const space = spaces().find((s) => s.active);
+    const failedUrl = pr.failed?.[0]?.url ?? (pr.url ? `${pr.url}/checks` : "");
+    run("tab.new", {
+      space: space?.id,
+      name: `fix CI #${pr.number}`,
+      folder: this.p?.repo || space?.folder,
+      argv: this.claude,
+      task: `/fix-ci ${failedUrl}`,
+    });
   }
 
   openItem(item) {
@@ -360,7 +403,12 @@ export class InsightsView {
       const maxScore = Math.max(1, ...list.map((c) => c.prsMerged * 4 + c.issuesClosed * 2 + c.issuesOpened + c.comments * 0.25));
       const rows = v_flex().gap(10).children(list.map((c, idx) => {
         const score = c.prsMerged * 4 + c.issuesClosed * 2 + c.issuesOpened + c.comments * 0.25;
-        return v_flex().id(`ins-c-${idx}`).p(10).gap(6).rounded(6).bg(gh.canvas).border_1().border_color(gh.borderSubtle)
+        const activeAuthor = this.filterAuthor && this.filterAuthor.toLowerCase() === c.author.toLowerCase();
+        return v_flex().id(`ins-c-${idx}`).p(10).gap(6).rounded(6).bg(gh.canvas).border_1().cursor_pointer()
+          .border_color(activeAuthor ? gh.accent : gh.borderSubtle)
+          .hover((st) => st.border_color(gh.accent))
+          .tooltip(activeAuthor ? `Clear @${c.author} filter` : `Filter Insights by @${c.author}`)
+          .on_click((_e, cx2) => this.toggleAuthorFilter(c.author, cx2))
           .child(h_flex().gap(10).items_center()
             .child(div().w(22).flex_none().text_size(11).font_semibold().text_color(gh.fgSubtle).child(`#${idx + 1}`))
             .child(svg(ICON.person).size(13).flex_none().text_color(gh.fgMuted))
@@ -421,7 +469,12 @@ export class InsightsView {
             const hex = lb.color && /^[0-9a-f]{6}$/i.test(lb.color) ? `#${lb.color}` : gh.accent;
             const openCnt = lb.openIssues + lb.openPrs;
             const doneCnt = lb.closedIssues + lb.mergedPrs;
-            return v_flex().id(`ins-lb-${idx}`).gap(4)
+            const activeLbl = this.filterLabel && this.filterLabel.toLowerCase() === lb.name.toLowerCase();
+            return v_flex().id(`ins-lb-${idx}`).p(6).gap(4).rounded(6).cursor_pointer()
+              .when(activeLbl, (el) => el.bg(gh.branchBg).border_1().border_color(gh.accent))
+              .hover((st) => st.bg(gh.hover))
+              .tooltip(activeLbl ? `Clear label:${lb.name} filter` : `Filter Insights by label:${lb.name}`)
+              .on_click((_e, cx2) => this.toggleLabelFilter(lb.name, cx2))
               .child(h_flex().gap(8).items_center()
                 .child(div().px(7).py(1.5).rounded(10).text_size(10.5).font_medium()
                   .bg(`${hex}26`).border_1().border_color(`${hex}66`).text_color(hex).child(lb.name))
@@ -450,12 +503,26 @@ export class InsightsView {
     // --- Section: Health ---
     const renderHealth = () => {
       const h = d?.health ?? {};
+      const wf = d?.workflow ?? { counts: {}, stuckItems: [] };
+      const wfEntries = Object.entries(wf.counts ?? {});
+      const stuck = wf.stuckItems ?? [];
       const failing = h.failingPrs ?? [];
       const stalePrs = h.stalePrs ?? [];
       const staleIssues = h.staleIssues ?? [];
       const epics = d?.epics ?? [];
 
-      const itemList = (list, emptyMsg, badgeFn) =>
+      const stop = (_e, cx2) => cx2.stop_propagation();
+      const actionBtn = (id, label, primary, onClick) =>
+        div().id(id).flex_none().px(7).py(2).rounded(5).text_size(10.5).font_medium().border_1().cursor_pointer()
+          .border_color(primary ? gh.accent : gh.border)
+          .bg(primary ? gh.branchBg : gh.raised)
+          .text_color(primary ? gh.branchFg : gh.fg)
+          .hover((st) => st.bg(gh.hover))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx2) => { cx2.stop_propagation(); onClick(cx2); })
+          .child(label);
+
+      const itemList = (list, emptyMsg, badgeFn, extraFn = null) =>
         list.length === 0
           ? div().py(10).text_size(12).text_color(gh.openIcon).child(emptyMsg)
           : v_flex().gap(0).children(list.map((it, idx) => {
@@ -468,18 +535,48 @@ export class InsightsView {
                 .child(div().flex_none().text_size(11.5).text_color(gh.fgMuted).child(`#${it.number}`))
                 .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().text_color(gh.fg).child(it.title))
                 .when(Boolean(it.author), (el) => el.child(div().flex_none().text_size(11).text_color(gh.fgMuted).child(it.author)))
-                .child(div().flex_none().px(6).py(1.5).rounded(10).bg(b.bg).text_size(10.5).font_semibold().text_color(b.fg).child(b.text));
+                .child(div().flex_none().px(6).py(1.5).rounded(10).bg(b.bg).text_size(10.5).font_semibold().text_color(b.fg).child(b.text))
+                .when(Boolean(extraFn), (el) => el.child(extraFn(it)));
             }));
 
       return v_flex().gap(14)
+        .when(wfEntries.length > 0, (el) => el.child(card(
+          "card-workflow",
+          "Workflow & Harness Queue",
+          "Click any label to drill down into Insights",
+          v_flex().gap(10)
+            .child(h_flex().gap(8).flex_wrap().children(wfEntries.map(([name, cnt], idx) => {
+              const activeLbl = this.filterLabel && this.filterLabel.toLowerCase() === name.toLowerCase();
+              return h_flex().id(`ins-wf-${idx}`).px(10).py(5).gap(6).items_center().rounded(6).border_1().cursor_pointer()
+                .border_color(activeLbl ? gh.accent : gh.border)
+                .bg(activeLbl ? gh.branchBg : gh.canvas)
+                .hover((st) => st.border_color(gh.accent))
+                .on_click((_e, cx2) => this.toggleLabelFilter(name, cx2))
+                .child(div().text_size(11.5).font_medium().text_color(activeLbl ? gh.branchFg : gh.fg).child(name))
+                .child(div().px(6).py(1).rounded(10).bg(gh.counterBg).text_size(11).font_semibold().text_color(gh.fgStrong).child(String(cnt)));
+            })))
+            .when(stuck.length > 0, (sEl) => sEl.child(
+              itemList(stuck, "", (it) => ({
+                text: (it.tags ?? []).join(", ") || "stuck",
+                bg: gh.warnBg, fg: gh.warnFg, iconColor: gh.warnFg,
+              })),
+            )),
+        )))
         .child(card(
           "card-ci-fail",
           `Failing CI PRs (${failing.length})`,
           "Open pull requests with failed checks",
-          itemList(failing, "✓ All open PRs have clean CI!", (pr) => ({
-            text: pr.checks?.fail ? `✗ ${pr.checks.fail} failed` : "✗ CI fail",
-            bg: gh.delBg, fg: gh.delFg, iconColor: gh.delFg,
-          })),
+          itemList(
+            failing,
+            "✓ All open PRs have clean CI!",
+            (pr) => ({
+              text: pr.checks?.fail ? `✗ ${pr.checks.fail} failed` : "✗ CI fail",
+              bg: gh.delBg, fg: gh.delFg, iconColor: gh.delFg,
+            }),
+            (pr) => h_flex().gap(5).items_center()
+              .child(actionBtn(`ins-fix-${pr.number}`, "Fix CI", true, () => this.fixCi(pr)))
+              .child(actionBtn(`ins-log-${pr.number}`, "Logs", false, () => openUrl(pr.failed?.[0]?.url ?? `${pr.url}/checks`))),
+          ),
         ))
         .child(card(
           "card-stale-prs",
@@ -585,7 +682,26 @@ export class InsightsView {
             ))))
         // Sub-tabs row
         .child(h_flex().w_full().justify_center().px(24)
-          .child(h_flex().w(maxW).gap(4).items_center().children(SECTIONS.map(navTab)))))
+          .child(h_flex().w(maxW).gap(4).items_center()
+            .children(SECTIONS.map(navTab))
+            .when(Boolean(this.filterAuthor || this.filterLabel), (el) => el
+              .child(div().flex_1())
+              .child(h_flex().gap(6).items_center()
+                .when(Boolean(this.filterAuthor), (f) => f.child(
+                  h_flex().id("ins-flt-author").px(8).py(2).gap(5).items_center().rounded(10).bg(gh.branchBg)
+                    .border_1().border_color(gh.accent).text_size(11).text_color(gh.branchFg).cursor_pointer()
+                    .on_click((_e, cx2) => this.toggleAuthorFilter(this.filterAuthor, cx2))
+                    .child(`author:@${this.filterAuthor}`).child("×"),
+                ))
+                .when(Boolean(this.filterLabel), (f) => f.child(
+                  h_flex().id("ins-flt-label").px(8).py(2).gap(5).items_center().rounded(10).bg(gh.branchBg)
+                    .border_1().border_color(gh.accent).text_size(11).text_color(gh.branchFg).cursor_pointer()
+                    .on_click((_e, cx2) => this.toggleLabelFilter(this.filterLabel, cx2))
+                    .child(`label:${this.filterLabel}`).child("×"),
+                ))
+                .child(div().id("ins-flt-clear").text_size(11).text_color(gh.fgMuted).cursor_pointer()
+                  .hover((st) => st.text_color(gh.fgStrong))
+                  .on_click((_e, cx2) => this.clearFilters(cx2)).child("Clear")))))))
       // Scrollable Body
       .child(
         v_flex().id("ins-body").flex_1().min_h(0).w_full().overflow_y_scrollbar().track_scroll(this.scroll)

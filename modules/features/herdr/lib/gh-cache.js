@@ -77,12 +77,23 @@ export async function ghCacheUpsert(slug, numbers, opts = {}) {
   });
 }
 
+export async function ghCacheGet(slug, number, opts = {}) {
+  const num = Number(number);
+  if (!slug || !Number.isFinite(num) || num <= 0) return { ok: true, found: false };
+  return runCache(["get", "--repo", slug, String(num)], {
+    cwd: opts.cwd,
+    timeout: opts.timeout ?? 6_000,
+  });
+}
+
 export async function ghCacheInsights(slug, opts = {}) {
   const args = [
     "insights",
     "--repo", slug,
     "--days", String(opts.days ?? 30),
   ];
+  if (opts.author) args.push("--author", opts.author);
+  if (opts.label) args.push("--label", opts.label);
   if (opts.cwd) args.push("--cwd", opts.cwd);
   return runCache(args, { cwd: opts.cwd, timeout: opts.timeout ?? 20_000 });
 }

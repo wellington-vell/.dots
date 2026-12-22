@@ -1806,6 +1806,112 @@ def cmd_search(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def cmd_get(args: argparse.Namespace) -> int:
+    """Fast JSON lookup of a single cached item + comments + parent + sub-issues for github-view."""
+    slug = args.repo or detect_repo_slug(args.cwd)
+    if not slug or "/" not in slug:
+        print(json.dumps({"ok": False, "error": "Could not determine owner/repo"}))
+        return 1
+    db_path = db_path_for(slug, args.db)
+    if not db_path.exists():
+        print(json.dumps({"ok": True, "found": False, "repo": slug}))
+        return 0
+    conn = open_db(db_path)
+    try:
+        row = conn.execute("SELECT * FROM items WHERE number = ?", (args.number,)).fetchone()
+        if not row:
+            print(json.dumps({"ok": True, "found": False, "repo": slug}))
+            return 0
+        comments = [
+            {
+                "id": c["id"],
+                "author": c["author"],
+                "body": c["body"],
+                "createdAt": c["created_at"],
+                "updatedAt": c["updated_at"],
+            }
+            for c in conn.execute(
+                "SELECT id, author, body, created_at, updated_at FROM comments WHERE item_number = ? ORDER BY created_at ASC",
+                (args.number,),
+            )
+        ]
+        parent = None
+        if row["parent_number"]:
+            prow = conn.execute(
+                "SELECT number, title, state, url FROM items WHERE number = ?",
+                (int(row["parent_number"]),),
+            ).fetchone()
+            if prow:
+                parent = {
+                    "number": int(prow["number"]),
+                    "title": prow["title"],
+                    "state": prow["state"],
+                    "url": prow["url"],
+                    "repoName": slug,
+                }
+        sub_issues = [
+            {
+                "number": int(sr["number"]),
+                "title": sr["title"],
+                "state": sr["state"],
+                "url": sr["url"],
+                "repoName": slug,
+            }
+            for sr in conn.execute(
+                "SELECT number, title, state, url FROM items WHERE parent_number = ? ORDER BY number ASC",
+                (args.number,),
+            )
+        ]
+        item = {
+            "number": int(row["number"]),
+            "kind": row["kind"],
+            "state": row["state"],
+            "draft": bool(row["draft"]),
+            "locked": bool(row["locked"]),
+            "title": row["title"],
+            "body": row["body"],
+            "url": row["url"],
+            "author": row["author"],
+            "assignees": json.loads(row["assignees_json"] or "[]"),
+            "reviewRequests": json.loads(row["review_requests_json"] or "[]"),
+            "labels": json.loads(row["labels_json"] or "[]"),
+            "milestone": row["milestone"],
+            "branch": row["branch"],
+            "base": row["base"],
+            "additions": int(row["additions"] or 0),
+            "deletions": int(row["deletions"] or 0),
+            "commentsCount": int(row["comments_count"] or 0),
+            "reviewDecision": row["review_decision"],
+            "ci": row["ci"],
+            "checks": json.loads(row["checks_json"] or "{}"),
+            "failed": json.loads(row["failed_json"] or "[]"),
+            "stack": json.loads(row["stack_json"]) if row["stack_json"] else None,
+            "subTotal": int(row["sub_total"] or 0),
+            "subCompleted": int(row["sub_completed"] or 0),
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+            "closedAt": row["closed_at"],
+            "mergedAt": row["merged_at"],
+        }
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "found": True,
+                    "repo": slug,
+                    "syncedAt": int(get_meta(conn, "last_sync_ms", "0") or 0),
+                    "item": item,
+                    "comments": comments,
+                    "parent": parent,
+                    "subIssues": sub_issues,
+                }
+            )
+        )
+        return 0
+    finally:
+        conn.close()
+
+
 def cmd_show(args: argparse.Namespace) -> int:
     slug = args.repo or detect_repo_slug(args.cwd)
     if not slug or "/" not in slug:
@@ -2108,6 +2214,8 @@ def cmd_insights(args: argparse.Namespace) -> int:
         return 0
 
     days = int(args.days)
+    filter_author = (args.author or "").strip().lower()
+    filter_label = (args.label or "").strip().lower()
     now_t = int(time.time())
     end_ms = now_t * 1000
     start_ms = (now_t - days * 86400) * 1000 if days > 0 else 0
@@ -2125,6 +2233,31 @@ def cmd_insights(args: argparse.Namespace) -> int:
         )
     finally:
         conn.close()
+
+    total_indexed = len(items)
+    comments_indexed = len(comments)
+
+    if filter_author or filter_label:
+        filtered_items = []
+        for r in items:
+            if filter_author:
+                au = (r["author"] or "").lower()
+                assignees = [str(u).lower() for u in json.loads(r["assignees_json"] or "[]")]
+                if au != filter_author and filter_author not in assignees:
+                    continue
+            if filter_label:
+                lbs = [str(l.get("name") or "").lower() for l in json.loads(r["labels_json"] or "[]")]
+                if filter_label not in lbs:
+                    continue
+            filtered_items.append(r)
+        items = filtered_items
+        kept_nums = {int(r["number"]) for r in items}
+        comments = [
+            c
+            for c in comments
+            if int(c["item_number"]) in kept_nums
+            and (not filter_author or (c["author"] or "").lower() == filter_author)
+        ]
 
     git_info = collect_git_insights(args.cwd, days, now_t)
 
@@ -2208,6 +2341,8 @@ def cmd_insights(args: argparse.Namespace) -> int:
     stale_issues: list[dict[str, Any]] = []
     epics: list[dict[str, Any]] = []
     recent_merged: list[dict[str, Any]] = []
+    workflow_counts: Counter[str] = Counter()
+    stuck_items: list[dict[str, Any]] = []
 
     stale_pr_cutoff = end_ms - 7 * 86400_000
     stale_issue_cutoff = end_ms - 30 * 86400_000
@@ -2229,11 +2364,15 @@ def cmd_insights(args: argparse.Namespace) -> int:
         in_any = in_created or in_merged or in_closed or (days == 0)
 
         labels = json.loads(r["labels_json"] or "[]")
+        label_names_low = set()
         for lb in labels:
             lname = lb.get("name") or ""
             if not lname:
                 continue
             key = lname.lower()
+            label_names_low.add(key)
+            if state == "OPEN" and (key.startswith("factory:") or key in ("não mergear", "nao mergear", "blocked")):
+                workflow_counts[lname] += 1
             st = label_stats.get(key)
             if not st:
                 st = {
@@ -2261,6 +2400,19 @@ def cmd_insights(args: argparse.Namespace) -> int:
                 elif state == "MERGED":
                     st["mergedPrs"] += 1
 
+        if state == "OPEN" and ("factory:stuck" in label_names_low or "factory:needs-info" in label_names_low or "blocked" in label_names_low):
+            stuck_items.append(
+                {
+                    "kind": kind,
+                    "number": int(r["number"]),
+                    "title": r["title"],
+                    "author": author,
+                    "url": r["url"],
+                    "updatedAt": updated_ms,
+                    "tags": [lb["name"] for lb in labels if lb.get("name", "").lower() in ("factory:stuck", "factory:needs-info", "blocked")],
+                }
+            )
+
         if kind == "pr":
             if state == "OPEN":
                 prs_open_now += 1
@@ -2278,6 +2430,7 @@ def cmd_insights(args: argparse.Namespace) -> int:
                             "url": r["url"],
                             "updatedAt": updated_ms,
                             "checks": json.loads(r["checks_json"] or "{}"),
+                            "failed": json.loads(r["failed_json"] or "[]"),
                         }
                     )
                 if r["review_decision"] == "APPROVED":
@@ -2457,18 +2610,25 @@ def cmd_insights(args: argparse.Namespace) -> int:
     p90_merge = _percentile(merge_hours, 0.9)
     med_close = _median(close_hours)
 
+    stuck_items.sort(key=lambda x: x["updatedAt"])
+
     print(
         json.dumps(
             {
                 "ok": True,
                 "repo": slug,
                 "period": {"days": days, "startMs": start_ms, "endMs": end_ms},
+                "filters": {"author": filter_author, "label": filter_label},
                 "cache": {
-                    "totalIndexed": len(items),
-                    "commentsIndexed": len(comments),
+                    "totalIndexed": total_indexed,
+                    "commentsIndexed": comments_indexed,
                     "refsIndexed": refs_cnt,
                     "backfillDone": backfill_done,
                     "syncedAt": synced_at,
+                },
+                "workflow": {
+                    "counts": dict(workflow_counts.most_common(8)),
+                    "stuckItems": stuck_items[:8],
                 },
                 "summary": {
                     "prsMerged": prs_merged,
@@ -2610,6 +2770,11 @@ def main() -> int:
     p_search.add_argument("--json", action="store_true")
     p_search.set_defaults(func=cmd_search)
 
+    p_get = sub.add_parser("get", help="Fast JSON lookup of one cached item + comments + sub-issues")
+    add_common(p_get)
+    p_get.add_argument("number", type=int)
+    p_get.set_defaults(func=cmd_get)
+
     p_show = sub.add_parser("show", help="Show a cached issue/PR cleanly")
     add_common(p_show)
     p_show.add_argument("number", type=int)
@@ -2626,6 +2791,8 @@ def main() -> int:
     p_insights = sub.add_parser("insights", help="Compute local repository insights from SQLite + git")
     add_common(p_insights)
     p_insights.add_argument("--days", type=int, default=30, help="Lookback window in days (0 = all time)")
+    p_insights.add_argument("--author", default="", help="Filter insights to a single author/assignee")
+    p_insights.add_argument("--label", default="", help="Filter insights to a single label")
     p_insights.set_defaults(func=cmd_insights)
 
     p_stats = sub.add_parser("stats", help="Show cache stats for a repository")
@@ -2636,7 +2803,7 @@ def main() -> int:
     try:
         return int(parsed.func(parsed))
     except Exception as exc:
-        if parsed.cmd in ("sync", "query", "upsert", "stats", "insights"):
+        if parsed.cmd in ("sync", "query", "upsert", "stats", "insights", "get"):
             print(json.dumps({"ok": False, "error": str(exc)}))
         else:
             print(f"Error: {exc}", file=sys.stderr)

@@ -3,9 +3,11 @@
 // supports `file:line` jump syntax, and opens matches in file-view tabs.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { exec, theme, props, closeOverlay } from "herdr";
+import { exec, theme, props, closeOverlay, shared, checking } from "herdr";
 import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
+import { openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
+import { ghCacheQuery } from "./lib/gh-cache.js";
 import { location } from "./lib/workspace.js";
 
 const MAX_SHOWN = 60;
@@ -118,6 +120,18 @@ function renderMatchedText(text, indexSet, offset, baseColor, hiColor) {
   );
 }
 
+function repoEntryForRoot(root) {
+  if (!root) return null;
+  const repos = shared("hub.github")?.repos ?? {};
+  let best = null;
+  for (const [rpath, entry] of Object.entries(repos)) {
+    if ((root === rpath || root.startsWith(`${rpath}/`)) && (!best || rpath.length > best.repo.length)) {
+      best = entry;
+    }
+  }
+  return best;
+}
+
 export default class QuickOpen extends View {
   init(_props, cx) {
     const loc = location();
@@ -127,17 +141,25 @@ export default class QuickOpen extends View {
     this.allFiles = [];
     this.recent = readRecent(this.root);
     this.filtered = [];
+    this.ghItems = [];
+    this.ghLoading = false;
+    this.ghSeq = 0;
+    this.ghDebounceSeq = 0;
     this.at = 0;
     this.loading = true;
     this.error = null;
     this.scroll = ScrollHandle.new();
     this.handle = cx.focus_handle();
 
-    this.input = InputState.new({ placeholder: "Go to file… (e.g. boot.nix or boot.nix:8)" });
+    this.input = InputState.new({ placeholder: "Go to file… (boot.nix:8) or # for GitHub issues & PRs" });
     this.input.on("change", (_e, cx) => {
       this.rawQuery = this.input.value();
       this.at = 0;
-      this.recompute();
+      if (this.isGhMode()) {
+        this.scheduleGhSearch(cx);
+      } else {
+        this.recompute();
+      }
       this.scroll.scroll_to_item(0);
       cx.notify();
     });
@@ -231,22 +253,102 @@ export default class QuickOpen extends View {
     if (this.at >= this.filtered.length) this.at = Math.max(0, this.filtered.length - 1);
   }
 
+  isGhMode() {
+    return (this.rawQuery ?? "").trimStart().startsWith("#");
+  }
+
+  scheduleGhSearch(cx) {
+    const dseq = ++this.ghDebounceSeq;
+    const raw = (this.rawQuery ?? "").trimStart().slice(1).trim();
+    const entry = repoEntryForRoot(this.root);
+    if (!entry?.name || checking()) {
+      this.ghItems = [];
+      this.ghLoading = false;
+      return;
+    }
+    this.ghLoading = true;
+    cx.timer.after(35, (cx2) => {
+      if (this.ghDebounceSeq !== dseq || !this.isGhMode()) return;
+      this.runGhSearch(entry, raw, cx2);
+    });
+  }
+
+  runGhSearch(entry, raw, cx) {
+    const seq = ++this.ghSeq;
+    const low = raw.toLowerCase();
+    const wantsInsights = low === "insights" || (low.length >= 2 && "insights".startsWith(low));
+    const q = raw
+      ? (/(?:^|\s)-?(?:is|state):/i.test(raw) ? raw : `is:all ${raw}`)
+      : "is:open";
+
+    cx.spawn(async (cx2) => {
+      try {
+        const res = await ghCacheQuery(entry.name, {
+          tab: "all",
+          q,
+          page: 1,
+          pageSize: 25,
+          repoPath: entry.repo,
+          cwd: entry.repo,
+        });
+        if (this.ghSeq !== seq) return;
+        const list = [];
+        if (wantsInsights) {
+          list.push({
+            qoKind: "gh-insights",
+            entry,
+            title: `Insights · ${entry.name}`,
+          });
+        }
+        if (res?.ok && Array.isArray(res.items)) {
+          for (const it of res.items) {
+            list.push({ qoKind: "gh-item", item: it });
+          }
+        }
+        this.ghItems = list;
+        if (this.at >= this.ghItems.length) this.at = Math.max(0, this.ghItems.length - 1);
+      } catch {
+        if (this.ghSeq === seq) this.ghItems = [];
+      } finally {
+        if (this.ghSeq === seq) {
+          this.ghLoading = false;
+          cx2.notify();
+        }
+      }
+    });
+  }
+
+  activeList() {
+    return this.isGhMode() ? this.ghItems : this.filtered;
+  }
+
   move(delta, cx) {
-    if (!this.filtered.length) return;
-    this.at = (this.at + delta + this.filtered.length) % this.filtered.length;
+    const list = this.activeList();
+    if (!list.length) return;
+    this.at = (this.at + delta + list.length) % list.length;
     this.scroll.scroll_to_item(this.at);
     cx.notify();
   }
 
   openItem(item) {
     if (!item) return;
+    if (item.qoKind === "gh-insights") {
+      this.dismiss();
+      openGhInsightsTab(item.entry);
+      return;
+    }
+    if (item.qoKind === "gh-item") {
+      this.dismiss();
+      openGhTab(item.item.kind || "issue", item.item);
+      return;
+    }
     const { line } = parseQuery(this.rawQuery);
     this.dismiss();
     openFileInViewer(this.root, this.on, item.path, line);
   }
 
   openSelected() {
-    this.openItem(this.filtered[this.at]);
+    this.openItem(this.activeList()[this.at]);
   }
 
   render() {
@@ -254,6 +356,22 @@ export default class QuickOpen extends View {
     const light = isLightTheme(t);
     const rootName = this.root?.split(/[\\/]/).pop() ?? "";
     const { line } = parseQuery(this.rawQuery);
+
+    const ghMode = this.isGhMode();
+    const ghEntry = ghMode ? repoEntryForRoot(this.root) : null;
+    const shown = this.activeList();
+
+    const ghRowIcon = (it) => {
+      const st = String(it.state || "OPEN").toUpperCase();
+      if (it.kind === "pr") {
+        if (st === "MERGED") return { icon: "assets/octicons/git-merge.svg", color: t.ansi5 ?? t.accent };
+        if (st === "CLOSED") return { icon: "assets/octicons/git-pull-request-closed.svg", color: t.ansi1 ?? t.blocked };
+        return { icon: "assets/octicons/git-pull-request.svg", color: t.accent };
+      }
+      return st === "CLOSED"
+        ? { icon: "assets/octicons/issue-closed.svg", color: t.ansi5 ?? t.dim }
+        : { icon: "assets/octicons/issue-opened.svg", color: t.ansi2 ?? t.done };
+    };
 
     return v_flex()
       .id("quick-open")
@@ -295,8 +413,31 @@ export default class QuickOpen extends View {
         )))
       // Results list
       .child(v_flex().id("qo-list").track_scroll(this.scroll).flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(1)
-        .children(this.filtered.map((item, idx) => {
+        .children(shown.map((item, idx) => {
           const active = idx === this.at;
+          if (item.qoKind === "gh-insights") {
+            return h_flex().id(`qo-${idx}`).h(32).flex_none().px(10).gap(8).items_center().rounded(6).cursor_pointer()
+              .when(active, (el) => el.bg(t.selected))
+              .hover((s) => s.bg(active ? t.selected : t.hover))
+              .on_click(() => this.openItem(item))
+              .child(svg("assets/octicons/table.svg").size(14).flex_none().text_color(t.accent))
+              .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.foreground).child(item.title))
+              .child(div().flex_none().text_size(10.5).text_color(t.dim).child("dashboard"));
+          }
+          if (item.qoKind === "gh-item") {
+            const it = item.item;
+            const ic = ghRowIcon(it);
+            const st = String(it.state || "OPEN").toUpperCase();
+            return h_flex().id(`qo-${idx}`).h(32).flex_none().px(10).gap(8).items_center().rounded(6).cursor_pointer()
+              .when(active, (el) => el.bg(t.selected))
+              .hover((s) => s.bg(active ? t.selected : t.hover))
+              .on_click(() => this.openItem(item))
+              .child(svg(ic.icon).size(14).flex_none().text_color(ic.color))
+              .child(div().flex_none().text_size(11.5).text_color(t.dim).child(`#${it.number}`))
+              .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(it.title))
+              .when(Boolean(it.author), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(it.author)))
+              .child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(9.5).font_semibold().text_color(ic.color).child(st));
+          }
           const nameOffset = item.dir ? item.dir.length + 1 : 0;
           return h_flex()
             .id(`qo-${idx}`)
@@ -321,17 +462,22 @@ export default class QuickOpen extends View {
               div().flex_none().text_size(10.5).text_color(t.dim).child("recent")
             ));
         }))
-        .when(Boolean(this.error), (el) => el.child(div().p(12).text_size(12).text_color(t.ansi1).child(this.error)))
-        .when(!this.error && this.filtered.length === 0, (el) => el.child(
-          div().p(14).text_size(12).text_color(t.dim).child(this.loading ? "Indexing files…" : "No matching files")
+        .when(Boolean(this.error) && !ghMode, (el) => el.child(div().p(12).text_size(12).text_color(t.ansi1).child(this.error)))
+        .when((!this.error || ghMode) && shown.length === 0, (el) => el.child(
+          div().p(14).text_size(12).text_color(t.dim).child(
+            ghMode
+              ? (!ghEntry?.name ? "No GitHub repository in this space" : this.ghLoading ? "Searching GitHub cache…" : "No matching issues or PRs")
+              : (this.loading ? "Indexing files…" : "No matching files"),
+          ),
         )))
       // Footer hint
       .child(h_flex().h(26).flex_none().px(12).gap(12).items_center().border_t(1).border_color(t.border).bg(t.chrome).text_size(10.5).text_color(t.dim)
         .child("↑↓ navigate")
         .child("Enter open")
-        .child(":line jump")
+        .child(ghMode ? "#insights · #123 · label:…" : ":line · # issues/PRs")
         .child("Esc close")
         .child(div().flex_1())
-        .when(!this.loading && this.allFiles.length > 0, (el) => el.child(`${this.allFiles.length} files`)));
+        .when(ghMode && Boolean(ghEntry?.name), (el) => el.child(`${ghEntry.totalIndexed ?? 0} cached`))
+        .when(!ghMode && !this.loading && this.allFiles.length > 0, (el) => el.child(`${this.allFiles.length} files`)));
   }
 }

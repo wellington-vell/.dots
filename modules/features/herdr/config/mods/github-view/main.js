@@ -7,7 +7,7 @@
 
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
-import { spaces, panes, exec, run, home, knownAgents, theme, settings, props, openOverlay, closeOverlay, shared, setShared } from "herdr";
+import { spaces, panes, exec, run, home, knownAgents, theme, settings, props, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
 import { parseRichBody, } from "./lib/rich/media.js";
 import { prewarmBlocks, estimateBlocksHeight } from "./lib/rich/markdown.js";
 import { highlightCode, getCachedHighlight } from "./lib/rich/highlight.js";
@@ -16,6 +16,7 @@ import Lightbox from "./lib/rich/lightbox.js";
 import { RichView } from "./lib/rich/view.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
 import { ghTabs, ghTabKey, openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
+import { ghCacheGet } from "./lib/gh-cache.js";
 import { InsightsView } from "./insights.js";
 
 const ghCompare = globalThis[Symbol.for("herdr.ghComparePick.v1")] ??= { pick: null };
@@ -1327,6 +1328,101 @@ export default class GhView extends RichView {
     const [owner, repo] = p.repoName.split("/");
     const isPr = p.kind === "pr";
     const gh = (args) => exec("gh", args, { cwd: p.repo || undefined, timeout: 30_000 });
+
+    // Stale-while-revalidate: paint immediately from local SQLite cache (~25ms)
+    // while live GitHub calls hydrate avatars, CI checks, reviews, and full timeline.
+    if (!this.issue && !checking()) {
+      cx.spawn(async (cxCache) => {
+        try {
+          const cached = await ghCacheGet(p.repoName, p.number, { cwd: p.repo || undefined });
+          if (this.seq !== seq || this.issue || !cached?.ok || !cached.found || !cached.item) return;
+          const it = cached.item;
+          const itemIsPr = isPr || it.kind === "pr";
+          const cIssue = {
+            number: it.number,
+            title: it.title || p.title || `#${it.number}`,
+            body: it.body || "",
+            body_html: "",
+            state: String(it.state || "OPEN").toLowerCase() === "open" ? "open" : "closed",
+            html_url: it.url || p.url || "",
+            created_at: it.createdAt || "",
+            updated_at: it.updatedAt || "",
+            closed_at: it.closedAt || null,
+            locked: Boolean(it.locked),
+            user: { login: it.author || "", avatar_url: "" },
+            labels: Array.isArray(it.labels) ? it.labels : [],
+            assignees: (it.assignees ?? []).map((login) => ({ login, avatar_url: "" })),
+            milestone: it.milestone ? { title: it.milestone } : null,
+            ...(itemIsPr ? { pull_request: { url: it.url || "" } } : {}),
+          };
+          const cPr = itemIsPr
+            ? {
+                state: String(it.state || "OPEN").toUpperCase(),
+                isDraft: Boolean(it.draft),
+                headRefName: it.branch || "",
+                baseRefName: it.base || "",
+                additions: Number(it.additions) || 0,
+                deletions: Number(it.deletions) || 0,
+                changedFiles: 0,
+                reviewDecision: it.reviewDecision || "",
+                statusCheckRollup: [],
+                files: [],
+                commits: [],
+                mergedAt: it.mergedAt || null,
+                mergedBy: null,
+              }
+            : null;
+          const cBody = parseRichBody(cIssue.body, "", p.repoName);
+          const cAuthor = cIssue.user.login;
+          const cTimeline = (cached.comments ?? []).map((cm, idx) => {
+            const au = cm.author || "unknown";
+            return {
+              id: `cache-c-${cm.id || idx}`,
+              dbId: cm.id || idx,
+              kind: "comment",
+              author: au,
+              avatarUrl: "",
+              isAuthor: au === cAuthor,
+              badge: au === cAuthor ? "Author" : "",
+              at: Date.parse(cm.createdAt || "") || 0,
+              rawBody: cm.body || "",
+              bodyHtml: "",
+              parsed: parseRichBody(cm.body || "", "", p.repoName),
+              reactions: null,
+              url: cIssue.html_url,
+            };
+          });
+          this.issue = cIssue;
+          if (cPr) {
+            this.pr = cPr;
+            this.prMeta = {
+              id: "",
+              mergeable: "UNKNOWN",
+              mergeStateStatus: "UNKNOWN",
+              merged: cPr.state === "MERGED",
+              mergedAt: cPr.mergedAt,
+              mergedBy: null,
+            };
+          }
+          if (cached.parent) this.parentIssue = cached.parent;
+          if (Array.isArray(cached.subIssues) && cached.subIssues.length) {
+            this.subIssues = cached.subIssues;
+          }
+          if (it.subTotal > 0 || (cached.subIssues?.length ?? 0) > 0) {
+            const tot = Math.max(Number(it.subTotal || 0), cached.subIssues?.length ?? 0);
+            const cmp = Number(it.subCompleted || 0);
+            this.subIssuesSummary = {
+              total: tot,
+              completed: cmp,
+              percentCompleted: tot > 0 ? Math.round((cmp / tot) * 100) : 0,
+            };
+          }
+          this.bodyParsed = cBody;
+          this.timeline = cTimeline;
+          cxCache.notify();
+        } catch {}
+      });
+    }
 
     cx.spawn(async (cx) => {
       try {
@@ -7218,7 +7314,7 @@ export default class GhView extends RichView {
             .when(Boolean(this.issue?.html_url || p.url), (el) => el.child(
               headerBtn("ghv-web", "Open in Browser", () => openUrl(this.issue?.html_url || p.url), ICON.external)
             ))
-            .child(headerBtn("ghv-reload", "↻", (cx2) => this.load(cx2)))))
+            .child(headerBtn("ghv-reload", this.loading && this.issue ? "↻ …" : "↻", (cx2) => this.load(cx2)))))
         // Row 2: GitHub Navigation Tabs + Repo + Diff stat
         .child(h_flex().w_full().px(18).gap(6).items_center().bg(gh.surface).border_t(1).border_color(gh.borderSubtle)
           .when(isPr && Boolean(this.pr), (el) => el
