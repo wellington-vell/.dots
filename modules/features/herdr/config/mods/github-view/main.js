@@ -1127,7 +1127,7 @@ export default class GhView extends RichView {
     this.mergeMethod = "merge";
     this.showMergeMenu = false;
     this.mergeConfirming = false;
-    this.mergeDeleteBranch = false;
+    this.mergeDeleteBranch = true;
     this.mergeAdminBypass = false;
     this.merging = false;
     this.reverting = false;
@@ -2633,7 +2633,7 @@ export default class GhView extends RichView {
       this.merging = false;
       this.mergeConfirming = false;
       this.mergeAdminBypass = false;
-      this.mergeDeleteBranch = false;
+      this.mergeDeleteBranch = true;
       const curNum = Number(this.p.number);
       const now = Date.now();
       cx.notify();
@@ -2833,7 +2833,7 @@ export default class GhView extends RichView {
       this.stackMergeStatus = "";
       this.mergeConfirming = false;
       this.mergeAdminBypass = false;
-      this.mergeDeleteBranch = false;
+      this.mergeDeleteBranch = true;
       cx.notify();
       const now = Date.now();
       setShared("hub.github.mutated", {
