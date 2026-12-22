@@ -13,6 +13,7 @@ import {
   nextCommand,
   openOverlay,
   props,
+  settings,
   shared,
   setShared,
   theme,
@@ -22,6 +23,8 @@ import {
 import Lightbox from "./lib/rich/lightbox.js";
 
 const MAX_VISIBLE = 4;
+const CARD_GAP = 8;
+const NAV_BTN_W = 22;
 const THUMB_H = 112;
 const THUMB_MIN_W = 108;
 const THUMB_MAX_W = 206;
@@ -77,6 +80,9 @@ export default class ImageStrip extends View {
     this.terminals = {};
     this.comparePick = null;
     this.hoveredPath = null;
+    this.scrollByTerm = new Map();
+    this.drag = null;
+    this._suppressClickUntil = 0;
     this._watch = null;
     this._closed = false;
 
@@ -118,10 +124,46 @@ export default class ImageStrip extends View {
 
   close() {
     this._closed = true;
+    this.drag = null;
     if (this._watch) {
       this._watch.cancel();
       this._watch = null;
     }
+  }
+
+  resolveScroll(termId, turnKey, maxScroll) {
+    if (maxScroll <= 1) {
+      this.scrollByTerm.set(termId, { turnKey, x: 0, pinnedEnd: true });
+      return 0;
+    }
+    const prev = this.scrollByTerm.get(termId);
+    if (!prev || prev.turnKey !== turnKey) {
+      this.scrollByTerm.set(termId, { turnKey, x: maxScroll, pinnedEnd: true });
+      return maxScroll;
+    }
+    const nextX = prev.pinnedEnd ? maxScroll : Math.max(0, Math.min(maxScroll, prev.x));
+    if (nextX !== prev.x) {
+      this.scrollByTerm.set(termId, { turnKey, x: nextX, pinnedEnd: prev.pinnedEnd });
+    }
+    return nextX;
+  }
+
+  setScroll(termId, turnKey, nextX, maxScroll, cx) {
+    const clamped = Math.max(0, Math.min(maxScroll, nextX));
+    const pinnedEnd = maxScroll <= 1 || clamped >= maxScroll - 2;
+    const prev = this.scrollByTerm.get(termId);
+    this.scrollByTerm.set(termId, { turnKey, x: clamped, pinnedEnd });
+    if (!prev || prev.turnKey !== turnKey || Math.abs(clamped - prev.x) >= 0.5) {
+      cx.notify();
+    }
+  }
+
+  endDrag(cx) {
+    if (!this.drag) return;
+    const moved = Boolean(this.drag.moved);
+    this.drag = null;
+    if (moved) this._suppressClickUntil = Date.now() + 180;
+    cx.notify();
   }
 
   async reload(cx) {
@@ -154,6 +196,8 @@ export default class ImageStrip extends View {
     const next = { ...dismissedMap(), [rec.termId]: Number(rec.updatedAt) || Date.now() };
     setShared("image-strip.dismissed", next);
     this.comparePick = null;
+    this.drag = null;
+    this.scrollByTerm.delete(rec.termId);
     cx.notify();
   }
 
@@ -217,31 +261,225 @@ export default class ImageStrip extends View {
     if (!rec) return div();
 
     const t = theme();
+    const zoom = Number(settings()?.zoom) || 1;
     const all = rec.items;
-    const visible = all.slice(-MAX_VISIBLE);
-    const hiddenCount = Math.max(0, all.length - visible.length);
     const hovered = all.find((x) => x.path === this.hoveredPath) || all[all.length - 1];
     const countLabel = all.length === 1 ? "1 image" : `${all.length} images`;
 
-    const cards = visible.map((item) => {
+    let cursor = 0;
+    const cards = all.map((item) => {
       const box = fitThumb(item.width, item.height);
-      return {
-        item,
-        boxW: box.boxW ?? box.w,
-        drawW: box.drawW ?? box.w,
-        drawH: box.drawH ?? box.h,
-      };
+      const boxW = box.boxW ?? box.w;
+      const drawW = box.drawW ?? box.w;
+      const drawH = box.drawH ?? box.h;
+      const cardW = boxW + 10;
+      const left = cursor;
+      const right = left + cardW;
+      cursor = right + CARD_GAP;
+      return { item, boxW, drawW, drawH, cardW, left, right };
     });
-    const rowW = cards.reduce((sum, c) => sum + c.boxW + 10, 0)
-      + Math.max(0, cards.length - 1) * 8
-      + (hiddenCount > 0 ? 44 : 0);
+
+    const contentW = cards.length ? cards[cards.length - 1].right : 0;
+    const tail = cards.slice(-MAX_VISIBLE);
+    const tailW = tail.reduce((sum, c) => sum + c.cardW, 0)
+      + Math.max(0, tail.length - 1) * CARD_GAP;
+    const viewportW = cards.length > MAX_VISIBLE ? Math.min(contentW, tailW) : contentW;
+    const maxScroll = Math.max(0, contentW - viewportW);
+    const canScroll = maxScroll > 1;
+    const scrollX = this.resolveScroll(rec.termId, rec.turnKey, maxScroll);
+    const canLeft = canScroll && scrollX > 1;
+    const canRight = canScroll && scrollX < maxScroll - 1;
+
+    const navGap = 6;
+    const rowW = canScroll ? viewportW + (NAV_BTN_W + navGap) * 2 : viewportW;
     const headerPathMaxW = Math.max(88, rowW - (all.length >= 2 ? 148 : 88));
+
+    const trackW = viewportW;
+    const thumbW = canScroll
+      ? Math.max(32, Math.min(trackW, Math.round(trackW * (viewportW / Math.max(1, contentW)))))
+      : trackW;
+    const thumbMaxLeft = Math.max(1, trackW - thumbW);
+    const thumbLeft = maxScroll > 0 ? Math.round((scrollX / maxScroll) * thumbMaxLeft) : 0;
+
+    const isDragging = Boolean(this.drag && this.drag.termId === rec.termId);
+    const isActiveDrag = Boolean(isDragging && (this.drag.mode === "track" || this.drag.moved));
+
+    const applyTrackLocalX = (localX, cx2) => {
+      const pos = Math.max(0, Math.min(thumbMaxLeft, localX - thumbW / 2));
+      this.setScroll(rec.termId, rec.turnKey, (pos / thumbMaxLeft) * maxScroll, maxScroll, cx2);
+    };
+
+    const stepLeft = (shift, cx2) => {
+      if (!canLeft) return;
+      if (shift) {
+        this.setScroll(rec.termId, rec.turnKey, 0, maxScroll, cx2);
+        return;
+      }
+      let target = 0;
+      for (let i = cards.length - 1; i >= 0; i--) {
+        if (cards[i].left < scrollX - 2) {
+          target = cards[i].left;
+          break;
+        }
+      }
+      this.setScroll(rec.termId, rec.turnKey, target, maxScroll, cx2);
+    };
+
+    const stepRight = (shift, cx2) => {
+      if (!canRight) return;
+      if (shift) {
+        this.setScroll(rec.termId, rec.turnKey, maxScroll, maxScroll, cx2);
+        return;
+      }
+      let target = maxScroll;
+      const viewRight = scrollX + viewportW;
+      for (let i = 0; i < cards.length; i++) {
+        if (cards[i].right > viewRight + 2) {
+          target = cards[i].right - viewportW;
+          break;
+        }
+      }
+      this.setScroll(rec.termId, rec.turnKey, target, maxScroll, cx2);
+    };
+
+    const navBtn = (id, label, enabled, tip, onStep) =>
+      div()
+        .id(id)
+        .w(NAV_BTN_W)
+        .h(THUMB_H + 24)
+        .flex_none()
+        .rounded(6)
+        .border_1()
+        .border_color(t.border)
+        .bg(t.background)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(14)
+        .font_semibold()
+        .text_color(enabled ? t.foreground : t.dim)
+        .when(enabled, (el) =>
+          el
+            .cursor_pointer()
+            .hover((s) => s.border_color(t.accent).bg(t.hover).text_color(t.accent))
+            .tooltip(tip)
+            .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+            .on_click((e, cx2) => onStep(Boolean(e?.modifiers?.shift), cx2)),
+        )
+        .when(!enabled, (el) => el.opacity(0.35))
+        .child(label);
+
+    const cardEls = cards.map(({ item, boxW, drawW, drawH, cardW }, idx) => {
+      const picked = this.comparePick?.path === item.path;
+      const dims = item.width && item.height ? `${item.width}×${item.height}` : "";
+      return v_flex()
+        .id(`image-strip-card-${idx}`)
+        .w(cardW)
+        .flex_none()
+        .p(4)
+        .gap(4)
+        .rounded(7)
+        .bg(t.background)
+        .border_1()
+        .border_color(picked ? t.accent : t.border)
+        .hover((s) => s.border_color(t.accent))
+        .cursor_pointer()
+        .tooltip(
+          `${shortPath(item.path)}${dims ? ` (${dims})` : ""}\nClick: Lightbox · Alt+Click: Compare${canScroll ? " · Scroll/Drag: Browse" : ""}`,
+        )
+        .on_hover((isOver, cx2) => {
+          const next = isOver ? item.path : (this.hoveredPath === item.path ? null : this.hoveredPath);
+          if (next !== this.hoveredPath) {
+            this.hoveredPath = next;
+            cx2.notify();
+          }
+        })
+        .on_click((e, cx2) => {
+          if (Date.now() < this._suppressClickUntil) return;
+          const alt = Boolean(e?.modifiers?.alt);
+          this.handleThumbClick(item, all, alt, cx2);
+        })
+        .child(
+          div()
+            .w(boxW)
+            .h(THUMB_H)
+            .rounded(5)
+            .overflow_hidden()
+            .bg("#0b0e14")
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(image(item.relPath).w(drawW).h(drawH).flex_none()),
+        )
+        .child(
+          h_flex()
+            .w_full()
+            .gap(4)
+            .items_center()
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(10.5)
+                .text_color(picked ? t.accent : t.foreground)
+                .child(item.name || "image"),
+            )
+            .when(Boolean(dims), (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .text_size(9.5)
+                  .text_color(t.dim)
+                  .child(dims),
+              ),
+            ),
+        );
+    });
+
+    const trackRow = h_flex()
+      .w(contentW)
+      .flex_none()
+      .gap(CARD_GAP)
+      .items_end()
+      .when(canScroll, (el) => el.ml(-Math.round(scrollX)))
+      .children(cardEls);
 
     return v_flex()
       .id("image-strip-root")
       .gap(6)
       .px(8)
       .py(6)
+      .when(canScroll, (el) =>
+        el
+          .on_scroll_wheel((ev, cx2) => {
+            cx2.stop_propagation();
+            const dxRaw = ev.delta_lines?.x ? ev.delta_lines.x * 56 : (ev.delta?.x ?? 0);
+            const dyRaw = ev.delta_lines?.y ? ev.delta_lines.y * 56 : (ev.delta?.y ?? 0);
+            const delta = Math.abs(dxRaw) >= Math.abs(dyRaw) ? dxRaw : dyRaw;
+            if (Math.abs(delta) < 0.25) return;
+            this.setScroll(rec.termId, rec.turnKey, scrollX - delta, maxScroll, cx2);
+          })
+          .on_window_mouse_move((ev, cx2) => {
+            if (!this.drag || this.drag.termId !== rec.termId) return;
+            if (ev.pressed_button !== "left") {
+              this.endDrag(cx2);
+              return;
+            }
+            const ptrX = (ev.position?.x ?? 0) / zoom;
+            if (this.drag.mode === "content") {
+              const dx = ptrX - this.drag.startX;
+              if (!this.drag.moved && Math.abs(dx) < 5) return;
+              if (!this.drag.moved) this.drag.moved = true;
+              this.setScroll(rec.termId, rec.turnKey, this.drag.startScroll - dx, maxScroll, cx2);
+            } else if (this.drag.mode === "track") {
+              applyTrackLocalX(ptrX - this.drag.trackOriginX, cx2);
+            }
+          })
+          .on_window_mouse_up("left", (_ev, cx2) => {
+            if (this.drag?.termId === rec.termId) this.endDrag(cx2);
+          }),
+      )
       // Header bar: count + path + compare + dismiss
       .child(
         h_flex()
@@ -314,99 +552,95 @@ export default class ImageStrip extends View {
               .child("×"),
           ),
       )
-      // Side-by-side rounded thumbnail gallery
+      // Side-by-side rounded thumbnail gallery (horizontally scrollable when > MAX_VISIBLE)
       .child(
         h_flex()
-          .gap(8)
+          .gap(navGap)
           .items_end()
-          .when(hiddenCount > 0, (el) =>
+          .when(canScroll, (el) =>
             el.child(
-              div()
-                .id("image-strip-more")
-                .h(THUMB_H + 24)
-                .px(8)
-                .rounded(7)
-                .border_1()
-                .border_color(t.border)
-                .bg(t.background)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(11)
-                .font_semibold()
-                .text_color(t.dim)
-                .hover((s) => s.border_color(t.accent).text_color(t.foreground))
-                .tooltip(`Browse all ${all.length} images in Lightbox`)
-                .on_click(() => this.openLightbox([all[0]], all))
-                .child(`+${hiddenCount}`),
+              navBtn("image-strip-prev", "‹", canLeft, "Previous image (Shift+Click: first)", stepLeft),
             ),
           )
-          .children(
-            cards.map(({ item, boxW, drawW, drawH }, idx) => {
-              const picked = this.comparePick?.path === item.path;
-              const dims = item.width && item.height ? `${item.width}×${item.height}` : "";
-              return v_flex()
-                .id(`image-strip-card-${idx}`)
-                .w(boxW + 10)
-                .p(4)
-                .gap(4)
-                .rounded(7)
-                .bg(t.background)
-                .border_1()
-                .border_color(picked ? t.accent : t.border)
-                .hover((s) => s.border_color(t.accent))
-                .cursor_pointer()
-                .tooltip(`${shortPath(item.path)}${dims ? ` (${dims})` : ""}\nClick: Lightbox · Alt+Click: Compare`)
-                .on_hover((isOver, cx2) => {
-                  const next = isOver ? item.path : (this.hoveredPath === item.path ? null : this.hoveredPath);
-                  if (next !== this.hoveredPath) {
-                    this.hoveredPath = next;
-                    cx2.notify();
-                  }
-                })
-                .on_click((e, cx2) => {
-                  const alt = Boolean(e?.modifiers?.alt);
-                  this.handleThumbClick(item, all, alt, cx2);
-                })
+          .child(
+            div()
+              .id("image-strip-vp")
+              .w(viewportW)
+              .flex_none()
+              .relative()
+              .overflow_hidden()
+              .when(isActiveDrag, (el) => el.cursor_grabbing())
+              .when(canScroll, (el) =>
+                el.on_mouse_down("left", (ev, cx2) => {
+                  cx2.stop_propagation();
+                  this.drag = {
+                    mode: "content",
+                    termId: rec.termId,
+                    turnKey: rec.turnKey,
+                    moved: false,
+                    startX: (ev.position?.x ?? 0) / zoom,
+                    startScroll: scrollX,
+                  };
+                }),
+              )
+              .child(trackRow)
+              .when(isActiveDrag, (el) =>
+                el.child(
+                  div()
+                    .id("image-strip-drag-shield")
+                    .absolute()
+                    .inset_0()
+                    .cursor_grabbing()
+                    .on_click((_e, cx2) => cx2.stop_propagation()),
+                ),
+              ),
+          )
+          .when(canScroll, (el) =>
+            el.child(
+              navBtn("image-strip-next", "›", canRight, "Next image (Shift+Click: latest)", stepRight),
+            ),
+          ),
+      )
+      // Slim horizontal scrollbar track (click or drag to scrub)
+      .when(canScroll, (el) =>
+        el.child(
+          div()
+            .id("image-strip-track")
+            .w(trackW)
+            .ml(NAV_BTN_W + navGap)
+            .h(10)
+            .py(3)
+            .cursor_pointer()
+            .on_mouse_down("left", (ev, cx2) => {
+              cx2.stop_propagation();
+              const posX = (ev.position?.x ?? 0) / zoom;
+              const localX = ev.local_position ? ev.local_position.x / zoom : 0;
+              this.drag = {
+                mode: "track",
+                termId: rec.termId,
+                turnKey: rec.turnKey,
+                moved: true,
+                trackOriginX: posX - localX,
+              };
+              applyTrackLocalX(localX, cx2);
+            })
+            .child(
+              div()
+                .w_full()
+                .h(4)
+                .rounded(2)
+                .bg(t.border + "66")
                 .child(
                   div()
-                    .w(boxW)
-                    .h(THUMB_H)
-                    .rounded(5)
-                    .overflow_hidden()
-                    .bg("#0b0e14")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(image(item.relPath).w(drawW).h(drawH).flex_none()),
-                )
-                .child(
-                  h_flex()
-                    .w_full()
-                    .gap(4)
-                    .items_center()
-                    .child(
-                      div()
-                        .flex_1()
-                        .min_w(0)
-                        .truncate()
-                        .text_size(10.5)
-                        .text_color(picked ? t.accent : t.foreground)
-                        .child(item.name || "image"),
-                    )
-                    .when(Boolean(dims), (el) =>
-                      el.child(
-                        div()
-                          .flex_none()
-                          .text_size(9.5)
-                          .text_color(t.dim)
-                          .child(dims),
-                      ),
-                    ),
-                );
-            }),
-          ),
+                    .h(4)
+                    .w(thumbW)
+                    .ml(thumbLeft)
+                    .rounded(2)
+                    .bg(isDragging && this.drag?.mode === "track" ? t.accent : t.dim + "aa")
+                    .hover((s) => s.bg(t.accent)),
+                ),
+            ),
+        ),
       );
   }
 }

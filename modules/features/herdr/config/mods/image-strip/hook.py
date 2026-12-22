@@ -25,8 +25,8 @@ NATIVE_EXTS = {"png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"}
 CONVERT_EXTS = {"avif", "heic", "heif", "tif", "tiff", "tga", "jxl"}
 ALL_EXTS = NATIVE_EXTS | CONVERT_EXTS
 MAX_BYTES = 50 * 1024 * 1024
-MAX_PER_TERMINAL = 8
-MAX_THUMBS = 64
+MAX_PER_TERMINAL = 24
+MAX_THUMBS = 96
 
 
 def parse_dimensions(data: bytes, ext: str) -> tuple[int, int]:

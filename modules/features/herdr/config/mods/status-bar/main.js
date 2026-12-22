@@ -8,6 +8,7 @@ import { WINDOW, sample } from "./system.js";
 import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
 import { spaceCwd } from "./lib/workspace.js";
 import { ghCacheSync, ghCacheBackfill, ghCacheUpsert } from "./lib/gh-cache.js";
+import { runSmoothTerminalJump } from "./lib/terminal-jump.js";
 
 // Linear goes through the linear CLI (`linear api`), fetching all open issues across all teams.
 const LINEAR_TIMEOUT = 30_000;
@@ -65,6 +66,7 @@ export default class CcStatus extends View {
     this.prefix = null;
     this.prefixWatchRunning = false;
     this.prefixHandle = cx.focus_handle();
+    this.jumpGen = 0;
     this.handled = {
       request: shared("hub.linear.request") ?? 0,
       githubRequest: shared("hub.github.request") ?? 0,
@@ -111,6 +113,13 @@ export default class CcStatus extends View {
           });
         }
         if (c === "settings") openOverlay({ mod: "settings-dialog", kind: "dialog", width: 640, height: 0.78 });
+        if (c === "scroll-jump") {
+          const job = shared("terminal-search.jump");
+          if (job?.terminalId) {
+            this.jumpGen += 1;
+            cx.spawn((cx2) => runSmoothTerminalJump(job, cx2, () => this.jumpGen));
+          }
+        }
         if (c === "prefix-space" || c === "prefix-b") {
           const key = c === "prefix-space" ? "ctrl-space" : "ctrl-b";
           if (this.prefix) {

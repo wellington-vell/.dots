@@ -5,7 +5,8 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { focused, panes, agents, exec, hc, run, theme, settings, props, closeOverlay, checking } from "herdr";
+import { focused, panes, agents, exec, hc, run, theme, settings, props, setShared, closeOverlay, checking } from "herdr";
+import { buildJumpPayload } from "./lib/terminal-jump.js";
 
 const MAX_RESULTS = 200;
 
@@ -300,6 +301,8 @@ export default class TerminalSearch extends View {
     this.useRegex = false;
     this.selected = 0;
     this.copied = false;
+    this._jumping = false;
+    this._lastRowClick = null;
     this.listScroll = ScrollHandle.new();
     this.previewScroll = ScrollHandle.new();
 
@@ -308,8 +311,9 @@ export default class TerminalSearch extends View {
       this.selected = 0;
       cx.notify();
     });
-    this.input.on("submit", (_e, cx) => {
-      this.step(1, cx);
+    this.input.on("submit", (e, cx) => {
+      if (e?.modifiers?.shift) this.step(1, cx);
+      else this.jumpToSelected(cx);
     });
 
     if (checking()) {
@@ -323,6 +327,7 @@ export default class TerminalSearch extends View {
     const activePane = (f?.pane ? allPanes.find((p) => p.pane === f.pane) : null)
       ?? allPanes.find((p) => p.focused && p.terminal)
       ?? null;
+    this.paneId = activePane?.pane ?? f?.pane ?? null;
     this.terminalId = f?.terminal || activePane?.terminal || null;
     const cwd = activePane?.cwd || f?.cwd || "";
     const agent = this.terminalId ? agents().find((a) => a.address === this.terminalId) : null;
@@ -443,6 +448,27 @@ export default class TerminalSearch extends View {
     cx.notify();
   }
 
+  jumpToSelected() {
+    if (this._jumping || this.loading) return;
+    const { matches } = this.computeMatches();
+    if (!matches.length) return;
+    const idx = Math.max(0, Math.min(matches.length - 1, this.selected));
+    const current = matches[idx];
+    if (!current || !this.terminalId) return;
+    this._jumping = true;
+    const payload = buildJumpPayload({
+      terminalId: this.terminalId,
+      paneId: this.paneId,
+      source: this.source,
+      entries: this.entries,
+      current,
+      query: this.input.value().trim(),
+    });
+    setShared("terminal-search.jump", payload);
+    this.dismiss();
+    run("status-bar.scroll-jump");
+  }
+
   render(cx) {
     const t = theme();
     const mono = settings().font_family ?? "JetBrains Mono";
@@ -522,9 +548,14 @@ export default class TerminalSearch extends View {
           this.step(-1, cx2);
           return;
         }
+        if (k === "enter" && !shift) {
+          cx2.stop_propagation();
+          this.jumpToSelected();
+          return;
+        }
         if (k === "enter" && shift) {
           cx2.stop_propagation();
-          this.step(-1, cx2);
+          this.step(1, cx2);
           return;
         }
         if (alt && k === "t" && isAgentSource) {
@@ -664,7 +695,14 @@ export default class TerminalSearch extends View {
               .when(on, (el) => el.bg(t.selected))
               .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
               .on_click((_ev, cx2) => {
+                const now = Date.now();
+                const isDbl = this._lastRowClick && this._lastRowClick.idx === idx && now - this._lastRowClick.at < 400;
+                this._lastRowClick = { idx, at: now };
                 this.selected = idx;
+                if (isDbl) {
+                  this.jumpToSelected();
+                  return;
+                }
                 cx2.notify();
               })
               .child(
@@ -751,6 +789,27 @@ export default class TerminalSearch extends View {
               .child(div().flex_1())
               .child(
                 div()
+                  .id("ts-jump")
+                  .flex_none()
+                  .h(21)
+                  .px(8)
+                  .rounded(4)
+                  .flex()
+                  .items_center()
+                  .cursor_pointer()
+                  .bg(t.accent + "28")
+                  .border_1()
+                  .border_color(t.accent + "66")
+                  .text_size(11)
+                  .font_semibold()
+                  .text_color(t.accent)
+                  .hover((s) => s.bg(t.accent + "40"))
+                  .tooltip("Jump and smooth-scroll chat to this message (Enter)")
+                  .on_click(() => this.jumpToSelected())
+                  .child("Jump ↵"),
+              )
+              .child(
+                div()
                   .id("ts-copy")
                   .flex_none()
                   .h(21)
@@ -804,7 +863,8 @@ export default class TerminalSearch extends View {
           .border_color(t.border)
           .text_size(11)
           .text_color(t.dim)
-          .child("↑/↓ or Enter: navigate")
+          .child("Enter: jump to chat")
+          .child("↑/↓: navigate")
           .child("Alt+C: case")
           .child("Alt+R: regex")
           .when(isAgentSource, (el) => el.child("Alt+T: tools"))
