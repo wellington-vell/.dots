@@ -173,6 +173,8 @@ export default class Usage extends View {
     const shown = AGENTS.filter((a) => usageCfg[a.key] !== false && (visibleWindows(a.key, data[a.key]).length || data[a.key]?.error));
     const sysLevel = (hot, warm) => (hot ? t.blocked : warm ? t.working : t.muted);
     const cpuColor = sys ? sysLevel(sys.cpu >= 90, sys.cpu >= 70) : t.muted;
+    const hasGpu = Boolean(sys && sys.gpu != null);
+    const gpuColor = hasGpu ? sysLevel(sys.gpu >= 90, sys.gpu >= 70) : t.muted;
     const ramColor = sys ? sysLevel(sys.pressure >= 4, sys.pressure >= 2) : t.muted;
     const hasDisk = Boolean(sys && sys.disk != null);
     const hasTemp = Boolean(sys && sys.cpuTemp != null);
@@ -180,6 +182,9 @@ export default class Usage extends View {
     const tempColor = hasTemp ? sysLevel(sys.cpuTemp >= 90, sys.cpuTemp >= 80) : t.muted;
     const cpuTip = sys
       ? `CPU ${sys.cpu}%${hasTemp ? ` · ${sys.cpuTemp}°C` : ""} · All cores, averaged over the last ${sys.window ?? 4} seconds`
+      : "";
+    const gpuTip = hasGpu
+      ? `GPU ${sys.gpu}%${sys.gpuName ? ` · ${sys.gpuName}` : ""}${sys.vramTotalGb != null ? ` · VRAM ${sys.vramUsedGb.toFixed(1)} of ${sys.vramTotalGb.toFixed(1)} GB (${sys.vramPct}%)` : ""}${sys.gpuTemp != null ? ` · ${sys.gpuTemp}°C` : ""}`
       : "";
     const tempTip = hasTemp ? `CPU temperature ${sys.cpuTemp}°C · package sensor` : "";
     const ramTip = sys
@@ -225,7 +230,7 @@ export default class Usage extends View {
 
     // Resize the layout slot: expand immediately (so inner drawer glides up inside the slot),
     // and shrink after the collapse animation finishes so the drawer glides smoothly down first.
-    const sysRailCount = sys ? 2 + (hasDisk ? 1 : 0) + (hasTemp ? 1 : 0) : 0;
+    const sysRailCount = sys ? 2 + (hasGpu ? 1 : 0) + (hasDisk ? 1 : 0) + (hasTemp ? 1 : 0) : 0;
     const totalRailItems = sysRailCount + shown.length;
     const railSepH = sys && shown.length ? 5 : 0;
     const railHeight = totalRailItems
@@ -268,6 +273,7 @@ export default class Usage extends View {
         .border_t(1).border_color(t.border).py(RAIL_PAD / 2).gap(RAIL_GAP).items_center().justify_center()
         .when(Boolean(sys), (el) => el
           .child(railSysCell("cpu", "mods/usage-meter/cpu.svg", `${sys.cpu}%`, cpuColor, cpuTip))
+          .when(hasGpu, (e) => e.child(railSysCell("gpu", "mods/usage-meter/gpu.svg", `${sys.gpu}%`, gpuColor, gpuTip)))
           .child(railSysCell("ram", "mods/usage-meter/ram.svg", `${sys.ram}%`, ramColor, ramTip))
           .when(hasDisk, (e) => e.child(railSysCell("disk", "mods/usage-meter/disk.svg", `${sys.disk}%`, diskColor, diskTip)))
           .when(hasTemp, (e) => e.child(railSysCell("temp", "mods/usage-meter/temp.svg", `${sys.cpuTemp}°`, tempColor, tempTip))))
@@ -326,22 +332,26 @@ export default class Usage extends View {
     // Pin drawer to the bottom of the layout slot so border_t glides smoothly up/down on open/close.
     return v_flex().id("usage-meter").size_full().justify_end().overflow_hidden().bg(t.chrome)
       .when(Boolean(sys), (el) => el.child(
-        h_flex().id("sys-meters").w_full().h(SYS_H).flex_none().px(14).gap(14).items_center()
+        h_flex().id("sys-meters").w_full().h(SYS_H).flex_none().px(10).gap(6).items_center().justify_between()
           .border_t(1).border_color(t.border).bg(t.chrome)
-          .child(h_flex().id("sys-cpu").gap(6).items_center().tooltip(cpuTip)
-            .child(image("mods/usage-meter/cpu.svg").size(15).flex_none())
-            .child(div().text_size(11.5).font_medium().text_color(cpuColor).child(`${sys.cpu}%`)))
-          .child(h_flex().id("sys-ram").gap(6).items_center().tooltip(ramTip)
-            .child(image("mods/usage-meter/ram.svg").size(15).flex_none())
-            .child(div().text_size(11.5).font_medium().text_color(ramColor).child(`${sys.ram}%`)))
+          .child(h_flex().id("sys-cpu").gap(4).items_center().tooltip(cpuTip)
+            .child(image("mods/usage-meter/cpu.svg").size(14).flex_none())
+            .child(div().text_size(11).font_medium().text_color(cpuColor).child(`${sys.cpu}%`)))
+          .when(hasGpu, (e) => e.child(
+            h_flex().id("sys-gpu").gap(4).items_center().tooltip(gpuTip)
+              .child(image("mods/usage-meter/gpu.svg").size(14).flex_none())
+              .child(div().text_size(11).font_medium().text_color(gpuColor).child(`${sys.gpu}%`))))
+          .child(h_flex().id("sys-ram").gap(4).items_center().tooltip(ramTip)
+            .child(image("mods/usage-meter/ram.svg").size(14).flex_none())
+            .child(div().text_size(11).font_medium().text_color(ramColor).child(`${sys.ram}%`)))
           .when(hasDisk, (e) => e.child(
-            h_flex().id("sys-disk").gap(6).items_center().tooltip(diskTip)
-              .child(image("mods/usage-meter/disk.svg").size(15).flex_none())
-              .child(div().text_size(11.5).font_medium().text_color(diskColor).child(`${sys.disk}%`))))
+            h_flex().id("sys-disk").gap(4).items_center().tooltip(diskTip)
+              .child(image("mods/usage-meter/disk.svg").size(14).flex_none())
+              .child(div().text_size(11).font_medium().text_color(diskColor).child(`${sys.disk}%`))))
           .when(hasTemp, (e) => e.child(
-            h_flex().id("sys-temp").gap(6).items_center().tooltip(tempTip)
-              .child(image("mods/usage-meter/temp.svg").size(15).flex_none())
-              .child(div().text_size(11.5).font_medium().text_color(tempColor).child(`${sys.cpuTemp}°C`))))
+            h_flex().id("sys-temp").gap(4).items_center().tooltip(tempTip)
+              .child(image("mods/usage-meter/temp.svg").size(14).flex_none())
+              .child(div().text_size(11).font_medium().text_color(tempColor).child(`${sys.cpuTemp}°C`))))
       ))
       .child(
         v_flex().w_full().border_t(1).border_color(t.border).bg(t.chrome)

@@ -1,4 +1,4 @@
-// This computer's CPU, temperature, memory, and root disk usage (Linux): nothing kept running.
+// This computer's CPU, GPU, temperature, memory, and root disk usage (Linux): nothing kept running.
 
 import { exec } from "herdr";
 
@@ -7,6 +7,9 @@ export const WINDOW = 4;
 // Disk changes slowly; avoid spawning df on every 5s sample.
 const DISK_EVERY = 60_000;
 let diskCache = { at: 0, disk: null, usedGb: 0, totalGb: 0 };
+// Cache GPU probe misses so hosts without nvidia-smi/sysfs don't shell out every 5s.
+const GPU_RETRY_MISS = 60_000;
+let gpuMissAt = 0;
 
 async function readDisk() {
   if (Date.now() - diskCache.at < DISK_EVERY) return diskCache;
@@ -23,6 +26,72 @@ async function readDisk() {
   }
   diskCache = next;
   return diskCache;
+}
+
+const GPU_SYSFS_SCRIPT = `
+for card in /sys/class/drm/card*/device; do
+  [ -r "$card/gpu_busy_percent" ] || continue
+  busy=$(cat "$card/gpu_busy_percent" 2>/dev/null || echo "")
+  [ -n "$busy" ] || continue
+  vused=$(cat "$card/mem_info_vram_used" 2>/dev/null || echo 0)
+  vtot=$(cat "$card/mem_info_vram_total" 2>/dev/null || echo 0)
+  gtemp=0
+  for h in "$card"/hwmon/hwmon*; do
+    [ -r "$h/temp1_input" ] && { gtemp=$(cat "$h/temp1_input" 2>/dev/null || echo 0); break; }
+  done
+  printf '%s %s %s %s\\n' "$busy" "$vused" "$vtot" "$gtemp"
+  exit 0
+done
+exit 1
+`;
+
+async function readGpu() {
+  if (gpuMissAt && Date.now() - gpuMissAt < GPU_RETRY_MISS) return null;
+  const nv = await exec(
+    "nvidia-smi",
+    ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
+    { timeout: 3_000 },
+  ).catch(() => null);
+  if (nv?.code === 0 && nv.stdout.trim()) {
+    const line = nv.stdout.trim().split("\n")[0];
+    const parts = line.split(",").map((s) => s.trim());
+    const util = Number(parts[1]);
+    if (Number.isFinite(util)) {
+      const usedMb = Number(parts[2]) || 0;
+      const totalMb = Number(parts[3]) || 0;
+      const temp = Number(parts[4]);
+      gpuMissAt = 0;
+      return {
+        gpu: Math.max(0, Math.min(100, Math.round(util))),
+        gpuName: parts[0] || "GPU",
+        gpuTemp: Number.isFinite(temp) && temp > 0 ? Math.round(temp) : null,
+        vramUsedGb: totalMb > 0 ? usedMb / 1024 : null,
+        vramTotalGb: totalMb > 0 ? totalMb / 1024 : null,
+        vramPct: totalMb > 0 ? Math.max(0, Math.min(100, Math.round((usedMb / totalMb) * 100))) : null,
+      };
+    }
+  }
+  const sysfs = await exec("sh", ["-c", GPU_SYSFS_SCRIPT], { timeout: 2_000 }).catch(() => null);
+  if (sysfs?.code === 0 && sysfs.stdout.trim()) {
+    const [busyRaw, vUsedRaw, vTotRaw, gTempRaw] = sysfs.stdout.trim().split(/\s+/);
+    const util = Number(busyRaw);
+    if (Number.isFinite(util)) {
+      const vUsed = Number(vUsedRaw) || 0;
+      const vTot = Number(vTotRaw) || 0;
+      const gTempMilli = Number(gTempRaw) || 0;
+      gpuMissAt = 0;
+      return {
+        gpu: Math.max(0, Math.min(100, Math.round(util))),
+        gpuName: "GPU",
+        gpuTemp: gTempMilli > 0 ? Math.round(gTempMilli / 1000) : null,
+        vramUsedGb: vTot > 0 ? vUsed / (1024 ** 3) : null,
+        vramTotalGb: vTot > 0 ? vTot / (1024 ** 3) : null,
+        vramPct: vTot > 0 ? Math.max(0, Math.min(100, Math.round((vUsed / vTot) * 100))) : null,
+      };
+    }
+  }
+  gpuMissAt = Date.now();
+  return null;
 }
 
 const SCRIPT = `
@@ -82,6 +151,7 @@ printf '%s %s %s %s %s %s\\n' "$dt" "$di" "$mem_total" "$mem_avail" "$psi" "$cpu
 
 export async function sample() {
   const diskPromise = readDisk();
+  const gpuPromise = readGpu();
   const r = await exec("sh", ["-c", SCRIPT, "sh", String(WINDOW)], { timeout: (WINDOW + 5) * 1000 });
   if (r.code !== 0) throw new Error("proc sampling failed");
   const [dt, di, memTotalKb, memAvailKb, psiRaw, cpuTempRaw] = r.stdout.trim().split(/\s+/);
@@ -95,10 +165,16 @@ export async function sample() {
   const psi = Number(psiRaw) || 0;
   // Map PSI some avg10 / usage onto 1 (normal), 2 (high), 4 (critical) to match the status bar thresholds.
   const pressure = psi >= 25 || ram >= 90 ? 4 : psi >= 5 || ram >= 75 ? 2 : 1;
-  const disk = await diskPromise;
+  const [disk, gpuInfo] = await Promise.all([diskPromise, gpuPromise]);
   return {
     cpu,
     cpuTemp,
+    gpu: gpuInfo?.gpu ?? null,
+    gpuName: gpuInfo?.gpuName ?? null,
+    gpuTemp: gpuInfo?.gpuTemp ?? null,
+    vramUsedGb: gpuInfo?.vramUsedGb ?? null,
+    vramTotalGb: gpuInfo?.vramTotalGb ?? null,
+    vramPct: gpuInfo?.vramPct ?? null,
     ram,
     disk: disk.disk,
     usedGb: usedKb / (1024 * 1024),
