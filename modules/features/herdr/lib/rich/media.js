@@ -157,6 +157,11 @@ function extractInlineMedia(text, htmlMap, refDefs = null, repoName = "") {
   const items = [];
   let cleaned = String(text || "");
 
+  const addImage = (url, alt, written) => {
+    const { resolvedUrl, hint } = lookupResolved(url, htmlMap);
+    items.push({ url, resolvedUrl, alt, hint: hint === "unknown" ? "image" : hint, themeOnly: detectThemeHint(written) });
+  };
+
   // 1. HTML <picture>...</picture>
   cleaned = cleaned.replace(/<picture\b[^>]*>[\s\S]*?<\/picture>/gi, (tag) => {
     const pic = parsePictureTag(tag, htmlMap, repoName);
@@ -168,14 +173,7 @@ function extractInlineMedia(text, htmlMap, refDefs = null, repoName = "") {
   // 2. Linked markdown image: [![alt](imgUrl)](linkUrl)
   cleaned = cleaned.replace(/\[!\[([^\]]*)\]\(([^\s)]+)(?:\s+"[^"]*")?\)\]\(([^\s)]+)\)/g, (_m, alt, imgUrl) => {
     const url = normalizeGitHubMediaUrl(imgUrl, repoName);
-    const res = lookupResolved(url, htmlMap);
-    items.push({
-      url,
-      resolvedUrl: res.resolvedUrl,
-      alt: alt.trim(),
-      hint: res.hint === "unknown" ? "image" : res.hint,
-      themeOnly: detectThemeHint(imgUrl),
-    });
+    addImage(url, alt.trim(), imgUrl);
     return "";
   });
 
@@ -183,14 +181,7 @@ function extractInlineMedia(text, htmlMap, refDefs = null, repoName = "") {
   cleaned = cleaned.replace(/!\[([^\]]*)\]\(([^\s)]+)(?:\s+"[^"]*")?\)/g, (_m, alt, imgUrl) => {
     const url = normalizeGitHubMediaUrl(imgUrl, repoName);
     if (!/^https?:\/\//i.test(url)) return _m;
-    const res = lookupResolved(url, htmlMap);
-    items.push({
-      url,
-      resolvedUrl: res.resolvedUrl,
-      alt: alt.trim(),
-      hint: res.hint === "unknown" ? "image" : res.hint,
-      themeOnly: detectThemeHint(imgUrl),
-    });
+    addImage(url, alt.trim(), imgUrl);
     return "";
   });
 
@@ -202,14 +193,7 @@ function extractInlineMedia(text, htmlMap, refDefs = null, repoName = "") {
       if (!def?.url) return full;
       const url = normalizeGitHubMediaUrl(def.url, repoName);
       if (!/^https?:\/\//i.test(url)) return full;
-      const res = lookupResolved(url, htmlMap);
-      items.push({
-        url,
-        resolvedUrl: res.resolvedUrl,
-        alt: alt.trim(),
-        hint: res.hint === "unknown" ? "image" : res.hint,
-        themeOnly: detectThemeHint(def.url),
-      });
+      addImage(url, alt.trim(), def.url);
       return "";
     });
   }
@@ -228,14 +212,7 @@ function extractInlineMedia(text, htmlMap, refDefs = null, repoName = "") {
     const url = normalizeGitHubMediaUrl(rawSrc, repoName);
     if (!/^https?:\/\//i.test(url)) return tag;
     const alt = parseAttr(tag, "alt").trim();
-    const res = lookupResolved(url, htmlMap);
-    items.push({
-      url,
-      resolvedUrl: res.resolvedUrl,
-      alt,
-      hint: res.hint === "unknown" ? "image" : res.hint,
-      themeOnly: detectThemeHint(rawSrc),
-    });
+    addImage(url, alt, rawSrc);
     return "";
   });
 

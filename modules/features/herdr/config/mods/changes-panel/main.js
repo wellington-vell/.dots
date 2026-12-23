@@ -3,28 +3,19 @@
 // and opening diffs/commits in new Herdr tabs via file-view.
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Popover, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { exec, theme, settings, props, shared, setShared } from "herdr";
+import { exec, theme, settings, props } from "herdr";
 import { layoutLanes } from "./lanes.js";
 
 const ANIM_H = { duration: 190, easing: "ease-out" };
 const ANIM_O = { duration: 150, easing: "ease-out" };
 
-function publishChanges(contextKey, root, count) {
-  const prev = shared("hub.changes");
-  if (prev?.key !== contextKey || prev?.count !== count) {
-    setShared("hub.changes", { key: contextKey, root, count });
-  }
-}
 import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
-import { location, refreshDue, watchRoot } from "./lib/workspace.js";
+import { GIT_READ, location, publishChanges, refreshDue, watchRoot } from "./lib/workspace.js";
 
 const repoScans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
 
 const key = () => { const { cwd, on } = location(); return JSON.stringify({ cwd, on }); };
-// Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie):
-// the folder watch would see it, and every refresh would start the next one.
-const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 
 function parsePorcelain(stdout) {
   const tokens = stdout.split("\0");
@@ -296,7 +287,7 @@ export default class Changes extends View {
         }
         const root = top.stdout.trim();
         if (force) repoScans.delete(JSON.stringify([on, root]));
-        const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+        const git = (args) => exec("git", [...GIT_READ, ...args], { cwd: root, on });
         watchRoot(this, root, context, cx);
 
         const [statusRes, branchRes, upstreamRes, headRes] = await Promise.all([
@@ -349,7 +340,7 @@ export default class Changes extends View {
 
   async loadSection(section, context) {
     if (!this.root) return;
-    const git = (args) => exec("git", [...READ, ...args], { cwd: this.root, on: this.on });
+    const git = (args) => exec("git", [...GIT_READ, ...args], { cwd: this.root, on: this.on });
     if (section === "graph") {
       const revArgs = this.graphMode === "all"
         ? ["--branches", "--tags", "--remotes", ...(this.hasHead ? ["HEAD"] : [])]
@@ -653,43 +644,23 @@ export default class Changes extends View {
     });
   }
   stashPush(includeUntracked, cx) {
-    if (!this.root || this.busy || (this.staged.length + this.unstaged.length === 0)) return;
-    const args = ["stash", "push"];
-    if (includeUntracked) args.push("-u");
-    const msg = this.message.trim();
-    if (msg) args.push("-m", msg);
-    if (this.collapsed.stashes) {
-      this.collapsed.stashes = false;
-      this.closingSections.delete("stashes");
-      this.saveUi();
-    }
-    this.runGitAction([args], cx);
+    if (this.staged.length + this.unstaged.length) this.stash(includeUntracked ? ["-u"] : [], [], cx);
   }
   stashStaged(cx) {
-    if (!this.root || this.busy || this.staged.length === 0) return;
-    const args = ["stash", "push", "--staged"];
-    const msg = this.message.trim();
-    if (msg) args.push("-m", msg);
-    if (this.collapsed.stashes) {
-      this.collapsed.stashes = false;
-      this.closingSections.delete("stashes");
-      this.saveUi();
-    }
-    this.runGitAction([args], cx);
+    if (this.staged.length) this.stash(["--staged"], [], cx);
   }
   stashFile(f, cx) {
-    if (!this.root || this.busy || !f?.path) return;
-    const args = ["stash", "push", "-u"];
+    if (f?.path) this.stash(["-u"], ["--", f.path, ...(f.from && f.from !== f.path ? [f.from] : [])], cx);
+  }
+  stash(flags, paths, cx) {
+    if (!this.root || this.busy) return;
     const msg = this.message.trim();
-    if (msg) args.push("-m", msg);
-    args.push("--", f.path);
-    if (f.from && f.from !== f.path) args.push(f.from);
     if (this.collapsed.stashes) {
       this.collapsed.stashes = false;
       this.closingSections.delete("stashes");
       this.saveUi();
     }
-    this.runGitAction([args], cx);
+    this.runGitAction([["stash", "push", ...flags, ...(msg ? ["-m", msg] : []), ...paths]], cx);
   }
   applyStash(ref, cx) { if (ref) this.runGitAction([["stash", "apply", ref]], cx); }
   popStash(ref, cx) { if (ref) this.runGitAction([["stash", "pop", ref]], cx); }
@@ -966,21 +937,12 @@ export default class Changes extends View {
   }
 
   renderGraphRow(c, t, wide) {
+    const row = h_flex().w(wide > 0 ? wide : "auto").max_w_full().min_w(0).overflow_hidden().h(GRAPH_ROW_H).flex_none()
+      .pr(12).gap(6).items_center().cursor_pointer().hover((s) => s.bg(t.hover));
     const color = this.graphColor(t, c.laneRow.color);
     if (c.isWork) {
       const dirtyCount = this.staged.length + this.unstaged.length;
-      return h_flex()
-        .w(wide > 0 ? wide : "auto")
-        .max_w_full()
-        .min_w(0)
-        .overflow_hidden()
-        .h(GRAPH_ROW_H)
-        .flex_none()
-        .pr(12)
-        .gap(6)
-        .items_center()
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover))
+      return row
         .tooltip(`Uncommitted changes (${dirtyCount}) · Click to view diff`)
         .child(this.renderGraphCell(c, t))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(`Uncommitted changes (${dirtyCount})`));
@@ -989,18 +951,7 @@ export default class Changes extends View {
     const refTip = c.refs.length ? `\nRefs: ${c.refs.map((r) => r.label).join(", ")}` : "";
     const tip = `${c.author} · ${c.when}${c.isLocal ? " · Local" : ""}\n${c.subject}${refTip}\n${c.hash}${c.date ? ` · ${c.date}` : ""}\nClick to open · Right-click for actions`;
 
-    return h_flex()
-      .w(wide > 0 ? wide : "auto")
-      .max_w_full()
-      .min_w(0)
-      .overflow_hidden()
-      .h(GRAPH_ROW_H)
-      .flex_none()
-      .pr(12)
-      .gap(6)
-      .items_center()
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
+    return row
       .tooltip(tip)
       .child(this.renderGraphCell(c, t))
       .when(c.refs.length > 0, (el) => el.child(

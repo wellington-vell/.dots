@@ -24,8 +24,8 @@ for (const mod of mods) for (const [what, make] of Object.entries(WORKSPACES)) {
   });
 }
 
-// How often one redraw may read each thing. Every read copies the whole value, and all of
-// these mods redraw together whenever anything in the workspace changes.
+// How often one redraw may read each thing. Every read copies the whole value, and most of
+// these mods redraw for the same changes.
 const ONCE = new Set(["keys", "panes", "terminals", "spaces", "shared:hub.github", "shared:hub.linear", "shared:space.colors",
   "shared:hub.space.pinned", "shared:hub.space.appearances", "shared:hub.space.autoIcons", "shared:hub.inbox.dismissed"]);
 const LARGE = ["shared:hub.github", "shared:hub.linear"];

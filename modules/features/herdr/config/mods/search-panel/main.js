@@ -175,17 +175,21 @@ export default class Search extends View {
     cx.notify();
   }
 
+  clearResults(cx) {
+    this.seq++;
+    this.loading = false;
+    this.error = null;
+    this.files = [];
+    this.totalMatches = 0;
+    this.truncated = false;
+    cx.notify();
+  }
+
   scheduleSearch(cx) {
     const d = ++this.debounceSeq;
     const q = this.query.trim();
     if (!q) {
-      this.seq++;
-      this.loading = false;
-      this.error = null;
-      this.files = [];
-      this.totalMatches = 0;
-      this.truncated = false;
-      cx.notify();
+      this.clearResults(cx);
       return;
     }
     if (q.length < 2 && !this.useRegex) {
@@ -205,13 +209,7 @@ export default class Search extends View {
     this.rootKey = JSON.stringify([loc.cwd, loc.on]);
 
     if (!q || !q.trim()) {
-      this.seq++;
-      this.loading = false;
-      this.error = null;
-      this.files = [];
-      this.totalMatches = 0;
-      this.truncated = false;
-      cx.notify();
+      this.clearResults(cx);
       return;
     }
     if (!loc.cwd) {

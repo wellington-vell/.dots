@@ -10,7 +10,7 @@ import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, exec, theme, settings, props, run, } from "herdr";
 import { parseRichBody, } from "./lib/rich/media.js";
 import { prewarmBlocks, estimateBlocksHeight } from "./lib/rich/markdown.js";
-import { highlightCode, highlightKey } from "./lib/rich/highlight.js";
+import { highlightKey } from "./lib/rich/highlight.js";
 import { mermaidKey } from "./lib/rich/diagrams.js";
 import Lightbox from "./lib/rich/lightbox.js";
 import { RichView } from "./lib/rich/view.js";
@@ -540,16 +540,7 @@ export default class LinearView extends RichView {
           for (const mCode of mermaidQueue) this.requestMermaid(mCode, ln.isLight, cx);
         }
 
-        if (codeQueue.length) {
-          cx.spawn(async (cx) => {
-            for (const c of codeQueue) {
-              if (this.seq !== seq) return;
-              const res = await highlightCode(c.code, c.lang, ln.batTheme).catch(() => null);
-              if (res && this.seq === seq) cx.notify();
-            }
-          });
-        }
-
+        this.highlightAll(codeQueue, ln.batTheme, seq, cx);
         this.loadAvatars(avatarUrls, seq, cx);
         await this.loadMedia(allMedia.values(), token, seq, cx);
       } catch (e) {

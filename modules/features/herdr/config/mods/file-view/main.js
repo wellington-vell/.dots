@@ -10,8 +10,10 @@ import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
 import { normPath, viewerResourceKey, openViewerTab, hydrateViewerTabs } from "./lib/viewer-tabs.js";
 import { parseAnsi, highlightCode, highlightKey } from "./lib/rich/highlight.js";
 import { hashStr, openExternal } from "./lib/rich/util.js";
+import { hashBytes, parseImageDimensions } from "./lib/images.js";
 import { parseRichBody } from "./lib/rich/media.js";
 import { renderMarkdownBlocks, prewarmBlocks } from "./lib/rich/markdown.js";
+import { blockActions, initBlocks } from "./lib/rich/blocks.js";
 import { renderMermaidDiagram, mermaidKey } from "./lib/rich/diagrams.js";
 import Lightbox from "./lib/rich/lightbox.js";
 
@@ -51,70 +53,6 @@ function decodeBase64(b64) {
     if (o < out.length) out[o++] = n & 0xff;
   }
   return out;
-}
-
-function hashBytes(u8) {
-  let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
-  const step = u8.length > 65536 ? Math.floor(u8.length / 16384) : 1;
-  for (let i = 0; i < u8.length; i += step) {
-    const c = u8[i];
-    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
-    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
-  }
-  h1 = Math.imul(h1 ^ u8.length, 0x01000193) >>> 0;
-  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
-}
-
-function parseImageDimensions(u8) {
-  if (!u8 || u8.length < 12) return { width: 0, height: 0 };
-  const u16be = (i) => (u8[i] << 8) | u8[i + 1];
-  const u16le = (i) => u8[i] | (u8[i + 1] << 8);
-  const u32be = (i) => ((u8[i] << 24) | (u8[i + 1] << 16) | (u8[i + 2] << 8) | u8[i + 3]) >>> 0;
-  const i32le = (i) => (u8[i] | (u8[i + 1] << 8) | (u8[i + 2] << 16) | (u8[i + 3] << 24)) | 0;
-  if (u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47 && u8.length >= 24) {
-    return { width: u32be(16), height: u32be(20) };
-  }
-  if (u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38) {
-    return { width: u16le(6), height: u16le(8) };
-  }
-  if (u8[0] === 0x42 && u8[1] === 0x4d && u8.length >= 26) {
-    return { width: Math.abs(i32le(18)), height: Math.abs(i32le(22)) };
-  }
-  if (u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 &&
-      u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50 && u8.length >= 30) {
-    const tag = String.fromCharCode(u8[12], u8[13], u8[14], u8[15]);
-    if (tag === "VP8 " && u8.length >= 30) {
-      return { width: u16le(26) & 0x3fff, height: u16le(28) & 0x3fff };
-    }
-    if (tag === "VP8L" && u8.length >= 25) {
-      const b0 = u8[21], b1 = u8[22], b2 = u8[23], b3 = u8[24];
-      return { width: 1 + (((b1 & 0x3f) << 8) | b0), height: 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6)) };
-    }
-    if (tag === "VP8X" && u8.length >= 30) {
-      return {
-        width: 1 + (u8[24] | (u8[25] << 8) | (u8[26] << 16)),
-        height: 1 + (u8[27] | (u8[28] << 8) | (u8[29] << 16)),
-      };
-    }
-  }
-  if (u8[0] === 0xff && u8[1] === 0xd8) {
-    let i = 2;
-    while (i + 9 < u8.length) {
-      if (u8[i] !== 0xff) { i++; continue; }
-      while (i < u8.length && u8[i] === 0xff) i++;
-      if (i >= u8.length) break;
-      const m = u8[i++];
-      if (m === 0xd9 || m === 0xda) break;
-      if (i + 1 >= u8.length) break;
-      const len = u16be(i);
-      if (len < 2 || i + len > u8.length) break;
-      if ((m >= 0xc0 && m <= 0xc3) || (m >= 0xc5 && m <= 0xc7) || (m >= 0xc9 && m <= 0xcb) || (m >= 0xcd && m <= 0xcf)) {
-        if (i + 6 < u8.length) return { width: u16be(i + 5), height: u16be(i + 3) };
-      }
-      i += len;
-    }
-  }
-  return { width: 0, height: 0 };
 }
 
 async function readLocalBytes(absPath) {
@@ -450,6 +388,15 @@ function shortHomePath(abs) {
   return s === h ? "~" : s.startsWith(h + "/") ? "~" + s.slice(h.length) : s;
 }
 
+const pillBtn = (t, id, label, active, onClick) =>
+  div().id(id).px(8).h(22).flex().items_center().rounded(5).cursor_pointer()
+    .bg(active ? t.selected : t.raised)
+    .border_1().border_color(active ? t.accent : t.border)
+    .hover((s) => s.bg(t.hover))
+    .text_size(11).text_color(active ? t.accent : t.foreground)
+    .on_click((_e, cx2) => onClick(cx2))
+    .child(label);
+
 export default class Viewer extends View {
   init(initialProps, cx) {
     this.p = initialProps ?? props() ?? {};
@@ -493,15 +440,7 @@ export default class Viewer extends View {
     this.mdMedia = new Map();
     this.mdViewportW = 0;
     this.mdScroll = ScrollHandle.new();
-    this.openDetails = new Map();
-    this.expandedCode = new Set();
-    this.wrappedCode = new Set();
-    this.mermaidSourceMode = new Set();
-    this.tableScrollX = new Map();
-    this.tableDrag = null;
-    this.copiedKey = null;
-    this._hiRequested = new Set();
-    this._mmdRequested = new Set();
+    initBlocks(this);
 
     // Raster image preview (.png, .jpg, .webp, .gif, .bmp, .ico, .avif, .heic, .tiff, ...)
     this.imgData = null;
@@ -776,19 +715,6 @@ export default class Viewer extends View {
     cx.notify();
   }
 
-  copyWithFeedback(key, text, cx) {
-    if (!text) return;
-    cx.write_to_clipboard(String(text));
-    this.copiedKey = key;
-    cx.notify();
-    cx.timer.after(1500, (cx2) => {
-      if (this.copiedKey === key) {
-        this.copiedKey = null;
-        cx2.notify();
-      }
-    });
-  }
-
   openMdLightbox(entry) {
     if (!entry?.relPath) return;
     openOverlay({
@@ -939,73 +865,14 @@ export default class Viewer extends View {
           scopeId: "fv-md",
           ctx,
           openUrl: (u) => this.openMarkdownLink(u),
-          openDetails: this.openDetails,
           toggleDetails: (detKey, defOpen, cx2, innerBlocks) => {
             const cur = this.openDetails.has(detKey) ? this.openDetails.get(detKey) : Boolean(defOpen);
             this.openDetails.set(detKey, !cur);
             if (!cur && innerBlocks) this.prewarmRichBlocks(innerBlocks, pal, cx2);
             cx2.notify();
           },
-          expandedCode: this.expandedCode,
-          toggleExpandCode: (codeId, cx2) => {
-            if (this.expandedCode.has(codeId)) this.expandedCode.delete(codeId);
-            else this.expandedCode.add(codeId);
-            cx2.notify();
-          },
-          wrappedCode: this.wrappedCode,
-          toggleWrapCode: (codeId, cx2) => {
-            if (this.wrappedCode.has(codeId)) this.wrappedCode.delete(codeId);
-            else this.wrappedCode.add(codeId);
-            cx2.notify();
-          },
-          mermaidSourceMode: this.mermaidSourceMode,
-          toggleMermaidMode: (mmdId, cx2) => {
-            if (this.mermaidSourceMode.has(mmdId)) this.mermaidSourceMode.delete(mmdId);
-            else this.mermaidSourceMode.add(mmdId);
-            cx2.notify();
-          },
+          ...blockActions(this, (entry) => this.openMdLightbox(entry)),
           zoom,
-          tableScrollX: this.tableScrollX,
-          tableDrag: this.tableDrag,
-          onSetTableScroll: (tblId, nextX, maxScroll, cx2) => {
-            const clamped = Math.max(0, Math.min(maxScroll, Math.round(nextX)));
-            if ((this.tableScrollX.get(tblId) ?? 0) !== clamped) {
-              this.tableScrollX.set(tblId, clamped);
-              cx2.notify();
-            }
-          },
-          onScrollTableBy: (tblId, deltaX, maxScroll, cx2) => {
-            const cur = this.tableScrollX.get(tblId) ?? 0;
-            const clamped = Math.max(0, Math.min(maxScroll, Math.round(cur + deltaX)));
-            if (clamped !== cur) {
-              this.tableScrollX.set(tblId, clamped);
-              cx2.notify();
-            }
-          },
-          onStartTableDrag: (dragState, cx2) => {
-            this.tableDrag = dragState;
-            if (cx2) cx2.notify();
-          },
-          onEndTableDrag: (cx2) => {
-            if (!this.tableDrag) return;
-            this.tableDrag = null;
-            if (cx2) cx2.notify();
-          },
-          onOpenMermaidLightbox: (mmd) => {
-            if (!mmd?.relPath) return;
-            this.openMdLightbox({
-              kind: "image",
-              url: mmd.relPath,
-              relPath: mmd.relPath,
-              absPath: mmd.absPath,
-              width: mmd.width || 720,
-              height: mmd.height || 360,
-              alt: "Mermaid diagram",
-              label: "Mermaid diagram",
-            });
-          },
-          copiedKey: this.copiedKey,
-          onCopyCode: (key, code, cx2) => this.copyWithFeedback(key, code, cx2),
           onToggleTask: null,
           requestHighlight: null,
           renderMediaBlock: (b, _idx, id) => {
@@ -1129,15 +996,6 @@ export default class Viewer extends View {
     const stageFg = isDarkBg ? "#f0f6fc" : "#1f2328";
     const stageBorder = isDarkBg ? "#30363d" : "#d1d9e0";
 
-    const pillBtn = (id, label, active, onClick) =>
-      div().id(id).px(8).h(22).flex().items_center().rounded(5).cursor_pointer()
-        .bg(active ? t.selected : t.raised)
-        .border_1().border_color(active ? t.accent : t.border)
-        .hover((s) => s.bg(t.hover))
-        .text_size(11).text_color(active ? t.accent : t.foreground)
-        .on_click((_e, cx2) => onClick(cx2))
-        .child(label);
-
     const cur = this.svgData?.current ?? null;
     const prev = this.svgData?.previous ?? null;
     const primary = cur ?? prev;
@@ -1186,16 +1044,16 @@ export default class Viewer extends View {
     return v_flex().id("viewer-svg-preview").flex_1().min_h(0).w_full().overflow_hidden().bg(t.background)
       .child(h_flex().h(36).flex_none().px(14).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border)
         .child(div().text_size(11).text_color(t.dim).child("Background"))
-        .child(pillBtn("vsvg-bg-dark", "Dark", isDarkBg, (cx2) => { this.svgBg = "dark"; cx2.notify(); }))
-        .child(pillBtn("vsvg-bg-light", "Light", !isDarkBg, (cx2) => { this.svgBg = "light"; cx2.notify(); }))
+        .child(pillBtn(t, "vsvg-bg-dark", "Dark", isDarkBg, (cx2) => { this.svgBg = "dark"; cx2.notify(); }))
+        .child(pillBtn(t, "vsvg-bg-light", "Light", !isDarkBg, (cx2) => { this.svgBg = "light"; cx2.notify(); }))
         .child(div().w(1).h(14).bg(t.border))
         .child(div().text_size(11).text_color(t.dim).child("Size"))
-        .child(pillBtn("vsvg-sz-64", "64", this.svgSize === 64, (cx2) => { this.svgSize = 64; cx2.notify(); }))
-        .child(pillBtn("vsvg-sz-128", "128", this.svgSize === 128, (cx2) => { this.svgSize = 128; cx2.notify(); }))
-        .child(pillBtn("vsvg-sz-256", "256", this.svgSize === 256, (cx2) => { this.svgSize = 256; cx2.notify(); }))
+        .child(pillBtn(t, "vsvg-sz-64", "64", this.svgSize === 64, (cx2) => { this.svgSize = 64; cx2.notify(); }))
+        .child(pillBtn(t, "vsvg-sz-128", "128", this.svgSize === 128, (cx2) => { this.svgSize = 128; cx2.notify(); }))
+        .child(pillBtn(t, "vsvg-sz-256", "256", this.svgSize === 256, (cx2) => { this.svgSize = 256; cx2.notify(); }))
         .child(div().w(1).h(14).bg(t.border))
-        .child(pillBtn("vsvg-mode-mono", "Mono", effectiveMode === "mono", (cx2) => { this.svgMode = "mono"; cx2.notify(); }))
-        .child(pillBtn("vsvg-mode-color", "Color", effectiveMode === "color", (cx2) => { this.svgMode = "color"; cx2.notify(); }))
+        .child(pillBtn(t, "vsvg-mode-mono", "Mono", effectiveMode === "mono", (cx2) => { this.svgMode = "mono"; cx2.notify(); }))
+        .child(pillBtn(t, "vsvg-mode-color", "Color", effectiveMode === "color", (cx2) => { this.svgMode = "color"; cx2.notify(); }))
         .child(div().flex_1())
         .when(Boolean(primary), (el) => el.child(
           div().text_size(11).text_color(t.dim).child(
@@ -1324,15 +1182,6 @@ export default class Viewer extends View {
     const stageBorder = this.imgBg === "light" ? "#d1d9e0" : "#30363d";
     const zoom = settings().zoom || 1;
 
-    const pillBtn = (id, label, active, onClick) =>
-      div().id(id).px(8).h(22).flex().items_center().rounded(5).cursor_pointer()
-        .bg(active ? t.selected : t.raised)
-        .border_1().border_color(active ? t.accent : t.border)
-        .hover((s) => s.bg(t.hover))
-        .text_size(11).text_color(active ? t.accent : t.foreground)
-        .on_click((_e, cx2) => onClick(cx2))
-        .child(label);
-
     const cur = this.imgData?.current ?? null;
     const prev = this.imgData?.previous ?? null;
     const primary = cur ?? prev;
@@ -1376,16 +1225,16 @@ export default class Viewer extends View {
     return v_flex().id("viewer-img-preview").flex_1().min_h(0).w_full().overflow_hidden().bg(t.background)
       .child(h_flex().h(36).flex_none().px(14).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border)
         .child(div().text_size(11).text_color(t.dim).child("Background"))
-        .child(pillBtn("vimg-bg-dark", "Dark", this.imgBg === "dark", (cx2) => { this.imgBg = "dark"; cx2.notify(); }))
-        .child(pillBtn("vimg-bg-light", "Light", this.imgBg === "light", (cx2) => { this.imgBg = "light"; cx2.notify(); }))
-        .child(pillBtn("vimg-bg-gray", "Gray", this.imgBg === "gray", (cx2) => { this.imgBg = "gray"; cx2.notify(); }))
+        .child(pillBtn(t, "vimg-bg-dark", "Dark", this.imgBg === "dark", (cx2) => { this.imgBg = "dark"; cx2.notify(); }))
+        .child(pillBtn(t, "vimg-bg-light", "Light", this.imgBg === "light", (cx2) => { this.imgBg = "light"; cx2.notify(); }))
+        .child(pillBtn(t, "vimg-bg-gray", "Gray", this.imgBg === "gray", (cx2) => { this.imgBg = "gray"; cx2.notify(); }))
         .child(div().w(1).h(14).bg(t.border))
         .child(div().text_size(11).text_color(t.dim).child("Zoom"))
-        .child(pillBtn("vimg-z-fit", "Fit", this.imgZoom === "fit", (cx2) => { this.imgZoom = "fit"; cx2.notify(); }))
-        .child(pillBtn("vimg-z-50", "50%", this.imgZoom === 0.5, (cx2) => { this.imgZoom = 0.5; cx2.notify(); }))
-        .child(pillBtn("vimg-z-100", "100%", this.imgZoom === 1, (cx2) => { this.imgZoom = 1; cx2.notify(); }))
-        .child(pillBtn("vimg-z-200", "200%", this.imgZoom === 2, (cx2) => { this.imgZoom = 2; cx2.notify(); }))
-        .child(pillBtn("vimg-z-400", "400%", this.imgZoom === 4, (cx2) => { this.imgZoom = 4; cx2.notify(); }))
+        .child(pillBtn(t, "vimg-z-fit", "Fit", this.imgZoom === "fit", (cx2) => { this.imgZoom = "fit"; cx2.notify(); }))
+        .child(pillBtn(t, "vimg-z-50", "50%", this.imgZoom === 0.5, (cx2) => { this.imgZoom = 0.5; cx2.notify(); }))
+        .child(pillBtn(t, "vimg-z-100", "100%", this.imgZoom === 1, (cx2) => { this.imgZoom = 1; cx2.notify(); }))
+        .child(pillBtn(t, "vimg-z-200", "200%", this.imgZoom === 2, (cx2) => { this.imgZoom = 2; cx2.notify(); }))
+        .child(pillBtn(t, "vimg-z-400", "400%", this.imgZoom === 4, (cx2) => { this.imgZoom = 4; cx2.notify(); }))
         .child(div().flex_1())
         .when(Boolean(metaText), (el) => el.child(div().text_size(11).text_color(t.dim).child(metaText))))
       .child(

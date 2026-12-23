@@ -3,11 +3,9 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex } from "gpui-base";
-import { agents, exec, checking, run, theme, shared, setShared, layout, } from "herdr";
+import { agents, exec, checking, run, theme, shared } from "herdr";
 import { published } from "./lib/published.js";
-import { location, shortcuts, findNode, refreshDue, watchRoot } from "./lib/workspace.js";
-
-const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+import { GIT_READ, location, publishChanges, shortcuts, layoutNow, refreshDue, watchRoot } from "./lib/workspace.js";
 
 const PANELS = [
   { id: "inbox", label: "Inbox", action: "tab-bar.inbox", icon: "mods/panel-rail/inbox.svg" },
@@ -36,13 +34,6 @@ function countPorcelain(stdout) {
     if (y !== " ") count++;
   }
   return count;
-}
-
-function publishChanges(key, root, count) {
-  const prev = shared("hub.changes");
-  if (prev?.key !== key || prev?.count !== count) {
-    setShared("hub.changes", { key, root, count });
-  }
 }
 
 // Keep in step with inbox-panel's sections.
@@ -103,7 +94,7 @@ export default class Rail extends View {
         }
         const root = top.stdout.trim();
         watchRoot(this, root, context, cx);
-        const statusRes = await exec("git", [...READ, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd: root, on });
+        const statusRes = await exec("git", [...GIT_READ, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd: root, on });
         if (!this.current(context)) return;
         const finished = Date.now(), duration = finished - started;
         const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
@@ -127,17 +118,16 @@ export default class Rail extends View {
       else this.refreshIfDue(cx);
     }
     const t = theme();
-    const root = layout(), panel = findNode(root, "panel"), body = findNode(root, "panel-body");
+    const { panelOpen, panel } = layoutNow();
     const count = inboxCount();
     const ch = shared("hub.changes");
     const changesCount = ch?.key === here ? (ch.count ?? 0) : 0;
     const st = shared("hub.settings") ?? {};
     const { keyFor } = shortcuts();
-    const panelOpen = Boolean(panel && !panel.hidden);
     const closeKey = keyFor("tab-bar.panel-toggle") || keyFor("tab-bar.panel-close");
     const closeTip = closeKey ? `Close panel (${closeKey})` : "Close panel";
     const button = ({ id, label, action, icon }) => {
-      const on = panelOpen && body?.active === id;
+      const on = panelOpen && panel === id;
       const badge = id === "inbox" ? count : id === "changes" ? changesCount : 0;
       const counted = badge > 0;
       const badgeText = badge > 99 ? "99+" : String(badge);

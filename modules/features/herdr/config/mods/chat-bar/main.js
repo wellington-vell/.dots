@@ -4,7 +4,8 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, spaces, panes, terminals, focused, shared, setShared, theme, run, hc, settings, nextCommand, checking } from "herdr";
+import { cleanAgentTitle, relatedTerminals } from "./lib/workspace.js";
+import { agents, spaces, panes, focused, shared, setShared, theme, run, hc, settings, nextCommand, checking } from "herdr";
 import { parseScreen, parseDoneScreen, nextScreen, paragraphs, codey } from "./screen.js";
 
 const API_VERSION = 1;
@@ -19,10 +20,6 @@ function agentIcon(p, size, color) {
     ? svg(p.icon).size(size).flex_none().text_color(color)
     : image(p.icon).w(size).h(size).flex_none();
 }
-
-const cleanAgentTitle = (s) => (s ?? "")
-  .replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "")
-  .trim();
 
 function isGenericSessionName(val, progName, progKey, addr) {
   if (!val) return true;
@@ -435,19 +432,23 @@ export default class ChatBar extends View {
     if (slot >= 0 && this.focusedSlot === slot) this.returnFocus();
   }
 
+  // Shows the answer as sent. True for the preview card, which has no agent to send it to.
+  markSent(a, what, cx) {
+    const screen = this.screens[a.address] ??= { status: a.status, summary: "", lines: [], options: [] };
+    screen.sent = what;
+    cx.notify();
+    if (a.address !== "__preview__") return false;
+    cx.timer.after(1200, (cx) => {
+      if (this.preview) this.dismiss(this.preview);
+      cx.notify();
+    });
+    return true;
+  }
+
   sendWriteIn(a, freeOpt, text, cx, opts = {}) {
     const addr = a.address;
     const { what = `"${text}"`, submitOpt = null } = opts;
-    if (!this.screens[addr]) this.screens[addr] = { status: a.status, summary: "", lines: [], options: [] };
-    this.screens[addr].sent = what;
-    cx.notify();
-    if (addr === "__preview__") {
-      cx.timer.after(1200, (cx) => {
-        if (this.preview) this.dismiss(this.preview);
-        cx.notify();
-      });
-      return;
-    }
+    if (this.markSent(a, what, cx)) return;
     cx.spawn(async (cx) => {
       const r = await this.enqueue(addr, async () => {
         try {
@@ -473,16 +474,7 @@ export default class ChatBar extends View {
 
   send(a, args, what, cx) {
     const addr = a.address;
-    if (!this.screens[addr]) this.screens[addr] = { status: a.status, summary: "", lines: [], options: [] };
-    this.screens[addr].sent = what;
-    cx.notify();
-    if (addr === "__preview__") {
-      cx.timer.after(1200, (cx) => {
-        if (this.preview) this.dismiss(this.preview);
-        cx.notify();
-      });
-      return;
-    }
+    if (this.markSent(a, what, cx)) return;
     cx.spawn(async (cx) => {
       const r = await this.enqueue(addr, async () => {
         try { return await hc(args); }
@@ -639,7 +631,7 @@ export default class ChatBar extends View {
 
     if (!active.length) return div();
 
-    const ctx = buildContext(allSpaces, allPanes, terminals(), all);
+    const ctx = buildContext(allSpaces, allPanes, relatedTerminals(), all);
 
     return v_flex()
       .id("chat-bar")

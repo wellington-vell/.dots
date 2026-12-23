@@ -3,26 +3,10 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home, layout, settings, shared, setShared } from "herdr";
-import { shortcuts } from "./lib/workspace.js";
+import { panes, props, run, theme, home, settings, shared, setShared } from "herdr";
+import { layoutNow, shortcuts } from "./lib/workspace.js";
 
 const DRAG_PX = 6;
-
-// Match the first visible tab frame, including the active child of a stack.
-function paneFrame(node) {
-  if (!node || node.hidden) return null;
-  if (node.content?.tab && node.content.pane) return node.content.pane;
-  let children = node.children ?? [];
-  if (node.type === "stack") {
-    const visible = children.filter(child => !child.hidden);
-    children = [visible.find(child => child.id === node.active) ?? visible[0]];
-  }
-  for (const child of children) {
-    const frame = paneFrame(child);
-    if (frame) return frame;
-  }
-  return null;
-}
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -109,7 +93,7 @@ export default class Pane extends View {
       && activeSharedDrag.tab === p.tab
       && this.hovered,
     );
-    const bottom = paneFrame(layout())?.header?.position === "bottom";
+    const bottom = layoutNow().headerBelow;
     const { tipWithKey } = this.hovered && !isDragging ? shortcuts() : {};
 
     const grip = div()

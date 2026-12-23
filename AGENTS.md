@@ -269,7 +269,14 @@ python3 tests/test_tools.py
 python3 tools/herdr-bench.py
 ```
 
-Every mod on screen redraws whenever anything in the workspace changes, and each read
-(`panes()`, `shared()`, `keys()`, …) copies the whole value. In `render()`, read once and pass
-it on; use `lib/published.js` for large shared values. `tests/render.test.js` enforces this, and
-`herdr-bench.py` times it in Herdr's own engine.
+A mod redraws when anything it has ever read changes: one read, even in a handler, subscribes it
+until it is reloaded. A changed `setShared()` redraws every mod; an unchanged one is free. Each
+read (`panes()`, `shared()`, `keys()`, …) also copies the whole value, so:
+
+- in `render()`, read once and pass it on; use `lib/published.js` for large shared values
+- don't read `layout()` (it changes at each step of a panel's animation) or `terminals()` (any
+  title): `lib/workspace.js` has `layoutNow()`, `narrow()`, `panelHidden()` and `relatedTerminals()`,
+  which tab-bar and status-bar publish
+
+`tests/render.test.js` and `tests/feeds.test.js` enforce this, and `herdr-bench.py` times it in
+Herdr's own engine.

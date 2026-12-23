@@ -77,16 +77,12 @@ export async function renderMermaidDiagram(code, isLight) {
   const svgPath = `${dir}/${key}.svg`;
   const relPath = `${relDir}/${key}.svg`;
 
+  const keep = (res) => { mermaidCache.set(key, res); return res; };
   const job = (async () => {
     try {
       if (await pathExists(svgPath)) {
         const text = await fs.readFile(svgPath, "utf8");
-        if (text.includes("<svg")) {
-          const dims = parseSvgDims(text);
-          const res = { status: "ready", relPath, absPath: svgPath, ...dims };
-          mermaidCache.set(key, res);
-          return res;
-        }
+        if (text.includes("<svg")) return keep({ status: "ready", relPath, absPath: svgPath, ...parseSvgDims(text) });
       }
 
       await fs.mkdir(dir, { recursive: true });
@@ -109,20 +105,13 @@ export async function renderMermaidDiagram(code, isLight) {
         const text = await fs.readFile(tmpPath, "utf8").catch(() => "");
         if (text.includes("<svg")) {
           await exec("mv", ["-f", tmpPath, svgPath]).catch(() => {});
-          const dims = parseSvgDims(text);
-          const res = { status: "ready", relPath, absPath: svgPath, ...dims };
-          mermaidCache.set(key, res);
-          return res;
+          return keep({ status: "ready", relPath, absPath: svgPath, ...parseSvgDims(text) });
         }
       }
       await exec("rm", ["-f", tmpPath]).catch(() => {});
-      const errRes = { status: "error", error: "Could not render Mermaid diagram" };
-      mermaidCache.set(key, errRes);
-      return errRes;
+      return keep({ status: "error", error: "Could not render Mermaid diagram" });
     } catch (e) {
-      const errRes = { status: "error", error: String(e?.message ?? e).slice(0, 100) };
-      mermaidCache.set(key, errRes);
-      return errRes;
+      return keep({ status: "error", error: String(e?.message ?? e).slice(0, 100) });
     } finally {
       mermaidInFlight.delete(key);
     }
@@ -214,7 +203,7 @@ export function formatLatexMath(raw) {
   s = s.replace(/\\\\/g, "\n");
 
   // Resolve \frac{a}{b}, \sqrt{x}, \text{...}, \mathrm{...}, etc. iteratively.
-  const replaceCmd2 = (str, cmd, fn) => {
+  const replaceCmd = (str, cmd, groups, fn) => {
     const token = `\\${cmd}`;
     let out = "";
     let i = 0;
@@ -229,64 +218,44 @@ export function formatLatexMath(raw) {
       }
       out += str.slice(i, at);
       let p = afterCmd;
-      while (str[p] === " ") p++;
-      const g1 = readBraceGroup(str, p);
-      if (!g1) { out += token; i = afterCmd; continue; }
-      p = g1.end;
-      while (str[p] === " ") p++;
-      const g2 = readBraceGroup(str, p);
-      if (!g2) { out += token; i = afterCmd; continue; }
-      out += fn(formatLatexMath(g1.content), formatLatexMath(g2.content));
-      i = g2.end;
-    }
-    return out;
-  };
-
-  const replaceCmd1 = (str, cmd, fn) => {
-    const token = `\\${cmd}`;
-    let out = "";
-    let i = 0;
-    while (i < str.length) {
-      const at = str.indexOf(token, i);
-      if (at === -1) { out += str.slice(i); break; }
-      const afterCmd = at + token.length;
-      if (/[a-zA-Z]/.test(str[afterCmd] || "")) {
-        out += str.slice(i, afterCmd);
-        i = afterCmd;
-        continue;
-      }
-      out += str.slice(i, at);
-      let p = afterCmd;
-      while (str[p] === " ") p++;
+      const skipSpaces = () => { while (str[p] === " ") p++; };
+      skipSpaces();
       // Optional [n] for \sqrt[n]{x}
       let opt = "";
       if (cmd === "sqrt" && str[p] === "[") {
         const close = str.indexOf("]", p + 1);
-        if (close !== -1) { opt = str.slice(p + 1, close); p = close + 1; while (str[p] === " ") p++; }
+        if (close !== -1) { opt = str.slice(p + 1, close); p = close + 1; skipSpaces(); }
       }
-      const g1 = readBraceGroup(str, p);
-      if (!g1) { out += token; i = afterCmd; continue; }
-      out += fn(formatLatexMath(g1.content), opt);
-      i = g1.end;
+      const args = [];
+      while (args.length < groups) {
+        const group = readBraceGroup(str, p);
+        if (!group) break;
+        args.push(formatLatexMath(group.content));
+        p = group.end;
+        if (args.length < groups) skipSpaces();
+      }
+      if (args.length < groups) { out += token; i = afterCmd; continue; }
+      out += fn(...args, opt);
+      i = p;
     }
     return out;
   };
 
-  s = replaceCmd2(s, "frac", (a, b) => {
+  s = replaceCmd(s, "frac", 2, (a, b) => {
     const aa = a.length > 2 && /[+\-\s]/.test(a) ? `(${a})` : a;
     const bb = b.length > 2 && /[+\-\s]/.test(b) ? `(${b})` : b;
     return `${aa}/${bb}`;
   });
-  s = replaceCmd2(s, "dfrac", (a, b) => `(${a})/(${b})`);
-  s = replaceCmd2(s, "binom", (a, b) => `C(${a}, ${b})`);
-  s = replaceCmd1(s, "sqrt", (a, opt) => `${opt ? mapScript(opt, SUP_MAP, "^") : ""}√(${a})`);
+  s = replaceCmd(s, "dfrac", 2, (a, b) => `(${a})/(${b})`);
+  s = replaceCmd(s, "binom", 2, (a, b) => `C(${a}, ${b})`);
+  s = replaceCmd(s, "sqrt", 1, (a, opt) => `${opt ? mapScript(opt, SUP_MAP, "^") : ""}√(${a})`);
   for (const textCmd of ["text", "textrm", "mathrm", "mathbf", "mathit", "mathsf", "mathtt", "mathbb", "mathcal", "operatorname", "boldsymbol"]) {
-    s = replaceCmd1(s, textCmd, (a) => a);
+    s = replaceCmd(s, textCmd, 1, (a) => a);
   }
-  s = replaceCmd1(s, "hat", (a) => `${a}\u0302`);
-  s = replaceCmd1(s, "bar", (a) => `${a}\u0304`);
-  s = replaceCmd1(s, "overline", (a) => `${a}\u0304`);
-  s = replaceCmd1(s, "vec", (a) => `${a}\u20D7`);
+  s = replaceCmd(s, "hat", 1, (a) => `${a}\u0302`);
+  s = replaceCmd(s, "bar", 1, (a) => `${a}\u0304`);
+  s = replaceCmd(s, "overline", 1, (a) => `${a}\u0304`);
+  s = replaceCmd(s, "vec", 1, (a) => `${a}\u20D7`);
 
   // Replace \symbol macros.
   s = s.replace(/\\([a-zA-Z]+)/g, (full, name) => {

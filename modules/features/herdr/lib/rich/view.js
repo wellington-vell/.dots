@@ -7,6 +7,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { exec, settings, checking, openOverlay, nextCommand } from "herdr";
 import { fetchMedia, fetchAvatar, prepareVideoClip } from "./media.js";
 import { renderMarkdownBlocks, renderInlineText } from "./markdown.js";
+import { blockActions, copyWithFeedback, initBlocks } from "./blocks.js";
 import { highlightCode, highlightKey } from "./highlight.js";
 import { renderMermaidDiagram, mermaidKey } from "./diagrams.js";
 import { cleanImageLabel, fmtDur, openExternal } from "./util.js";
@@ -22,16 +23,8 @@ export class RichView extends View {
     this.playStarted = new Map(); // url -> ms timestamp when current inline playback started
     this.converting = new Set();  // url -> currently running ffmpeg clip conversion
     this._imgDownAlt = false;
-    this.openDetails = new Map(); // detKey -> boolean (overrides default open attr)
-    this.expandedCode = new Set();
-    this.wrappedCode = new Set();
-    this.mermaidSourceMode = new Set();
-    this.tableScrollX = new Map();
-    this.tableDrag = null;
-    this.copiedKey = null;
+    initBlocks(this);
     this.taskError = null;
-    this._hiRequested = new Set();
-    this._mmdRequested = new Set();
     this.registerTab();
     if (checking()) return false;
     cx.timer.every(120, (cx) => {
@@ -104,15 +97,16 @@ export class RichView extends View {
     }));
   }
 
-  copyWithFeedback(key, text, cx) {
-    if (!text) return;
-    cx.write_to_clipboard(String(text));
-    this.copiedKey = key;
-    cx.notify();
-    cx.timer.after(1500, (cx) => {
-      if (this.copiedKey === key) {
-        this.copiedKey = null;
-        cx.notify();
+  copyWithFeedback(key, text, cx) { copyWithFeedback(this, key, text, cx); }
+
+  // Colours code one block after another, redrawing as each is ready.
+  highlightAll(codes, batTheme, seq, cx) {
+    if (!codes.length) return;
+    cx.spawn(async (cx) => {
+      for (const c of codes) {
+        if (this.seq !== seq) return;
+        const res = await highlightCode(c.code, c.lang, batTheme).catch(() => null);
+        if (res && this.seq === seq) cx.notify();
       }
     });
   }
@@ -515,68 +509,9 @@ export class RichView extends View {
       scopeId,
       ctx,
       openUrl: (u) => this.openLink(u),
-      openDetails: this.openDetails,
       toggleDetails: (detKey, defOpen, cx2, innerBlocks) => this.toggleDetails(detKey, defOpen, cx2, innerBlocks),
-      expandedCode: this.expandedCode,
-      toggleExpandCode: (codeId, cx2) => {
-        if (this.expandedCode.has(codeId)) this.expandedCode.delete(codeId);
-        else this.expandedCode.add(codeId);
-        cx2.notify();
-      },
-      wrappedCode: this.wrappedCode,
-      toggleWrapCode: (codeId, cx2) => {
-        if (this.wrappedCode.has(codeId)) this.wrappedCode.delete(codeId);
-        else this.wrappedCode.add(codeId);
-        cx2.notify();
-      },
-      mermaidSourceMode: this.mermaidSourceMode,
-      toggleMermaidMode: (mmdId, cx2) => {
-        if (this.mermaidSourceMode.has(mmdId)) this.mermaidSourceMode.delete(mmdId);
-        else this.mermaidSourceMode.add(mmdId);
-        cx2.notify();
-      },
+      ...blockActions(this, (entry) => this.openLightbox([entry])),
       zoom: settings().zoom || 1,
-      tableScrollX: this.tableScrollX,
-      tableDrag: this.tableDrag,
-      onSetTableScroll: (tblId, nextX, maxScroll, cx2) => {
-        const clamped = Math.max(0, Math.min(maxScroll, Math.round(nextX)));
-        if ((this.tableScrollX.get(tblId) ?? 0) !== clamped) {
-          this.tableScrollX.set(tblId, clamped);
-          cx2.notify();
-        }
-      },
-      onScrollTableBy: (tblId, deltaX, maxScroll, cx2) => {
-        const cur = this.tableScrollX.get(tblId) ?? 0;
-        const clamped = Math.max(0, Math.min(maxScroll, Math.round(cur + deltaX)));
-        if (clamped !== cur) {
-          this.tableScrollX.set(tblId, clamped);
-          cx2.notify();
-        }
-      },
-      onStartTableDrag: (dragState, cx2) => {
-        this.tableDrag = dragState;
-        if (cx2) cx2.notify();
-      },
-      onEndTableDrag: (cx2) => {
-        if (!this.tableDrag) return;
-        this.tableDrag = null;
-        if (cx2) cx2.notify();
-      },
-      onOpenMermaidLightbox: (mmd) => {
-        if (!mmd?.relPath) return;
-        this.openLightbox([{
-          kind: "image",
-          url: mmd.relPath,
-          relPath: mmd.relPath,
-          absPath: mmd.absPath,
-          width: mmd.width || 720,
-          height: mmd.height || 360,
-          alt: "Mermaid diagram",
-          label: "Mermaid diagram",
-        }]);
-      },
-      copiedKey: this.copiedKey,
-      onCopyCode: (key, code, cx2) => this.copyWithFeedback(key, code, cx2),
       onToggleTask: taskTarget
         ? (markerOffset, nextChecked, cx2) => this.toggleTaskCheckbox(taskTarget, markerOffset, nextChecked, cx2)
         : null,

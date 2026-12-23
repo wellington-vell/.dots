@@ -5,12 +5,11 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, HoverCard } from "gpui-base";
-import { spaces, machines, panes, agents, terminals, focused, props, run, openOverlay, exec, hc, notify, theme, shared, setShared, setAgentOrder, watchFolder, window, nextCommand, checking } from "herdr";
+import { spaces, machines, panes, agents, focused, props, run, openOverlay, exec, hc, notify, theme, shared, setShared, setAgentOrder, watchFolder, window, nextCommand, checking } from "herdr";
 import { published } from "./lib/published.js";
-import { narrow, shortcuts, toggleSidebar } from "./lib/workspace.js";
+import { cleanAgentTitle, narrow, relatedTerminals, shortcuts, toggleSidebar } from "./lib/workspace.js";
 import {
   MARK,
-  spaceAvatar,
   normPath,
   appearanceKey,
   loadAppearances,
@@ -90,7 +89,6 @@ const RAIL_SAYS = { working: "working", blocked: "needs you", done: "done", idle
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 const STACK_RANK = { blocked: 4, working: 3, done: 2, idle: 1 };
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-const cleanAgentTitle = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
 function duration(ms) {
   const m = Math.floor(ms / 60000);
@@ -410,24 +408,31 @@ export default class Spaces extends View {
     });
   }
 
+  // The other machines with a group in the list, by name, and the pinned spaces of a machine that are not open.
+  machineGroups(rows, ps) {
+    const pinned = this.pinnedList();
+    const openKeys = new Set(rows.map((r) => where(r.w, ps)));
+    const openNames = new Set(rows.map((r) => `${r.w.machine ?? ""}|${r.w.name}`));
+    return {
+      sleepingFor: (m) => pinned.filter((p) =>
+        (p.machine ?? null) === m
+        && !openKeys.has(pinKey(p.machine, p.folder))
+        && !openNames.has(`${p.machine ?? ""}|${p.name}`),
+      ),
+      remote: [...new Set([
+        ...rows.map((r) => r.w.machine).filter(Boolean),
+        ...pinned.map((p) => p.machine).filter(Boolean),
+        ...this.machines.map((m) => m.name),
+        ...Object.keys(this.reconnecting),
+      ])].sort(),
+    };
+  }
+
   // Exact visual order of open + sleeping pinned spaces, so Ctrl+1..9 and Alt+Up/Down
   // can switch directly to (and wake) pinned spaces as well as open ones.
   navigableEntries(ps = panes()) {
     const rows = this.ordered(spaces(), ps);
-    const pinned = this.pinnedList();
-    const openKeys = new Set(rows.map((r) => where(r.w, ps)));
-    const openNames = new Set(rows.map((r) => `${r.w.machine ?? ""}|${r.w.name}`));
-    const sleepingFor = (m) => pinned.filter((p) =>
-      (p.machine ?? null) === m
-      && !openKeys.has(pinKey(p.machine, p.folder))
-      && !openNames.has(`${p.machine ?? ""}|${p.name}`),
-    );
-    const remote = [...new Set([
-      ...rows.map((r) => r.w.machine).filter(Boolean),
-      ...pinned.map((p) => p.machine).filter(Boolean),
-      ...this.machines.map((m) => m.name),
-      ...Object.keys(this.reconnecting),
-    ])].sort();
+    const { sleepingFor, remote } = this.machineGroups(rows, ps);
     const machineNames = remote.length ? [null, ...remote] : [null];
     const entries = [];
     for (const m of machineNames) {
@@ -748,7 +753,7 @@ export default class Spaces extends View {
     const rawAgents = agents();
     this.trackAgents(rawAgents, now);
     const listed = new Map(rawAgents.map((a) => [a.address, a.status]));
-    const children = liveChildren(terminals());
+    const children = liveChildren(relatedTerminals());
     const shownAgent = focused()?.agent ?? null;
     const nested = new Set(rawAgents.flatMap((a) => subAgentTree(children, a.address).map((s) => s.t.address)));
     const topAgents = rawAgents.filter((a) => a.pinned || !nested.has(a.address));
@@ -917,14 +922,7 @@ export default class Spaces extends View {
     const ctx = this.agentContext(sp, ps, now);
     const agentOrder = ctx.pinnedAgents.map((a) => a.address);
     const drawPin = (p) => this.pinnedRow(p, t);
-    const pinned = this.pinnedList();
-    const openKeys = new Set(rows.map((r) => where(r.w, ps)));
-    const openNames = new Set(rows.map((r) => `${r.w.machine ?? ""}|${r.w.name}`));
-    const sleepingFor = (m) => pinned.filter((p) =>
-      (p.machine ?? null) === m
-      && !openKeys.has(pinKey(p.machine, p.folder))
-      && !openNames.has(`${p.machine ?? ""}|${p.name}`),
-    );
+    const { sleepingFor, remote } = this.machineGroups(rows, ps);
     const pinDivider = (m) => h_flex().id(`pin-sep-${m ?? "local"}`).h(22).flex_none().px(8).mt(4).gap(6).items_center().text_size(10.5).text_color(t.dim)
       .child(svg("mods/workspace-chrome/pin.svg").size(10).flex_none())
       .child("Pinned")
@@ -983,12 +981,6 @@ export default class Spaces extends View {
 
     this.activeAt = -1;
     let before = pinnedAgentItems.length;
-    const remote = [...new Set([
-      ...rows.map(r => r.w.machine).filter(Boolean),
-      ...pinned.map(p => p.machine).filter(Boolean),
-      ...this.machines.map(m => m.name),
-      ...Object.keys(this.reconnecting),
-    ])].sort();
     const loading = m => {
       const ml = machines().find(k => k.name === m)?.layout;
       return ml === "loading" || (!ml && this.machines.some(k => k.name === m && k.state === "connected"))
@@ -2015,21 +2007,8 @@ export default class Spaces extends View {
       flatBySpace.set(r.w.id, flat);
     }
 
-    const pinnedSpaces = this.pinnedList();
-    const openKeys = new Set(rows.map((r) => where(r.w, ps)));
-    const openNames = new Set(rows.map((r) => `${r.w.machine ?? ""}|${r.w.name}`));
-    const sleepingFor = (m) => pinnedSpaces.filter((p) =>
-      (p.machine ?? null) === m
-      && !openKeys.has(pinKey(p.machine, p.folder))
-      && !openNames.has(`${p.machine ?? ""}|${p.name}`),
-    );
+    const { sleepingFor, remote } = this.machineGroups(rows, ps);
 
-    const remote = [...new Set([
-      ...rows.map((r) => r.w.machine).filter(Boolean),
-      ...pinnedSpaces.map((p) => p.machine).filter(Boolean),
-      ...this.machines.map((m) => m.name),
-      ...Object.keys(this.reconnecting),
-    ])].sort();
     const machineNames = [null, ...remote];
     const loading = (m) => {
       const ml = machines().find((k) => k.name === m)?.layout;

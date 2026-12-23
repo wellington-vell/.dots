@@ -945,6 +945,19 @@ function emitTextWithGitHubRefs(rawText, ctx, style, outTokens) {
 
 const DEFAULT_STYLE = { bold: false, italic: false, strike: false, sup: false, sub: false };
 
+// Where the single ~ or * at `i` is closed again, skipping code. -1 when it is not.
+function closingMark(s, i) {
+  const ch = s[i];
+  for (let k = i + 1; k < s.length; k++) {
+    if (s[k] === "`") {
+      const ce = s.indexOf("`", k + 1);
+      if (ce !== -1) { k = ce; continue; }
+    }
+    if (s[k] === ch && s[k - 1] !== ch && s[k + 1] !== ch && !/\s/.test(s[k - 1])) return k;
+  }
+  return -1;
+}
+
 export function parseInline(text, ctx = {}, style = DEFAULT_STYLE) {
   const s = String(text || "");
   const tokens = [];
@@ -1186,17 +1199,7 @@ export function parseInline(text, ctx = {}, style = DEFAULT_STYLE) {
 
     // Single-tilde strikethrough ~...~ (GFM)
     if (ch === "~" && s[i + 1] && s[i + 1] !== "~" && !/\s/.test(s[i + 1]) && (i === 0 || s[i - 1] !== "~")) {
-      let end = -1;
-      for (let k = i + 1; k < s.length; k++) {
-        if (s[k] === "`") {
-          const ce = s.indexOf("`", k + 1);
-          if (ce !== -1) { k = ce; continue; }
-        }
-        if (s[k] === "~" && s[k - 1] !== "~" && s[k + 1] !== "~" && !/\s/.test(s[k - 1])) {
-          end = k;
-          break;
-        }
-      }
+      const end = closingMark(s, i);
       if (end !== -1) {
         flushText();
         tokens.push(...parseInline(s.slice(i + 1, end), ctx, { ...style, strike: true }));
@@ -1207,17 +1210,7 @@ export function parseInline(text, ctx = {}, style = DEFAULT_STYLE) {
 
     // Italic *...*
     if (ch === "*" && s[i + 1] && s[i + 1] !== "*" && !/\s/.test(s[i + 1])) {
-      let end = -1;
-      for (let k = i + 1; k < s.length; k++) {
-        if (s[k] === "`") {
-          const ce = s.indexOf("`", k + 1);
-          if (ce !== -1) { k = ce; continue; }
-        }
-        if (s[k] === "*" && s[k - 1] !== "*" && s[k + 1] !== "*" && !/\s/.test(s[k - 1])) {
-          end = k;
-          break;
-        }
-      }
+      const end = closingMark(s, i);
       if (end !== -1) {
         flushText();
         tokens.push(...parseInline(s.slice(i + 1, end), ctx, { ...style, italic: true }));

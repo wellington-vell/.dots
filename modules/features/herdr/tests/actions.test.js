@@ -1,0 +1,183 @@
+// What buttons and commands do once clicked: the program they run, and what is left on screen after it answers.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as herdr from "herdr";
+import { flush, mount } from "./support/mount.js";
+import { formatLatexMath } from "../lib/rich/diagrams.js";
+import { parseInline } from "../lib/rich/markdown.js";
+import { parseRichBody } from "../lib/rich/media.js";
+
+const ran = () => herdr.log.exec.map(([cmd, args]) => [cmd, ...args].join(" "));
+const PR = { kind: "pr", repoName: "o/r", repo: "/src/r", number: 7, title: "Fix it" };
+
+async function pullRequest(answer) {
+  const m = await mount("github-view", { props: PR });
+  const v = m.view;
+  Object.assign(v, { pr: { isDraft: true, headRefName: "fix/a b", baseRefName: "main", changedFiles: 2, additions: 3, deletions: 1 }, issue: { title: "Fix it", labels: [{ name: "bug" }] }, prMeta: { id: "P1", headRefOid: "abc" } });
+  v.loads = 0;
+  v.load = () => { v.loads++; };
+  herdr.log.exec.length = 0;
+  herdr.state.exec = async () => answer;
+  return m;
+}
+// name, the click, the flag it holds while running, the command, what it says without a reason
+const BRANCH = [
+  ["mark ready", (v, cx) => v.markReadyForReview(cx), "markingReady", "gh pr ready 7 --repo o/r", "Couldn't mark PR ready for review"],
+  ["update the branch", (v, cx) => v.updatePrBranch(cx), "updatingBranch", "gh pr update-branch 7 --repo o/r", "Couldn't update branch"],
+  ["revert", (v, cx) => v.revertPullRequest(cx), "reverting", "revertPullRequest(input", "Could not create revert pull request"],
+  ["restore the branch", (v, cx) => v.restoreHeadBranch("fix/a b", cx), "branchBusy", "gh api -X POST repos/o/r/git/refs -f ref=refs/heads/fix/a b -f sha=abc", "Could not restore branch fix/a b"],
+  ["delete the branch", (v, cx) => v.deleteHeadBranch("fix/a b", cx), "branchBusy", "gh api -X DELETE repos/o/r/git/refs/heads/fix/a%20b", "Could not delete branch fix/a b"],
+];
+for (const [name, click, flag, command, fallback] of BRANCH) test(`github-view: ${name}`, async () => {
+  const good = { code: 0, stdout: JSON.stringify({ data: { revertPullRequest: { revertPullRequest: { number: 8, title: "Revert it", url: "u" } } } }), stderr: "" };
+  let m = await pullRequest(good);
+  m.view.mergeError = "old";
+  click(m.view, m.cx);
+  assert.ok(m.view[flag]);
+  assert.equal(m.view.mergeError, null);
+  click(m.view, m.cx);
+  await flush();
+  assert.equal(ran().length, 1);
+  assert.ok(ran()[0].includes(command), ran()[0]);
+  assert.ok(!m.view[flag]);
+  assert.equal(m.view.loads, 1);
+  assert.ok(herdr.log.setShared.includes("hub.github.request"));
+  assert.equal(herdr.state.shared["hub.github.mutated"]?.draft, name === "mark ready" ? false : undefined);
+  assert.equal(herdr.log.run.filter(([c]) => c.startsWith("tab.")).length, name === "revert" ? 1 : 0);
+
+  for (const [answer, says] of [[{ code: 1, stdout: "", stderr: "not allowed\nmore" }, "not allowed"], [{ code: 1, stdout: "", stderr: "" }, fallback]]) {
+    m = await pullRequest(answer);
+    click(m.view, m.cx);
+    await flush();
+    assert.equal(m.view.mergeError, says);
+    assert.ok(!m.view[flag]);
+    assert.equal(m.view.loads, 0);
+  }
+  m = await pullRequest(good);
+  click(m.view, m.cx);
+  m.view.seq++;
+  await flush();
+  assert.equal(m.view.loads, 0);
+});
+
+test("github-view: a branch error is told in GitHub's own words", async () => {
+  const m = await pullRequest({ code: 1, stdout: JSON.stringify({ message: "Reference already exists" }), stderr: "gh: HTTP 422" });
+  m.view.restoreHeadBranch("x", m.cx);
+  await flush();
+  assert.equal(m.view.mergeError, "Reference already exists");
+});
+
+test("github-view: what an agent is asked to do names the issue or pull request", async () => {
+  const m = await pullRequest({ code: 0, stdout: "", stderr: "" });
+  const v = m.view;
+  const space = herdr.spaces().find((s) => s.active).id;
+  const conflict = v.buildAgentActionLaunchSpec("conflict"), review = v.buildAgentActionLaunchSpec("review"), issue = v.buildAgentActionLaunchSpec("issue");
+  assert.deepEqual([conflict, review, issue].map((l) => [l.space, l.name, l.folder]), [[space, "resolve #7", "/src/r"], [space, "review #7", "/src/r"], [space, "issue #7", "/src/r"]]);
+  assert.ok(conflict.task.startsWith(`Resolve the merge conflicts on PR #7 in o/r ("Fix it") (https://github.com/o/r/pull/7). Head branch: fix/a b, base branch: main.`), conflict.task);
+  assert.ok(review.task.startsWith(`Perform a thorough code review of PR #7 in o/r ("Fix it") (https://github.com/o/r/pull/7). Head branch: fix/a b, base branch: main. Diff summary: 2 files changed (+3 / -1).`), review.task);
+  assert.ok(issue.task.startsWith(`Work on GitHub issue #7 in o/r ("Fix it") (https://github.com/o/r/issues/7). Labels: bug.`), issue.task);
+});
+
+const find = (el, id) => {
+  if (!el?.$) return null;
+  if (el.$.calls.some(([c, a]) => c === "id" && a[0] === id)) return el;
+  for (const child of el.$.children) { const hit = find(child, id); if (hit) return hit; }
+  return null;
+};
+const click = (el, id) => find(el, id).$.calls.find(([c]) => c === "on_click")[1][0]();
+
+test("rebuilding NixOS opens the same tab from the pull request, the command and the space menu", async () => {
+  const tabs = () => herdr.log.run.filter(([c]) => c === "tab.new").map(([, a]) => a);
+  let m = await mount("github-view", { props: { ...PR, repo: "/home/me/.dots/", repoName: "me/.dots" } });
+  Object.assign(m.view, { pr: { state: "MERGED", headRefName: "x", baseRefName: "main" }, issue: { title: "T", state: "closed" }, loading: false });
+  click(m.render(), "ghv-mb-rebuild");
+  const [first] = tabs();
+  assert.equal(first.name, "NixOS Rebuild");
+  assert.equal(first.folder, "/home/me/.dots");
+  assert.ok(!("space" in first));
+  assert.ok(first.argv[2].includes("git pull --ff-only && sudo nixos-rebuild switch"));
+  const spaces = [{ id: "s9", name: ".dots", folder: "/home/me/.dots", tabs: [], active: true }];
+  m = await mount("status-bar", { over: { spaces } });
+  herdr.state.commands.shift()("nixos-rebuild");
+  await flush();
+  assert.deepEqual(tabs(), [{ ...first, space: "s9" }]);
+  const { SpaceContextMenu } = await import("../config/mods/space-list/picker.js");
+  herdr.log.run.length = 0;
+  const menu = Object.assign(Object.create(SpaceContextMenu.prototype), { spaceId: "s9", spaceName: ".dots", folder: "/home/me/.dots", machine: null, dismiss() {} });
+  click(menu.render(), "sm-rebuild");
+  assert.deepEqual(tabs(), [{ ...first, space: "s9" }]);
+});
+
+test("chat-bar: an answer shows as sent, and is taken back when it does not arrive", async () => {
+  const m = await mount("chat-bar"), v = m.view;
+  const a = { address: "t1", status: "blocked" };
+  let answer = { code: 0, stdout: "", stderr: "" };
+  herdr.state.exec = async (_cmd, args) => (args[0] === "read" ? { code: 1, stdout: "", stderr: "" } : answer);
+  herdr.log.exec.length = 0;
+  v.send(a, ["keys", "t1", "1"], "Yes", m.cx);
+  assert.equal(v.screens.t1.sent, "Yes");
+  await flush();
+  assert.ok(ran().includes("hc keys t1 1"));
+  assert.equal(v.screens.t1.sent, "Yes");
+  v.sendWriteIn(a, { key: "3" }, "hello", m.cx, { submitOpt: { key: "4" } });
+  assert.equal(v.screens.t1.sent, `"hello"`);
+  await flush();
+  for (let i = 0; i < 4; i++) await m.advance(200);
+  assert.deepEqual(ran().filter((c) => !c.includes("read")).slice(-3), ["hc keys t1 3", "hc send --force -- t1 hello", "hc keys t1 4"]);
+  answer = { code: 1, stdout: "", stderr: "gone" };
+  v.send(a, ["keys", "t1", "1"], "Yes", m.cx);
+  await flush();
+  assert.equal(v.screens.t1.sent, null);
+  v.sendWriteIn(a, { key: "3" }, "hello", m.cx);
+  await flush();
+  assert.equal(v.screens.t1.sent, null);
+});
+
+test("changes-panel: stashing passes the message and opens the stash list", async () => {
+  const m = await mount("changes-panel"), v = m.view;
+  let args;
+  Object.assign(v, { root: "/src/r", busy: false, staged: [{ path: "a" }], unstaged: [{ path: "b" }], runGitAction: (list) => { args = list; } });
+  const stash = (fn, message) => { v.message = message; v.collapsed.stashes = true; v.closingSections.add("stashes"); fn(); assert.equal(v.collapsed.stashes, false); assert.ok(!v.closingSections.has("stashes")); return args; };
+  assert.deepEqual(stash(() => v.stashPush(false, m.cx), ""), [["stash", "push"]]);
+  assert.deepEqual(stash(() => v.stashPush(true, m.cx), " wip "), [["stash", "push", "-u", "-m", "wip"]]);
+  assert.deepEqual(stash(() => v.stashStaged(m.cx), "wip"), [["stash", "push", "--staged", "-m", "wip"]]);
+  assert.deepEqual(stash(() => v.stashFile({ path: "n", from: "o" }, m.cx), "wip"), [["stash", "push", "-u", "-m", "wip", "--", "n", "o"]]);
+  args = null;
+  v.staged = [];
+  v.stashStaged(m.cx);
+  v.busy = true;
+  v.stashPush(true, m.cx);
+  v.stashFile({ path: "n" }, m.cx);
+  assert.equal(args, null);
+});
+
+test("search-panel: an emptied search clears its results", async () => {
+  const m = await mount("search-panel"), v = m.view;
+  for (const clear of [() => v.scheduleSearch(m.cx), () => v.runSearch(m.cx)]) {
+    Object.assign(v, { query: " ", files: [{}], totalMatches: 3, truncated: true, loading: true, error: "x" });
+    const seq = v.seq;
+    clear();
+    assert.deepEqual([v.files, v.totalMatches, v.truncated, v.loading, v.error, v.seq], [[], 0, false, false, null, seq + 1]);
+  }
+});
+
+test("latex: fractions, roots and text become plain characters", () => {
+  for (const [tex, plain] of [["\\frac{a}{b}", "a/b"], ["\\frac {a} {b}", "a/b"], ["\\sqrt{x} + \\sqrt[3]{y}", "√(x) + ³√(y)"], ["\\text{if } x \\leq 2", "if x ≤ 2"], ["\\frac{\\sqrt{a}}{b+c}", "√(a)/(b+c)"], ["\\fracx \\frac{a} \\sqrtx", "\\fracx \\frac{a} \\sqrtx"]])
+    assert.equal(formatLatexMath(tex), plain);
+});
+
+test("markdown: emphasis needs a matching end outside code", () => {
+  const styled = (s) => parseInline(s).filter((t) => t.italic || t.bold || t.strike).map((t) => [t.text, t.bold ? "b" : t.strike ? "s" : "i"]);
+  assert.deepEqual(styled("a *b* ~c~ ~~d~~ **e** _f_ __g__"), [["b", "i"], ["c", "s"], ["d", "s"], ["e", "b"], ["f", "i"], ["g", "b"]]);
+  assert.deepEqual(styled("2 * 3 * 4, a~b, snake_case_name, *open"), []);
+  assert.equal(parseInline("*a `*` b*").every((t) => t.italic), true);
+});
+
+test("markdown: every way to write an image is found", () => {
+  const { mediaList } = parseRichBody([
+    "![one](https://x.dev/1.png)", "[![two](https://x.dev/2.png)](https://x.dev)", "![three][ref]", `<img src="https://x.dev/4.png" alt="four">`,
+    "![five](./local.png)", "", "[ref]: https://x.dev/3.png",
+  ].join("\n\n"), "", "o/r");
+  assert.deepEqual(mediaList.map((x) => [x.url, x.alt, x.hint]).sort(), [
+    ["https://github.com/o/r/raw/HEAD/local.png", "five", "image"], ["https://x.dev/1.png", "one", "image"], ["https://x.dev/2.png", "two", "image"], ["https://x.dev/3.png", "three", "image"], ["https://x.dev/4.png", "four", "image"]]);
+});

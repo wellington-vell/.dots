@@ -1,7 +1,8 @@
 // Space context menu (with Customize icon + color swatches) and Icon/Appearance picker dialog.
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { run, props, openOverlay, closeOverlay, theme, shared, setShared, spaces, panes, exec, home } from "herdr";
+import { run, props, openOverlay, closeOverlay, theme, shared, setShared, spaces, panes, exec } from "herdr";
+import { rebuildNixos } from "./lib/workspace.js";
 import {
   MARK,
   EXTRA_COLORS,
@@ -142,17 +143,7 @@ export class SpaceContextMenu {
       .when(!this.machine && (this.spaceName === ".dots" || /(?:^|\/)\.dots$/.test(this.folder)), (el) => el.child(
         item("sm-rebuild", "terminal", "Pull & Rebuild NixOS", false, () => {
           this.dismiss();
-          const folder = this.folder || `${String(home() || "").replace(/\/+$/, "")}/.dots`;
-          run("tab.new", {
-            name: "NixOS Rebuild",
-            space: this.spaceId,
-            folder,
-            argv: [
-              "bash",
-              "-c",
-              'printf "\\033[1;36m==> Pulling & rebuilding NixOS (.#$(hostname))...\\033[0m\\n" && git pull --ff-only && sudo nixos-rebuild switch --flake ".#$(hostname)"',
-            ],
-          });
+          rebuildNixos(this.folder, this.spaceId);
         }),
       ))
       .when(Boolean(this.gitKind), (el) => el

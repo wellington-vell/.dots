@@ -1,6 +1,6 @@
 // What several mods ask about the workspace: where the user is, what a shortcut is called,
 // and whether the sidebar is down to its rail.
-import { spaces, panes, focused, layout, keys, window, shared, run, watchFolder } from "herdr";
+import { spaces, panes, terminals, focused, layout, keys, window, home, shared, setShared, run, watchFolder } from "herdr";
 
 // The last directory seen in each space, for when nothing in it is focused.
 export const spaceCwd = globalThis[Symbol.for("herdr.spaceCwd.v1")] ??= new Map();
@@ -49,17 +49,71 @@ export function findNode(node, id) {
   return null;
 }
 
+// A mod that has read a value once, anywhere, redraws for every later change of it. layout() changes
+// at each step of a panel's animation and terminals() with any title, so only tab-bar and status-bar
+// read them, and publish the parts other mods use. setShared() ignores a value that did not change.
+
+// Match the first visible tab frame, including the active child of a stack.
+function paneFrame(node) {
+  if (!node || node.hidden) return null;
+  if (node.content?.tab && node.content.pane) return node.content.pane;
+  let children = node.children ?? [];
+  if (node.type === "stack") {
+    const visible = children.filter(child => !child.hidden);
+    children = [visible.find(child => child.id === node.active) ?? visible[0]];
+  }
+  for (const child of children) {
+    const frame = paneFrame(child);
+    if (frame) return frame;
+  }
+  return null;
+}
+
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
-export const narrow = () => {
+const isNarrow = (px) => px < 160;
+
+function layoutParts(root) {
+  const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
+  return {
+    name: shared("layout") ?? null,
+    narrow: isNarrow(findNode(root, "sidebar")?.size?.px ?? Infinity),
+    panels: (body?.children ?? []).map((c) => c.id),
+    panelOpen: Boolean(panel && !panel.hidden),
+    panel: body?.active ?? null,
+    headerBelow: paneFrame(root)?.header?.position === "bottom",
+  };
+}
+export const publishLayout = (root) => setShared("hub.layout", layoutParts(root));
+export function publishNarrow(px) {
+  const parts = shared("hub.layout");
+  if (parts) setShared("hub.layout", { ...parts, narrow: isNarrow(px) });
+}
+export function layoutNow() {
+  const parts = shared("hub.layout");
+  return parts && parts.name === (shared("layout") ?? null) ? parts : layoutParts(layout()); // a layout without tab-bar
+}
+
+// Terminals that have a parent or a name of their own, and the parents of those.
+export function publishTerminals() {
+  const all = terminals(), byAddress = new Map(all.map((k) => [k.address, k])), kept = new Set();
+  for (const k of all) {
+    if (k.state !== "live" || !(k.parent || k.name || k.template)) continue;
+    for (let at = k; at && !kept.has(at); at = byAddress.get(at.parent)) kept.add(at);
+  }
+  setShared("hub.terminals", all.filter((k) => kept.has(k)).map(({ address, parent, state, status, name, template, program }) =>
+    ({ address, parent, state, name, template, program, status: parent ? status : null })));
+}
+export const relatedTerminals = () => shared("hub.terminals") ?? terminals();
+
+export function narrow() {
   const h = shared("hub.sidebar.hiding");
-  return h ? Boolean(h.narrow) : (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
-};
+  return Boolean(h ? h.narrow : layoutNow().narrow);
+}
 
 // Whether side panel `id` is closed or behind another. Panels stay alive while hidden.
 export function panelHidden(id) {
-  const root = layout(), body = findNode(root, "panel-body");
-  if (!body?.children?.some((c) => c.id === id)) return false;
-  return Boolean(findNode(root, "panel")?.hidden) || body.active !== id;
+  const { panels, panelOpen, panel } = layoutNow();
+  return panels.includes(id) && !(panelOpen && panel === id);
 }
 
 export const toggleSidebar = () => run("tab-bar.sidebar-rail");
@@ -101,4 +155,34 @@ export function watchRoot(view, root, context, cx) {
       if (context.watch === watch) context.watch = null;
     }
   });
+}
+
+// Opens a tab that pulls and rebuilds this machine's configuration, in its own space when there is one.
+export function rebuildNixos(repo, space) {
+  const norm = (s) => String(s || "").replace(/\/+$/, "");
+  const folder = norm(repo) || `${norm(home())}/.dots`;
+  space ??= spaces().find((s) => !s.machine && (norm(s.folder) === folder || s.name === ".dots"))?.id;
+  run("tab.new", {
+    name: "NixOS Rebuild",
+    ...(space ? { space } : {}),
+    folder,
+    argv: [
+      "bash",
+      "-c",
+      'printf "\\033[1;36m==> Pulling & rebuilding NixOS (.#$(hostname))...\\033[0m\\n" && git pull --ff-only && sudo nixos-rebuild switch --flake ".#$(hostname)"',
+    ],
+  });
+}
+
+// An agent's title without the status glyphs its program puts in front.
+export const cleanAgentTitle = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
+
+// Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie):
+// the folder watch would see it, and every refresh would start the next one.
+export const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+
+// How many files changed in the folder at `key`, for the badge on the Changes button.
+export function publishChanges(key, root, count) {
+  const prev = shared("hub.changes");
+  if (prev?.key !== key || prev?.count !== count) setShared("hub.changes", { key, root, count });
 }

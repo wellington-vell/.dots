@@ -1,8 +1,8 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, terminals, agents, focused, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
+import { spaces, panes, agents, focused, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
 import { published } from "./lib/published.js";
-import { shortcuts, findNode } from "./lib/workspace.js";
+import { cleanAgentTitle, shortcuts, findNode, publishLayout, publishNarrow, relatedTerminals } from "./lib/workspace.js";
 
 // Side panels: panel-rail draws their buttons and sends clicks here.
 const PANELS = ["inbox", "github", "linear", "files", "search", "changes"];
@@ -12,7 +12,6 @@ const DEFAULT_PANEL_W = 392, DEFAULT_SIDEBAR_W = 268;
 // When tabs don't fit, the ones that need you leave the bar last: then finished, working, idle.
 const KEEP = { blocked: 0, done: 1, working: 2 };
 
-const cleanAgentTitle = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 const withAlpha = (color, aa) => (typeof color === "string" && color.startsWith("#") && color.length >= 7 ? color.slice(0, 7) + aa : color);
 
 function tabDisplayName(tab, pane) {
@@ -297,13 +296,19 @@ export default class Tabs extends View {
     return Math.max(180, Math.min(480, Math.round(w)));
   }
 
+  // The sidebar's new mode goes out with its new width; drawn a frame apart, the wide one would show squeezed.
+  resize(id, px) {
+    if (id === "sidebar") publishNarrow(px);
+    run("layout.resize", { id, px });
+  }
+
   animateSize(id, fromPx, toPx, durationMs, { closing = false, onDone = null } = {}, cx) {
     const seq = ++this.animSeq;
     const from = Math.max(1, Math.round(fromPx));
     const to = Math.max(1, Math.round(toPx));
     this.anims[id] = { seq, closing, to };
     if (from === to || durationMs <= 0) {
-      run("layout.resize", { id, px: to });
+      this.resize(id, to);
       delete this.anims[id];
       onDone?.();
       return;
@@ -317,10 +322,10 @@ export default class Tabs extends View {
       const next = Math.max(1, Math.round(from + (to - from) * ease));
       if (next !== last) {
         last = next;
-        run("layout.resize", { id, px: next });
+        this.resize(id, next);
       }
       if (t >= 1) {
-        if (last !== to) run("layout.resize", { id, px: to });
+        if (last !== to) this.resize(id, to);
         delete this.anims[id];
         onDone?.();
         cx2.notify();
@@ -783,6 +788,12 @@ export default class Tabs extends View {
     }
   }
 
+  // Widths only decide which tabs fit, so a new one redraws only when that changes.
+  measured(cx) {
+    const { tabs, roots, drawn, hidden } = this.fitted, now = this.overflow(tabs, roots, drawn);
+    if (now.size !== hidden.size || [...now].some((id) => !hidden.has(id))) cx.notify();
+  }
+
   overflow(tabs, roots, drawn) {
     const hidden = new Set();
     if (!this.stripWidth) return hidden;
@@ -821,7 +832,7 @@ export default class Tabs extends View {
     const stop = (_e, cx) => cx.stop_propagation();
     const issues = published("hub.linear")?.issues ?? [];
     const allPanes = panes();
-    const allTerms = terminals();
+    const allTerms = relatedTerminals();
     const allAgents = agents();
     const focusState = focused();
     const { roots, dfsNodes, desiredTabIds, drawn } = buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusState);
@@ -836,6 +847,7 @@ export default class Tabs extends View {
     for (const id of Object.keys(this.rootWidths)) if (!liveRootIds.has(id)) delete this.rootWidths[id];
 
     const hidden = this.overflow(shown, roots, drawn);
+    this.fitted = { tabs: shown, roots, drawn, hidden };
     const visibleRoots = roots.flatMap((r) => this.pruneVisible(r, hidden));
     const waiting = shown.filter((c) => hidden.has(c.id) && c.status === "blocked").length;
     const button = (id, label, tip, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -878,7 +890,7 @@ export default class Tabs extends View {
       return h_flex().id(`tab-${c.id}`).relative().h(pillH).px(pillPx).gap(pillGap).rounded(pillRadius).items_center().flex_none().cursor_pointer().text_size(fontSize)
         .when(depth === 0 && inGroup, (el) => el.font_medium())
         .tooltip(tabTip)
-        .on_size_change((size, cx) => { if (this.widths[c.id] !== size.width) { this.widths[c.id] = size.width; cx.notify(); } })
+        .on_size_change((size, cx) => { if (this.widths[c.id] !== size.width) { this.widths[c.id] = size.width; this.measured(cx); } })
         .border(1)
         .border_color(isDragged ? t.accent : c.active ? (inGroup ? withAlpha(t.accent, "aa") : t.border) : idleBorder)
         .bg(c.active ? t.raised : idleBg)
@@ -920,7 +932,7 @@ export default class Tabs extends View {
       const statusEl = renderStatus(node.status, true);
       return h_flex().id(`subtab-${node.address}`).h(pillH).px(6).gap(4).rounded(depth >= 2 ? 5 : 6).items_center().flex_none().cursor_pointer()
         .tooltip(tip)
-        .on_size_change((size, cx) => { if (this.widths[node.id] !== size.width) { this.widths[node.id] = size.width; cx.notify(); } })
+        .on_size_change((size, cx) => { if (this.widths[node.id] !== size.width) { this.widths[node.id] = size.width; this.measured(cx); } })
         .border(1)
         .border_color(node.active ? t.accent : withAlpha(t.border, "77"))
         .bg(node.active ? t.raised : withAlpha(t.chrome, "99"))
@@ -942,7 +954,7 @@ export default class Tabs extends View {
           : renderSubPill(node, { depth });
         return isRoot
           ? div().id(`root-${node.id}`).flex_none()
-              .on_size_change((size, cx) => { if (this.rootWidths[node.id] !== size.width) { this.rootWidths[node.id] = size.width; cx.notify(); } })
+              .on_size_change((size) => { this.rootWidths[node.id] = size.width; })
               .child(leaf)
           : leaf;
       }
@@ -982,9 +994,7 @@ export default class Tabs extends View {
         .bg(containerBg)
         .border(1)
         .border_color(containerBorder)
-        .when(isRoot, (el) => el.on_size_change((size, cx) => {
-          if (this.rootWidths[node.id] !== size.width) { this.rootWidths[node.id] = size.width; cx.notify(); }
-        }))
+        .when(isRoot, (el) => el.on_size_change((size) => { this.rootWidths[node.id] = size.width; }))
         .child(headPill)
         .child(connector)
         .children(children.map((ch) => renderTreeItem(ch, depth + 1, true)));
@@ -1003,6 +1013,7 @@ export default class Tabs extends View {
     const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
       ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 10;
+    publishLayout(root);
     this.syncPanel(space, findNode(root, "panel"), findNode(root, "panel-body"), PANELS);
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center()
       .bg(paneDrag && this.paneDrop?.over ? t.accent + "14" : t.chrome)
@@ -1010,7 +1021,7 @@ export default class Tabs extends View {
       .border_color(paneDrag ? (this.paneDrop?.over ? t.accent : t.accent + "55") : t.border)
       .on_scroll_wheel(e => { if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next"); })
       .child(h_flex().id("tab-strip").flex_1().min_w(0).h_full().items_center().gap(GAP).overflow_hidden()
-        .on_size_change((size, cx) => { if (this.stripWidth !== size.width) { this.stripWidth = size.width; cx.notify(); } })
+        .on_size_change((size, cx) => { if (this.stripWidth !== size.width) { this.stripWidth = size.width; this.measured(cx); } })
         .on_window_mouse_move((e, cx) => {
           const zoom = Number(settings()?.zoom) || 1;
           const activePaneDrag = shared("hub.pane.drag");

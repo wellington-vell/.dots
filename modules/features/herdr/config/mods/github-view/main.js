@@ -7,16 +7,17 @@
 
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
-import { spaces, panes, exec, run, home, knownAgents, theme, settings, props, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
+import { spaces, panes, exec, run, knownAgents, theme, settings, props, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
 import { parseRichBody, } from "./lib/rich/media.js";
 import { prewarmBlocks, estimateBlocksHeight } from "./lib/rich/markdown.js";
-import { highlightCode, getCachedHighlight } from "./lib/rich/highlight.js";
+import { getCachedHighlight } from "./lib/rich/highlight.js";
 import { ghTheme } from "./theme.js";
 import Lightbox from "./lib/rich/lightbox.js";
 import { RichView } from "./lib/rich/view.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
 import { ghTabs, ghTabKey, openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
 import { ghCacheGet } from "./lib/gh-cache.js";
+import { rebuildNixos } from "./lib/workspace.js";
 import { InsightsView } from "./insights.js";
 
 const ghCompare = globalThis[Symbol.for("herdr.ghComparePick.v1")] ??= { pick: null };
@@ -2475,16 +2476,7 @@ export default class GhView extends RichView {
         }
 
         // Highlight visible code blocks asynchronously in background via bat.
-        if (codeQueue.length) {
-          cx.spawn(async (cx) => {
-            for (const c of codeQueue) {
-              if (this.seq !== seq) return;
-              const res = await highlightCode(c.code, c.lang, ghPalette.batTheme).catch(() => null);
-              if (res && this.seq === seq) cx.notify();
-            }
-          });
-        }
-
+        this.highlightAll(codeQueue, ghPalette.batTheme, seq, cx);
         this.loadAvatars(avatarUrls, seq, cx);
         await this.loadMedia(allMedia.values(), token, seq, cx);
       } catch (e) {
@@ -2949,62 +2941,56 @@ export default class GhView extends RichView {
             .child(stack?.baseRefName || "main"))));
   }
 
-  markReadyForReview(cx) {
-    if (this.markingReady || !this.p?.repoName || !this.p?.number) return;
-    this.markingReady = true;
+  // Runs a branch button's command. `flag` marks it under way, and its error shows in the merge box.
+  // `done(answer)` may return false for an answer that is no good.
+  runPrAction(cx, flag, args, { busy = true, timeout = 20_000, failed, done }) {
+    this[flag] = busy;
     this.mergeError = null;
     cx.notify();
     const seq = this.seq;
     cx.spawn(async (cx) => {
-      const res = await exec("gh", ["pr", "ready", String(this.p.number), "--repo", this.p.repoName], {
-        cwd: "/tmp",
-        timeout: 20_000,
-      }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      const res = await exec("gh", args, { cwd: "/tmp", timeout }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
       if (this.seq !== seq) return;
-      this.markingReady = false;
-      if (!res || res.code !== 0) {
-        this.mergeError = (res?.stderr || "Couldn't mark PR ready for review").trim().split("\n")[0].slice(0, 200);
-        cx.notify();
-        return;
-      }
-      if (this.pr) this.pr.isDraft = false;
-      const curNum = Number(this.p.number);
-      const now = Date.now();
-      setShared("hub.github.mutated", {
-        at: now,
-        repoName: this.p.repoName,
-        repo: this.p?.repo || null,
-        number: curNum,
-        numbers: [curNum],
-        kind: "pr",
-        draft: false,
-        sourceViewId: this.viewId,
-      });
-      setShared("hub.github.request", now);
-      this.load(cx);
-    });
-  }
-
-  updatePrBranch(cx) {
-    if (this.updatingBranch || !this.p?.repoName || !this.p?.number) return;
-    this.updatingBranch = true;
-    this.mergeError = null;
-    cx.notify();
-    const seq = this.seq;
-    cx.spawn(async (cx) => {
-      const res = await exec("gh", ["pr", "update-branch", String(this.p.number), "--repo", this.p.repoName], {
-        cwd: "/tmp",
-        timeout: 30_000,
-      }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.updatingBranch = false;
-      if (!res || res.code !== 0) {
-        this.mergeError = (res?.stderr || "Couldn't update branch").trim().split("\n")[0].slice(0, 200);
+      this[flag] = null;
+      let answer = null;
+      try { answer = JSON.parse(res?.stdout || "null"); } catch {}
+      if (!res || res.code !== 0 || done?.(answer) === false) {
+        const said = answer?.errors?.[0]?.message || answer?.message;
+        this.mergeError = String(said || res?.stderr || failed).trim().split("\n")[0].slice(0, 200);
         cx.notify();
         return;
       }
       setShared("hub.github.request", Date.now());
       this.load(cx);
+    });
+  }
+
+  markReadyForReview(cx) {
+    if (this.markingReady || !this.p?.repoName || !this.p?.number) return;
+    this.runPrAction(cx, "markingReady", ["pr", "ready", String(this.p.number), "--repo", this.p.repoName], {
+      failed: "Couldn't mark PR ready for review",
+      done: () => {
+        if (this.pr) this.pr.isDraft = false;
+        const curNum = Number(this.p.number);
+        setShared("hub.github.mutated", {
+          at: Date.now(),
+          repoName: this.p.repoName,
+          repo: this.p?.repo || null,
+          number: curNum,
+          numbers: [curNum],
+          kind: "pr",
+          draft: false,
+          sourceViewId: this.viewId,
+        });
+      },
+    });
+  }
+
+  updatePrBranch(cx) {
+    if (this.updatingBranch || !this.p?.repoName || !this.p?.number) return;
+    this.runPrAction(cx, "updatingBranch", ["pr", "update-branch", String(this.p.number), "--repo", this.p.repoName], {
+      timeout: 30_000,
+      failed: "Couldn't update branch",
     });
   }
 
@@ -3134,22 +3120,28 @@ export default class GhView extends RichView {
     });
   }
 
-  buildConflictLaunchSpec() {
+  // `subject` is how a task names this issue or pull request: number, repository, title and link.
+  launchBasics(path) {
     const space = spaces().find((s) => s.active);
-    const folder = this.resolveRepoFolder(space);
     const num = this.p?.number;
     const repoName = this.p?.repoName || "";
+    const title = this.issue?.title || this.p?.title || "";
+    const url = this.issue?.html_url || this.p?.url || (repoName ? `https://github.com/${repoName}/${path}/${num}` : "");
+    const subject = `#${num}${repoName ? ` in ${repoName}` : ""}${title ? ` ("${title}")` : ""}${url ? ` (${url})` : ""}`;
+    return { num, repoName, subject, launch: { space: space?.id, folder: this.resolveRepoFolder(space) } };
+  }
+
+  buildConflictLaunchSpec() {
+    const { num, subject, launch } = this.launchBasics("pull");
     const headRef = this.pr?.headRefName || "";
     const baseRef = this.pr?.baseRefName || "main";
-    const prTitle = this.issue?.title || this.p?.title || "";
-    const prUrl = this.issue?.html_url || this.p?.url || (repoName ? `https://github.com/${repoName}/pull/${num}` : "");
     const isCrossRepo = Boolean(this.prMeta?.isCrossRepository);
     const conflictList = this.conflictFiles?.length
       ? `Conflicting file${this.conflictFiles.length === 1 ? "" : "s"}: ${this.conflictFiles.join(", ")}.`
       : null;
 
     const task = [
-      `Resolve the merge conflicts on PR #${num}${repoName ? ` in ${repoName}` : ""}${prTitle ? ` ("${prTitle}")` : ""}${prUrl ? ` (${prUrl})` : ""}.`,
+      `Resolve the merge conflicts on PR ${subject}.`,
       headRef
         ? `Head branch: ${headRef}, base branch: ${baseRef}${isCrossRepo ? " (cross-repo PR)" : ""}.`
         : `Base branch: ${baseRef}.`,
@@ -3161,18 +3153,13 @@ export default class GhView extends RichView {
       `Inspect both sides of every conflict carefully to preserve intent, resolve all conflicts cleanly, run relevant checks/tests for the affected files, commit the merge resolution, and push to update the PR (ask before any force-push or destructive git action).`,
     ].filter(Boolean).join(" ");
 
-    return { space: space?.id, name: `resolve #${num}`, folder, task, menuTitle: "Resolve conflicts with…", actionLabel: "Resolve conflicts" };
+    return { ...launch, name: `resolve #${num}`, task, menuTitle: "Resolve conflicts with…", actionLabel: "Resolve conflicts" };
   }
 
   buildReviewLaunchSpec() {
-    const space = spaces().find((s) => s.active);
-    const folder = this.resolveRepoFolder(space);
-    const num = this.p?.number;
-    const repoName = this.p?.repoName || "";
+    const { num, repoName, subject, launch } = this.launchBasics("pull");
     const headRef = this.pr?.headRefName || "";
     const baseRef = this.pr?.baseRefName || "main";
-    const prTitle = this.issue?.title || this.p?.title || "";
-    const prUrl = this.issue?.html_url || this.p?.url || (repoName ? `https://github.com/${repoName}/pull/${num}` : "");
     const changedFiles = this.pr?.changedFiles ?? this.pr?.files?.length ?? 0;
     const diffSummary = this.pr
       ? `Diff summary: ${changedFiles} file${changedFiles === 1 ? "" : "s"} changed (+${this.pr.additions ?? 0} / -${this.pr.deletions ?? 0}).`
@@ -3182,7 +3169,7 @@ export default class GhView extends RichView {
       : null;
 
     const task = [
-      `Perform a thorough code review of PR #${num}${repoName ? ` in ${repoName}` : ""}${prTitle ? ` ("${prTitle}")` : ""}${prUrl ? ` (${prUrl})` : ""}.`,
+      `Perform a thorough code review of PR ${subject}.`,
       headRef ? `Head branch: ${headRef}, base branch: ${baseRef}.` : null,
       diffSummary,
       stackInfo,
@@ -3191,16 +3178,11 @@ export default class GhView extends RichView {
       `Present a clear, structured review grouped by severity with exact file:line references and concrete suggestions. Do not post comments or submit a GitHub review unless asked.`,
     ].filter(Boolean).join(" ");
 
-    return { space: space?.id, name: `review #${num}`, folder, task, menuTitle: "Review PR with…", actionLabel: "Start review" };
+    return { ...launch, name: `review #${num}`, task, menuTitle: "Review PR with…", actionLabel: "Start review" };
   }
 
   buildIssueLaunchSpec() {
-    const space = spaces().find((s) => s.active);
-    const folder = this.resolveRepoFolder(space);
-    const num = this.p?.number;
-    const repoName = this.p?.repoName || "";
-    const issueTitle = this.issue?.title || this.p?.title || "";
-    const issueUrl = this.issue?.html_url || this.p?.url || (repoName ? `https://github.com/${repoName}/issues/${num}` : "");
+    const { num, repoName, subject, launch } = this.launchBasics("issues");
     const labels = (this.issue?.labels ?? []).map((l) => l?.name).filter(Boolean);
     const labelLine = labels.length ? `Labels: ${labels.join(", ")}.` : null;
     const milestoneLine = this.sidebar?.milestone?.title ? `Milestone: ${this.sidebar.milestone.title}.` : null;
@@ -3208,7 +3190,7 @@ export default class GhView extends RichView {
     const linkedLine = linkedPrs.length ? `Linked PRs: ${linkedPrs.join(", ")}.` : null;
 
     const task = [
-      `Work on GitHub issue #${num}${repoName ? ` in ${repoName}` : ""}${issueTitle ? ` ("${issueTitle}")` : ""}${issueUrl ? ` (${issueUrl})` : ""}.`,
+      `Work on GitHub issue ${subject}.`,
       labelLine,
       milestoneLine,
       linkedLine,
@@ -3217,7 +3199,7 @@ export default class GhView extends RichView {
       `Understand the requirements thoroughly (ask if anything is ambiguous), plan and implement the changes cleanly, and run relevant checks/tests to verify.`,
     ].filter(Boolean).join(" ");
 
-    return { space: space?.id, name: `issue #${num}`, folder, task, menuTitle: "Work on issue with…", actionLabel: "Work on issue" };
+    return { ...launch, name: `issue #${num}`, task, menuTitle: "Work on issue with…", actionLabel: "Work on issue" };
   }
 
   buildAgentActionLaunchSpec(action) {
@@ -3828,24 +3810,6 @@ export default class GhView extends RichView {
       .children(list.map((a) => this.renderAvatar(a.login || a.name, a.avatarUrl, gh, size)));
   }
 
-  renderCreateSubIssueButton(gh, cx) {
-    if (!this.sidebar?.nodeId) return null;
-    return h_flex().flex_none().rounded(6).overflow_hidden().border_1().border_color(gh.border)
-      .child(h_flex().id("ghv-sub-create").px(10).h(28).gap(6).items_center()
-        .bg(gh.raised).cursor_pointer().hover((s) => s.bg(gh.hover))
-        .tooltip("Create a new sub-issue")
-        .on_click((_e, cx2) => this.openSidebarPicker("createSubIssue", cx2))
-        .child(div().text_size(12.5).font_medium().text_color(gh.fgStrong).child("Create sub-issue")))
-      .child(
-        div().id("ghv-sub-dd").w(24).h(28).flex().items_center().justify_center()
-          .border_l(1).border_color(gh.border).bg(gh.raised)
-          .cursor_pointer().hover((s) => s.bg(gh.hover))
-          .tooltip("Sub-issue actions")
-          .on_click((_e, cx2) => this.openSidebarPicker("subIssueMenu", cx2))
-          .child(svg(ICON.chevronDown).size(12).text_color(gh.fgMuted))
-      );
-  }
-
   renderSubIssuesCard(gh, showAvatars, cx) {
     const list = this.subIssues ?? [];
     if (!list.length) return null;
@@ -3917,31 +3881,35 @@ export default class GhView extends RichView {
         .when(Boolean(subBody), (el) => el.child(subBody)));
   }
 
+  mentionParts(m, gh) {
+    const [icon, color] = m.kind === "pr"
+      ? (m.state === "MERGED" ? [ICON.prMerged, gh.mergedIcon] : m.state === "CLOSED" ? [ICON.prClosed, gh.closedIcon] : m.isDraft ? [ICON.prDraft, gh.draftIcon] : [ICON.prOpen, gh.openIcon])
+      : (m.state === "CLOSED" ? [ICON.issueClosed, gh.mergedIcon] : [ICON.issueOpen, gh.openIcon]);
+    const sameRepo = String(m.repoName || "").toLowerCase() === String(this.p?.repoName || "").toLowerCase();
+    return {
+      icon, color,
+      refText: sameRepo ? `#${m.number}` : `${m.repoName}#${m.number}`,
+      open: () => openGhTab(m.kind, {
+        repoName: m.repoName,
+        repo: sameRepo ? (this.p?.repo || null) : null,
+        number: m.number,
+        title: m.title,
+        url: m.url,
+      }),
+    };
+  }
+
   renderMentionsCard(gh, showAvatars, cx) {
     const list = this.mentions ?? [];
     if (!list.length) return null;
     const curRepo = String(this.p?.repoName || "").toLowerCase();
     const mentionsBody = this.wrapCollapsible("mentions", this.mentionsExpanded, () =>
       v_flex().w_full().children(list.map((m, idx) => {
-        const isPrRef = m.kind === "pr";
-        const icon = isPrRef
-          ? (m.state === "MERGED" ? ICON.prMerged : m.state === "CLOSED" ? ICON.prClosed : m.isDraft ? ICON.prDraft : ICON.prOpen)
-          : (m.state === "CLOSED" ? ICON.issueClosed : ICON.issueOpen);
-        const color = isPrRef
-          ? (m.state === "MERGED" ? gh.mergedIcon : m.state === "CLOSED" ? gh.closedIcon : m.isDraft ? gh.draftIcon : gh.openIcon)
-          : (m.state === "CLOSED" ? gh.mergedIcon : gh.openIcon);
-        const sameRepo = String(m.repoName || "").toLowerCase() === curRepo;
-        const refText = sameRepo ? `#${m.number}` : `${m.repoName}#${m.number}`;
+        const { icon, color, refText, open } = this.mentionParts(m, gh);
         return h_flex().id(`ghv-mention-${idx}`).w_full().px(14).py(10).gap(10).items_center()
           .border_t(1).border_color(gh.borderSubtle)
           .cursor_pointer().hover((s) => s.bg(gh.surface))
-          .on_click(() => openGhTab(m.kind, {
-            repoName: m.repoName,
-            repo: sameRepo ? (this.p?.repo || null) : null,
-            number: m.number,
-            title: m.title,
-            url: m.url,
-          }))
+          .on_click(open)
           .child(svg(icon).size(15).flex_none().text_color(color))
           .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap()
             .child(div().min_w(0).truncate().text_size(13).font_medium().text_color(gh.fgStrong).child(m.title))
@@ -4251,24 +4219,10 @@ export default class GhView extends RichView {
             .when(Boolean(cmBody), (el) => el.child(cmBody));
         }
         const m = en.source;
-        const isPrRef = m.kind === "pr";
-        const icon = isPrRef
-          ? (m.state === "MERGED" ? ICON.prMerged : m.state === "CLOSED" ? ICON.prClosed : m.isDraft ? ICON.prDraft : ICON.prOpen)
-          : (m.state === "CLOSED" ? ICON.issueClosed : ICON.issueOpen);
-        const color = isPrRef
-          ? (m.state === "MERGED" ? gh.mergedIcon : m.state === "CLOSED" ? gh.closedIcon : m.isDraft ? gh.draftIcon : gh.openIcon)
-          : (m.state === "CLOSED" ? gh.mergedIcon : gh.openIcon);
-        const sameRepo = String(m.repoName || "").toLowerCase() === curRepo;
-        const refText = sameRepo ? `#${m.number}` : `${m.repoName}#${m.number}`;
+        const { icon, color, refText, open } = this.mentionParts(m, gh);
         return h_flex().id(`${group.id}-i${idx}`).w_full().gap(8).items_center()
           .cursor_pointer()
-          .on_click(() => openGhTab(m.kind, {
-            repoName: m.repoName,
-            repo: sameRepo ? (this.p?.repo || null) : null,
-            number: m.number,
-            title: m.title,
-            url: m.url,
-          }))
+          .on_click(open)
           .child(svg(icon).size(14).flex_none().text_color(color))
           .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap()
             .child(div().min_w(0).truncate().text_size(13).font_medium().text_color(gh.fgStrong)
@@ -4523,41 +4477,25 @@ export default class GhView extends RichView {
     const p = this.p;
     const prId = this.prMeta?.id;
     if (!p?.repoName || !prId || this.reverting) return;
-    this.reverting = true;
-    this.mergeError = null;
-    cx.notify();
-    const seq = this.seq;
-    cx.spawn(async (cx) => {
-      const mutation = `mutation($id:ID!) {
-        revertPullRequest(input:{ pullRequestId:$id }) {
-          revertPullRequest { number title url }
-        }
-      }`;
-      const r = await exec("gh", ["api", "graphql", "-f", `id=${prId}`, "-f", `query=${mutation}`], { cwd: "/tmp", timeout: 30_000 })
-        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e), stdout: "" }));
-      if (this.seq !== seq) return;
-      this.reverting = false;
-      let rev = null;
-      let errMsg = "";
-      try {
-        const parsed = JSON.parse(r.stdout || "{}");
-        rev = parsed?.data?.revertPullRequest?.revertPullRequest ?? null;
-        if (parsed?.errors?.length) errMsg = String(parsed.errors[0]?.message || "");
-      } catch {}
-      if (r.code !== 0 || !rev?.number) {
-        this.mergeError = (errMsg || r.stderr || "Could not create revert pull request").trim().split("\n")[0].slice(0, 180);
-        cx.notify();
-        return;
+    const mutation = `mutation($id:ID!) {
+      revertPullRequest(input:{ pullRequestId:$id }) {
+        revertPullRequest { number title url }
       }
-      setShared("hub.github.request", Date.now());
-      openGhTab("pr", {
-        repoName: p.repoName,
-        repo: p.repo || null,
-        number: Number(rev.number),
-        title: rev.title || `Revert #${p.number}`,
-        url: rev.url || `https://github.com/${p.repoName}/pull/${rev.number}`,
-      });
-      this.load(cx);
+    }`;
+    this.runPrAction(cx, "reverting", ["api", "graphql", "-f", `id=${prId}`, "-f", `query=${mutation}`], {
+      timeout: 30_000,
+      failed: "Could not create revert pull request",
+      done: (answer) => {
+        const rev = answer?.data?.revertPullRequest?.revertPullRequest;
+        if (!rev?.number) return false;
+        openGhTab("pr", {
+          repoName: p.repoName,
+          repo: p.repo || null,
+          number: Number(rev.number),
+          title: rev.title || `Revert #${p.number}`,
+          url: rev.url || `https://github.com/${p.repoName}/pull/${rev.number}`,
+        });
+      },
     });
   }
 
@@ -4565,54 +4503,19 @@ export default class GhView extends RichView {
     const p = this.p;
     const sha = this.prMeta?.headRefOid;
     if (!p?.repoName || !branchName || !sha || this.branchBusy) return;
-    this.branchBusy = "restore";
-    this.mergeError = null;
-    cx.notify();
-    const seq = this.seq;
-    cx.spawn(async (cx) => {
-      const r = await exec("gh", [
-        "api", "-X", "POST", `repos/${p.repoName}/git/refs`,
-        "-f", `ref=refs/heads/${branchName}`,
-        "-f", `sha=${sha}`,
-      ], { cwd: "/tmp", timeout: 20_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e), stdout: "" }));
-      if (this.seq !== seq) return;
-      this.branchBusy = null;
-      if (r.code !== 0) {
-        let msg = "";
-        try { msg = JSON.parse(r.stdout || "{}")?.message || ""; } catch {}
-        this.mergeError = (msg || r.stderr || `Could not restore branch ${branchName}`).trim().split("\n")[0].slice(0, 180);
-        cx.notify();
-        return;
-      }
-      setShared("hub.github.request", Date.now());
-      this.load(cx);
-    });
+    this.runPrAction(cx, "branchBusy", [
+      "api", "-X", "POST", `repos/${p.repoName}/git/refs`,
+      "-f", `ref=refs/heads/${branchName}`,
+      "-f", `sha=${sha}`,
+    ], { busy: "restore", failed: `Could not restore branch ${branchName}` });
   }
 
   deleteHeadBranch(branchName, cx) {
     const p = this.p;
     if (!p?.repoName || !branchName || this.branchBusy) return;
-    this.branchBusy = "delete";
-    this.mergeError = null;
-    cx.notify();
-    const seq = this.seq;
     const refPath = branchName.split("/").map(encodeURIComponent).join("/");
-    cx.spawn(async (cx) => {
-      const r = await exec("gh", [
-        "api", "-X", "DELETE", `repos/${p.repoName}/git/refs/heads/${refPath}`,
-      ], { cwd: "/tmp", timeout: 20_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e), stdout: "" }));
-      if (this.seq !== seq) return;
-      this.branchBusy = null;
-      if (r.code !== 0) {
-        let msg = "";
-        try { msg = JSON.parse(r.stdout || "{}")?.message || ""; } catch {}
-        this.mergeError = (msg || r.stderr || `Could not delete branch ${branchName}`).trim().split("\n")[0].slice(0, 180);
-        cx.notify();
-        return;
-      }
-      setShared("hub.github.request", Date.now());
-      this.load(cx);
-    });
+    this.runPrAction(cx, "branchBusy", ["api", "-X", "DELETE", `repos/${p.repoName}/git/refs/heads/${refPath}`],
+      { busy: "delete", failed: `Could not delete branch ${branchName}` });
   }
 
   isDotsRepo() {
@@ -4620,21 +4523,12 @@ export default class GhView extends RichView {
       || /(?:^|\/)\.dots$/i.test(String(this.p?.repo || ""));
   }
 
-  rebuildNixos() {
-    const norm = (s) => String(s || "").replace(/\/+$/, "");
-    const folder = norm(this.p?.repo) || `${norm(home())}/.dots`;
-    const allSpaces = spaces();
-    const space = allSpaces.find((s) => !s.machine && (norm(s.folder) === folder || s.name === ".dots")) ?? null;
-    run("tab.new", {
-      name: "NixOS Rebuild",
-      ...(space ? { space: space.id } : {}),
-      folder,
-      argv: [
-        "bash",
-        "-c",
-        'printf "\\033[1;36m==> Pulling & rebuilding NixOS (.#$(hostname))...\\033[0m\\n" && git pull --ff-only && sudo nixos-rebuild switch --flake ".#$(hostname)"',
-      ],
-    });
+  renderMergeError(gh) {
+    return h_flex().id("ghv-merge-err").w_full().px(12).py(8).gap(8).items_center().rounded(6)
+      .bg(gh.delBg).border_1().border_color(gh.delFg)
+      .child(div().flex_1().min_w(0).text_size(12).text_color(gh.delFg).child(this.mergeError))
+      .child(div().id("ghv-merge-err-x").px(6).py(2).rounded(4).text_size(11.5).text_color(gh.delFg).cursor_pointer()
+        .on_click((_e, cx2) => { this.mergeError = null; cx2.notify(); }).child("✕"));
   }
 
   renderMergeBox(gh, mono, showAvatars, checks, failedChecks, pendingChecks, cx) {
@@ -4911,18 +4805,12 @@ export default class GhView extends RichView {
                     .text_size(12).font_semibold().text_color(gh.fg).items_center()
                     .cursor_pointer().hover((s) => s.bg(gh.hover))
                     .tooltip("Open a new terminal in .dots and run git pull --ff-only && sudo nixos-rebuild switch --flake .#$(hostname)")
-                    .on_click(() => this.rebuildNixos())
+                    .on_click(() => rebuildNixos(this.p?.repo))
                     .child(svg("mods/workspace-chrome/terminal.svg").size(12).flex_none().text_color(gh.fgMuted))
                     .child("Pull & Rebuild")
                 ))
             )))
-          .when(Boolean(this.mergeError), (el) => el.child(
-            h_flex().id("ghv-merge-err").w_full().px(12).py(8).gap(8).items_center().rounded(6)
-              .bg(gh.delBg).border_1().border_color(gh.delFg)
-              .child(div().flex_1().min_w(0).text_size(12).text_color(gh.delFg).child(this.mergeError))
-              .child(div().id("ghv-merge-err-x").px(6).py(2).rounded(4).text_size(11.5).text_color(gh.delFg).cursor_pointer()
-                .on_click((_e, cx2) => { this.mergeError = null; cx2.notify(); }).child("✕"))
-          ))
+          .when(Boolean(this.mergeError), (el) => el.child(this.renderMergeError(gh)))
       );
     } else if (state === "CLOSED") {
       rows.push(
@@ -5181,13 +5069,7 @@ export default class GhView extends RichView {
                   .child("Cancel")))
           ))
           // Error banner if merge / ready / update fails
-          .when(Boolean(this.mergeError), (el) => el.child(
-            h_flex().id("ghv-merge-err").w_full().px(12).py(8).gap(8).items_center().rounded(6)
-              .bg(gh.delBg).border_1().border_color(gh.delFg)
-              .child(div().flex_1().min_w(0).text_size(12).text_color(gh.delFg).child(this.mergeError))
-              .child(div().id("ghv-merge-err-x").px(6).py(2).rounded(4).text_size(11.5).text_color(gh.delFg).cursor_pointer()
-                .on_click((_e, cx2) => { this.mergeError = null; cx2.notify(); }).child("✕"))
-          ))
+          .when(Boolean(this.mergeError), (el) => el.child(this.renderMergeError(gh)))
       );
     }
 
@@ -5372,54 +5254,68 @@ export default class GhView extends RichView {
     });
   }
 
+  // Sends a sidebar edit that is already on screen, and takes it back with `undo` if GitHub refuses.
+  // `body` goes to GraphQL as JSON, for values `gh -f` can't pass; its errors come inside a good answer.
+  // `done(answer)` may return false for an answer that is no good either.
+  sendEdit(cx, busyKey, { command, body, failed, undo, done, timeout = 15_000 }) {
+    this.pickerBusy.add(busyKey);
+    const seq = this.seq;
+    const [name, ...args] = body ? ["sh", "-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", JSON.stringify(body)] : command;
+    cx.spawn(async (cx) => {
+      const res = await exec(name, args, { cwd: "/tmp", timeout }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
+      let answer = null;
+      try { answer = JSON.parse(res?.stdout || "null"); } catch {}
+      const refused = body ? answer?.errors?.[0]?.message || "" : "";
+      if (!res || res.code !== 0 || refused || done?.(answer) === false) {
+        undo?.();
+        this.flashSidebarError(`${failed}: ${refused || res?.stderr || "permission denied"}`, cx);
+        setShared("hub.ghView.sidebarTick", Date.now());
+        return;
+      }
+      this.bumpSidebarTick(cx);
+    });
+  }
+
+  setSubIssues(list) {
+    this.subIssues = list;
+    this.subIssuesSummary = { total: list.length, completed: list.filter((s) => s.state === "CLOSED").length, percentCompleted: 0 };
+  }
+
   createSubIssue(title, body, issueTypeId, cx) {
     const parentId = this.sidebar?.nodeId;
     const repoId = this.repoId;
     const cleanTitle = String(title || "").trim();
     if (!parentId || !repoId || !cleanTitle || this.pickerBusy.has("subcreate")) return;
-    this.pickerBusy.add("subcreate");
-    this.bumpSidebarTick(cx);
-    const seq = this.seq;
     const input = { repositoryId: repoId, title: cleanTitle, parentIssueId: parentId };
     if (String(body || "").trim()) input.body = String(body).trim();
     if (issueTypeId) input.issueTypeId = issueTypeId;
-    const payload = JSON.stringify({ query: CREATE_SUB_ISSUE_MUTATION, variables: { input } });
-    cx.spawn(async (cx) => {
-      const res = await exec("sh", ["-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", payload], { cwd: "/tmp", timeout: 20_000 })
-        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete("subcreate");
-      let parsed = null;
-      try { parsed = JSON.parse(res?.stdout || "null"); } catch {}
-      const gqlErr = parsed?.errors?.[0]?.message || "";
-      const created = parsed?.data?.createIssue?.issue;
-      if (!res || res.code !== 0 || gqlErr || !created?.number) {
-        this.flashSidebarError(`Couldn't create sub-issue: ${gqlErr || res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      this.subIssues = [
-        ...(this.subIssues ?? []),
-        {
-          id: created.id || "",
-          number: Number(created.number),
-          title: created.title || cleanTitle,
-          state: String(created.state || "OPEN").toUpperCase(),
-          url: created.url || "",
-          repoName: created.repository?.nameWithOwner || this.p?.repoName || "",
-          issueType: created.issueType?.name ? { name: created.issueType.name, color: String(created.issueType.color || "GRAY").toUpperCase() } : null,
-          assignees: [],
-        },
-      ];
-      this.subIssuesSummary = {
-        total: this.subIssues.length,
-        completed: this.subIssues.filter((s) => s.state === "CLOSED").length,
-        percentCompleted: 0,
-      };
-      this.subIssuesExpanded = true;
-      setShared("hub.github.request", Date.now());
-      this.bumpSidebarTick(cx);
+    this.sendEdit(cx, "subcreate", {
+      body: { query: CREATE_SUB_ISSUE_MUTATION, variables: { input } },
+      timeout: 20_000,
+      failed: "Couldn't create sub-issue",
+      done: (answer) => {
+        const created = answer?.data?.createIssue?.issue;
+        if (!created?.number) return false;
+        this.setSubIssues([
+          ...(this.subIssues ?? []),
+          {
+            id: created.id || "",
+            number: Number(created.number),
+            title: created.title || cleanTitle,
+            state: String(created.state || "OPEN").toUpperCase(),
+            url: created.url || "",
+            repoName: created.repository?.nameWithOwner || this.p?.repoName || "",
+            issueType: created.issueType?.name ? { name: created.issueType.name, color: String(created.issueType.color || "GRAY").toUpperCase() } : null,
+            assignees: [],
+          },
+        ]);
+        this.subIssuesExpanded = true;
+        setShared("hub.github.request", Date.now());
+      },
     });
+    this.bumpSidebarTick(cx);
   }
 
   addExistingSubIssue(target, cx) {
@@ -5429,7 +5325,7 @@ export default class GhView extends RichView {
     if (this.pickerBusy.has(busyKey)) return;
     if ((this.subIssues ?? []).some((s) => s.id === target.id || (s.number === target.number && s.repoName === target.repoName))) return;
     const prev = [...(this.subIssues ?? [])];
-    this.subIssues = [
+    this.setSubIssues([
       ...prev,
       {
         id: target.id,
@@ -5441,41 +5337,20 @@ export default class GhView extends RichView {
         issueType: null,
         assignees: [],
       },
-    ];
-    this.subIssuesSummary = {
-      total: this.subIssues.length,
-      completed: this.subIssues.filter((s) => s.state === "CLOSED").length,
-      percentCompleted: 0,
-    };
+    ]);
     this.subIssuesExpanded = true;
-    this.pickerBusy.add(busyKey);
+    this.sendEdit(cx, busyKey, {
+      body: { query: ADD_SUB_ISSUE_MUTATION, variables: { issueId: parentId, subIssueId: target.id } },
+      failed: `Couldn't link sub-issue #${target.number}`,
+      undo: () => this.setSubIssues(prev),
+      done: (answer) => {
+        const type = answer?.data?.addSubIssue?.subIssue?.issueType;
+        if (type?.name) {
+          this.subIssues = this.subIssues.map((s) => s.id === target.id ? { ...s, issueType: { name: type.name, color: String(type.color || "GRAY").toUpperCase() } } : s);
+        }
+      },
+    });
     this.bumpSidebarTick(cx);
-    const seq = this.seq;
-    const payload = JSON.stringify({
-      query: ADD_SUB_ISSUE_MUTATION,
-      variables: { issueId: parentId, subIssueId: target.id },
-    });
-    cx.spawn(async (cx) => {
-      const res = await exec("sh", ["-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", payload], { cwd: "/tmp", timeout: 15_000 })
-        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete(busyKey);
-      let parsed = null;
-      try { parsed = JSON.parse(res?.stdout || "null"); } catch {}
-      const gqlErr = parsed?.errors?.[0]?.message || "";
-      if (!res || res.code !== 0 || gqlErr) {
-        this.subIssues = prev;
-        this.subIssuesSummary = { total: prev.length, completed: prev.filter((s) => s.state === "CLOSED").length, percentCompleted: 0 };
-        this.flashSidebarError(`Couldn't link sub-issue #${target.number}: ${gqlErr || res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      const sub = parsed?.data?.addSubIssue?.subIssue;
-      if (sub?.issueType?.name) {
-        this.subIssues = this.subIssues.map((s) => s.id === target.id ? { ...s, issueType: { name: sub.issueType.name, color: String(sub.issueType.color || "GRAY").toUpperCase() } } : s);
-      }
-      this.bumpSidebarTick(cx);
-    });
   }
 
   removeSubIssue(sub, cx) {
@@ -5484,67 +5359,27 @@ export default class GhView extends RichView {
     const busyKey = `subrm:${sub.id}`;
     if (this.pickerBusy.has(busyKey)) return;
     const prev = [...(this.subIssues ?? [])];
-    this.subIssues = prev.filter((s) => s.id !== sub.id);
-    this.subIssuesSummary = {
-      total: this.subIssues.length,
-      completed: this.subIssues.filter((s) => s.state === "CLOSED").length,
-      percentCompleted: 0,
-    };
-    this.pickerBusy.add(busyKey);
+    this.setSubIssues(prev.filter((s) => s.id !== sub.id));
+    this.sendEdit(cx, busyKey, {
+      body: { query: REMOVE_SUB_ISSUE_MUTATION, variables: { issueId: parentId, subIssueId: sub.id } },
+      failed: `Couldn't remove sub-issue #${sub.number}`,
+      undo: () => this.setSubIssues(prev),
+    });
     this.bumpSidebarTick(cx);
-    const seq = this.seq;
-    const payload = JSON.stringify({
-      query: REMOVE_SUB_ISSUE_MUTATION,
-      variables: { issueId: parentId, subIssueId: sub.id },
-    });
-    cx.spawn(async (cx) => {
-      const res = await exec("sh", ["-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", payload], { cwd: "/tmp", timeout: 15_000 })
-        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete(busyKey);
-      let gqlErr = "";
-      try { gqlErr = JSON.parse(res?.stdout || "{}")?.errors?.[0]?.message || ""; } catch {}
-      if (!res || res.code !== 0 || gqlErr) {
-        this.subIssues = prev;
-        this.subIssuesSummary = { total: prev.length, completed: prev.filter((s) => s.state === "CLOSED").length, percentCompleted: 0 };
-        this.flashSidebarError(`Couldn't remove sub-issue #${sub.number}: ${gqlErr || res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      this.bumpSidebarTick(cx);
-    });
   }
 
   setIssueType(typeObj, cx) {
     const sb = this.sidebar;
-    if (!sb?.nodeId) return;
-    const busyKey = "issueType";
-    if (this.pickerBusy.has(busyKey)) return;
+    if (!sb?.nodeId || this.pickerBusy.has("issueType")) return;
     const prev = sb.issueType;
     const clearing = !typeObj || (prev && prev.id === typeObj.id);
     sb.issueType = clearing ? null : typeObj;
-    this.pickerBusy.add(busyKey);
+    this.sendEdit(cx, "issueType", {
+      body: { query: UPDATE_ISSUE_TYPE_MUTATION, variables: { issueId: sb.nodeId, issueTypeId: clearing ? null : typeObj.id } },
+      failed: "Couldn't update issue type",
+      undo: () => { sb.issueType = prev; },
+    });
     this.bumpSidebarTick(cx);
-    const seq = this.seq;
-    const payload = JSON.stringify({
-      query: UPDATE_ISSUE_TYPE_MUTATION,
-      variables: { issueId: sb.nodeId, issueTypeId: clearing ? null : typeObj.id },
-    });
-    cx.spawn(async (cx) => {
-      const res = await exec("sh", ["-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", payload], { cwd: "/tmp", timeout: 15_000 })
-        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete(busyKey);
-      let gqlErr = "";
-      try { gqlErr = JSON.parse(res?.stdout || "{}")?.errors?.[0]?.message || ""; } catch {}
-      if (!res || res.code !== 0 || gqlErr) {
-        sb.issueType = prev;
-        this.flashSidebarError(`Couldn't update issue type: ${gqlErr || res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      this.bumpSidebarTick(cx);
-    });
   }
 
   setIssueField(fieldDef, nextVal, cx) {
@@ -5592,28 +5427,12 @@ export default class GhView extends RichView {
           return rank(a.kind) - rank(b.kind);
         })
       : without;
-    this.pickerBusy.add(busyKey);
+    this.sendEdit(cx, busyKey, {
+      body: { query: SET_ISSUE_FIELD_VALUE_MUTATION, variables: { issueId: sb.nodeId, issueFields: [inputObj] } },
+      failed: `Couldn't update ${fieldDef.name}`,
+      undo: () => { sb.issueFields = prevFields; },
+    });
     this.bumpSidebarTick(cx);
-    const seq = this.seq;
-    const payload = JSON.stringify({
-      query: SET_ISSUE_FIELD_VALUE_MUTATION,
-      variables: { issueId: sb.nodeId, issueFields: [inputObj] },
-    });
-    cx.spawn(async (cx) => {
-      const res = await exec("sh", ["-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", payload], { cwd: "/tmp", timeout: 15_000 })
-        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete(busyKey);
-      let gqlErr = "";
-      try { gqlErr = JSON.parse(res?.stdout || "{}")?.errors?.[0]?.message || ""; } catch {}
-      if (!res || res.code !== 0 || gqlErr) {
-        sb.issueFields = prevFields;
-        this.flashSidebarError(`Couldn't update ${fieldDef.name}: ${gqlErr || res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      this.bumpSidebarTick(cx);
-    });
   }
 
   setProjectField(projectItem, fieldDef, nextVal, cx) {
@@ -5673,44 +5492,18 @@ export default class GhView extends RichView {
       }
     }
     if (isStatus) targetProj.status = targetFld.value;
-    this.pickerBusy.add(busyKey);
-    this.bumpSidebarTick(cx);
-    const seq = this.seq;
-    const payload = JSON.stringify(
-      clearing
-        ? {
-            query: CLEAR_PROJECT_FIELD_MUTATION,
-            variables: { projectId: projectItem.projectId, itemId: projectItem.id, fieldId: fieldDef.id },
-          }
-        : {
-            query: UPDATE_PROJECT_FIELD_MUTATION,
-            variables: {
-              projectId: projectItem.projectId,
-              itemId: projectItem.id,
-              fieldId: fieldDef.id,
-              value: gqlValue,
-            },
-          }
-    );
-    cx.spawn(async (cx) => {
-      const res = await exec("sh", ["-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", payload], { cwd: "/tmp", timeout: 15_000 })
-        .catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete(busyKey);
-      let gqlErr = "";
-      try { gqlErr = JSON.parse(res?.stdout || "{}")?.errors?.[0]?.message || ""; } catch {}
-      if (!res || res.code !== 0 || gqlErr) {
-        targetFld.value = prevSnap.value;
-        targetFld.rawValue = prevSnap.rawValue;
-        targetFld.color = prevSnap.color;
-        targetFld.optionId = prevSnap.optionId;
+    const ids = { projectId: projectItem.projectId, itemId: projectItem.id, fieldId: fieldDef.id };
+    this.sendEdit(cx, busyKey, {
+      body: clearing
+        ? { query: CLEAR_PROJECT_FIELD_MUTATION, variables: ids }
+        : { query: UPDATE_PROJECT_FIELD_MUTATION, variables: { ...ids, value: gqlValue } },
+      failed: `Couldn't update ${fieldDef.name}`,
+      undo: () => {
+        Object.assign(targetFld, prevSnap);
         if (isStatus) targetProj.status = prevSnap.value;
-        this.flashSidebarError(`Couldn't update ${fieldDef.name}: ${gqlErr || res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      this.bumpSidebarTick(cx);
+      },
     });
+    this.bumpSidebarTick(cx);
   }
 
   toggleLabel(label, cx) {
@@ -5724,26 +5517,15 @@ export default class GhView extends RichView {
     this.issue.labels = has
       ? prevLabels.filter((l) => String(l.name || "").toLowerCase() !== label.name.toLowerCase())
       : [...prevLabels, { name: label.name, color: label.color || "", description: label.description || "" }];
-    this.pickerBusy.add(busyKey);
-    cx.notify();
-    const seq = this.seq;
-    const [owner, repo] = slug.split("/");
-    const args = has
-      ? ["api", "-X", "DELETE", `repos/${owner}/${repo}/issues/${num}/labels/${encodeURIComponent(label.name)}`]
-      : ["api", "-X", "POST", `repos/${owner}/${repo}/issues/${num}/labels`, "-f", `labels[]=${label.name}`];
-    cx.spawn(async (cx) => {
-      const res = await exec("gh", args, { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete(busyKey);
-      if (!res || res.code !== 0) {
-        if (this.issue) this.issue.labels = prevLabels;
-        this.flashSidebarError(`Couldn't ${has ? "remove" : "add"} label "${label.name}": ${res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      setShared("hub.github.request", Date.now());
-      this.bumpSidebarTick(cx);
+    this.sendEdit(cx, busyKey, {
+      command: has
+        ? ["gh", "api", "-X", "DELETE", `repos/${slug}/issues/${num}/labels/${encodeURIComponent(label.name)}`]
+        : ["gh", "api", "-X", "POST", `repos/${slug}/issues/${num}/labels`, "-f", `labels[]=${label.name}`],
+      failed: `Couldn't ${has ? "remove" : "add"} label "${label.name}"`,
+      undo: () => { if (this.issue) this.issue.labels = prevLabels; },
+      done: () => { setShared("hub.github.request", Date.now()); },
     });
+    cx.notify();
   }
 
   toggleAssignee(user, cx) {
@@ -5758,26 +5540,13 @@ export default class GhView extends RichView {
     this.sidebar.assignees = has
       ? prev.filter((a) => a.login.toLowerCase() !== login.toLowerCase())
       : [...prev, { login, avatarUrl: user.avatarUrl || "" }];
-    this.pickerBusy.add(busyKey);
-    cx.notify();
-    const seq = this.seq;
-    const [owner, repo] = slug.split("/");
-    const args = has
-      ? ["api", "-X", "DELETE", `repos/${owner}/${repo}/issues/${num}/assignees`, "-f", `assignees[]=${login}`]
-      : ["api", "-X", "POST", `repos/${owner}/${repo}/issues/${num}/assignees`, "-f", `assignees[]=${login}`];
-    cx.spawn(async (cx) => {
-      const res = await exec("gh", args, { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete(busyKey);
-      if (!res || res.code !== 0) {
-        if (this.sidebar) this.sidebar.assignees = prev;
-        this.flashSidebarError(`Couldn't update assignee ${login}: ${res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      setShared("hub.github.request", Date.now());
-      this.bumpSidebarTick(cx);
+    this.sendEdit(cx, busyKey, {
+      command: ["gh", "api", "-X", has ? "DELETE" : "POST", `repos/${slug}/issues/${num}/assignees`, "-f", `assignees[]=${login}`],
+      failed: `Couldn't update assignee ${login}`,
+      undo: () => { if (this.sidebar) this.sidebar.assignees = prev; },
+      done: () => { setShared("hub.github.request", Date.now()); },
     });
+    cx.notify();
   }
 
   toggleReviewer(user, cx) {
@@ -5799,28 +5568,16 @@ export default class GhView extends RichView {
         ? prevRevs.map((r) => (r.login.toLowerCase() === login.toLowerCase() ? { ...r, state: "PENDING" } : r))
         : [...prevRevs, { login, avatarUrl: user.avatarUrl || "", state: "PENDING", isTeam: false }];
     }
-    this.pickerBusy.add(busyKey);
-    cx.notify();
-    const seq = this.seq;
-    const [owner, repo] = slug.split("/");
-    const args = removingPending
-      ? ["api", "-X", "DELETE", `repos/${owner}/${repo}/pulls/${num}/requested_reviewers`, "-f", `reviewers[]=${login}`]
-      : ["api", "-X", "POST", `repos/${owner}/${repo}/pulls/${num}/requested_reviewers`, "-f", `reviewers[]=${login}`];
-    cx.spawn(async (cx) => {
-      const res = await exec("gh", args, { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete(busyKey);
-      if (!res || res.code !== 0) {
-        if (this.sidebar) {
-          this.sidebar.reviewers = prevRevs;
-          this.sidebar.suggestedReviewers = prevSugs;
-        }
-        this.flashSidebarError(`Couldn't ${removingPending ? "remove" : "request"} reviewer ${login}: ${res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      this.bumpSidebarTick(cx);
+    this.sendEdit(cx, busyKey, {
+      command: ["gh", "api", "-X", removingPending ? "DELETE" : "POST", `repos/${slug}/pulls/${num}/requested_reviewers`, "-f", `reviewers[]=${login}`],
+      failed: `Couldn't ${removingPending ? "remove" : "request"} reviewer ${login}`,
+      undo: () => {
+        if (!this.sidebar) return;
+        this.sidebar.reviewers = prevRevs;
+        this.sidebar.suggestedReviewers = prevSugs;
+      },
     });
+    cx.notify();
   }
 
   toggleProject(proj, cx) {
@@ -5835,61 +5592,36 @@ export default class GhView extends RichView {
     } else {
       sb.projects = [...prev, { id: "", projectId: proj.id, title: proj.title, url: proj.url || "", status: "" }];
     }
-    this.pickerBusy.add(busyKey);
-    cx.notify();
-    const seq = this.seq;
-    const args = existing
-      ? ["api", "graphql", "-f", `projectId=${proj.id}`, "-f", `itemId=${existing.id}`, "-f", `query=${DELETE_PROJECT_ITEM_MUTATION}`]
-      : ["api", "graphql", "-f", `projectId=${proj.id}`, "-f", `contentId=${sb.nodeId}`, "-f", `query=${ADD_PROJECT_ITEM_MUTATION}`];
-    cx.spawn(async (cx) => {
-      const res = await exec("gh", args, { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete(busyKey);
-      if (!res || res.code !== 0) {
-        sb.projects = prev;
-        this.flashSidebarError(`Couldn't ${existing ? "remove from" : "add to"} project "${proj.title}": ${res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      if (!existing) {
-        try {
-          const itemId = JSON.parse(res.stdout || "{}")?.data?.addProjectV2ItemById?.item?.id;
-          if (itemId) {
-            sb.projects = sb.projects.map((p) => (p.projectId === proj.id ? { ...p, id: itemId } : p));
-          }
-        } catch {}
-      }
-      this.bumpSidebarTick(cx);
+    this.sendEdit(cx, busyKey, {
+      command: ["gh", "api", "graphql", "-f", `projectId=${proj.id}`, ...(existing
+        ? ["-f", `itemId=${existing.id}`, "-f", `query=${DELETE_PROJECT_ITEM_MUTATION}`]
+        : ["-f", `contentId=${sb.nodeId}`, "-f", `query=${ADD_PROJECT_ITEM_MUTATION}`])],
+      failed: `Couldn't ${existing ? "remove from" : "add to"} project "${proj.title}"`,
+      undo: () => { sb.projects = prev; },
+      done: (answer) => {
+        const itemId = answer?.data?.addProjectV2ItemById?.item?.id;
+        if (itemId) sb.projects = sb.projects.map((p) => (p.projectId === proj.id ? { ...p, id: itemId } : p));
+      },
     });
+    cx.notify();
   }
 
   selectMilestone(ms, cx) {
     const slug = this.p?.repoName;
     const num = this.p?.number;
-    if (!slug || !num || !this.sidebar) return;
-    const busyKey = "ms";
-    if (this.pickerBusy.has(busyKey)) return;
+    if (!slug || !num || !this.sidebar || this.pickerBusy.has("ms")) return;
     const prev = this.sidebar.milestone;
     const clearing = !ms || (prev && prev.number === ms.number);
     this.sidebar.milestone = clearing ? null : ms;
-    this.pickerBusy.add(busyKey);
-    this.bumpSidebarTick(cx);
-    const seq = this.seq;
-    const [owner, repo] = slug.split("/");
-    cx.spawn(async (cx) => {
-      const res = clearing
-        ? await exec("sh", ["-c", 'printf \'{"milestone":null}\' | gh api -X PATCH "$1" --input - >/dev/null', "sh", `repos/${owner}/${repo}/issues/${num}`], { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }))
-        : await exec("gh", ["api", "-X", "PATCH", `repos/${owner}/${repo}/issues/${num}`, "-F", `milestone=${ms.number}`], { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete(busyKey);
-      if (!res || res.code !== 0) {
-        if (this.sidebar) this.sidebar.milestone = prev;
-        this.flashSidebarError(`Couldn't update milestone: ${res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      this.bumpSidebarTick(cx);
+    const path = `repos/${slug}/issues/${num}`;
+    this.sendEdit(cx, "ms", {
+      command: clearing
+        ? ["sh", "-c", 'printf \'{"milestone":null}\' | gh api -X PATCH "$1" --input - >/dev/null', "sh", path]
+        : ["gh", "api", "-X", "PATCH", path, "-F", `milestone=${ms.number}`],
+      failed: "Couldn't update milestone",
+      undo: () => { if (this.sidebar) this.sidebar.milestone = prev; },
     });
+    this.bumpSidebarTick(cx);
   }
 
   toggleDevelopmentLink(target, isPr, cx) {
@@ -5903,29 +5635,15 @@ export default class GhView extends RichView {
     sb[listKey] = has
       ? prev.filter((x) => !(x.number === target.number && x.repoName === target.repoName))
       : [...prev, target];
-    this.pickerBusy.add(busyKey);
-    this.bumpSidebarTick(cx);
-    const seq = this.seq;
-    const issueId = isPr ? target.id : sb.nodeId;
-    const prId = isPr ? sb.nodeId : target.id;
-    const query = has ? REMOVE_CLOSE_ISSUE_REF_MUTATION : ADD_CLOSE_ISSUE_REF_MUTATION;
-    cx.spawn(async (cx) => {
-      const res = await exec("gh", [
-        "api", "graphql",
-        "-f", `issueId=${issueId}`,
-        "-f", `prId=${prId}`,
-        "-f", `query=${query}`,
-      ], { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete(busyKey);
-      if (!res || res.code !== 0) {
-        sb[listKey] = prev;
-        this.flashSidebarError(`Couldn't ${has ? "unlink" : "link"} #${target.number}: ${res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      this.bumpSidebarTick(cx);
+    this.sendEdit(cx, busyKey, {
+      command: ["gh", "api", "graphql",
+        "-f", `issueId=${isPr ? target.id : sb.nodeId}`,
+        "-f", `prId=${isPr ? sb.nodeId : target.id}`,
+        "-f", `query=${has ? REMOVE_CLOSE_ISSUE_REF_MUTATION : ADD_CLOSE_ISSUE_REF_MUTATION}`],
+      failed: `Couldn't ${has ? "unlink" : "link"} #${target.number}`,
+      undo: () => { sb[listKey] = prev; },
     });
+    this.bumpSidebarTick(cx);
   }
 
   toggleLockConversation(lockReason, cx) {
@@ -5937,27 +5655,13 @@ export default class GhView extends RichView {
     const reason = nextLocked ? (lockReason || "") : "";
     sb.locked = nextLocked;
     sb.activeLockReason = reason;
-    this.pickerBusy.add("lock");
-    this.bumpSidebarTick(cx);
-    const seq = this.seq;
-    const args = nextLocked
-      ? (reason
-          ? ["api", "graphql", "-f", `id=${sb.nodeId}`, "-f", `reason=${reason}`, "-f", `query=${LOCK_LOCKABLE_MUTATION}`]
-          : ["api", "graphql", "-f", `id=${sb.nodeId}`, "-f", `query=${LOCK_LOCKABLE_MUTATION}`])
-      : ["api", "graphql", "-f", `id=${sb.nodeId}`, "-f", `query=${UNLOCK_LOCKABLE_MUTATION}`];
-    cx.spawn(async (cx) => {
-      const res = await exec("gh", args, { cwd: "/tmp", timeout: 15_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete("lock");
-      if (!res || res.code !== 0) {
-        sb.locked = prevLocked;
-        sb.activeLockReason = prevReason;
-        this.flashSidebarError(`Couldn't ${nextLocked ? "lock" : "unlock"} conversation: ${res?.stderr || "permission denied"}`, cx);
-        setShared("hub.ghView.sidebarTick", Date.now());
-        return;
-      }
-      this.bumpSidebarTick(cx);
+    this.sendEdit(cx, "lock", {
+      command: ["gh", "api", "graphql", "-f", `id=${sb.nodeId}`, ...(reason ? ["-f", `reason=${reason}`] : []),
+        "-f", `query=${nextLocked ? LOCK_LOCKABLE_MUTATION : UNLOCK_LOCKABLE_MUTATION}`],
+      failed: `Couldn't ${nextLocked ? "lock" : "unlock"} conversation`,
+      undo: () => { sb.locked = prevLocked; sb.activeLockReason = prevReason; },
     });
+    this.bumpSidebarTick(cx);
   }
 
   toggleSubscription(cx) {
@@ -6099,6 +5803,47 @@ export default class GhView extends RichView {
               })
               .child(locked ? "Unlock" : "Lock"))));
     }
+
+    // Editor of one date, number or text field. `p` keeps the ids of the two kinds of field apart.
+    const scalarEditor = (p, title, filled, set) => {
+      const saveScalar = () => {
+        const val = String(this.pickerQuery || "").trim();
+        host.enqueueSidebarAction((hCx) => set(val || null, hCx));
+        closeMe();
+      };
+      return v_flex().id(`ghsb-pop-${p}scalar`).size_full().bg(gh.surface).text_color(gh.fg)
+        .track_focus(this.handle)
+        .on_key_down((ev, cx2) => {
+          if (ev.key === "escape") { closeMe(); cx2.stop_propagation(); }
+          else if (ev.key === "enter") { saveScalar(); cx2.stop_propagation(); }
+        })
+        .child(h_flex().flex_none().w_full().px(12).py(8).gap(6).items_center()
+          .bg(gh.raised).border_b(1).border_color(gh.borderSubtle)
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(gh.fgStrong).child(title))
+          .child(div().id(`ghsb-pop-${p}sc-x`).size(20).rounded(4).flex().items_center().justify_center()
+            .cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => closeMe())
+            .child(svg(ICON.x).size(12).text_color(gh.fgMuted))))
+        .child(v_flex().flex_1().w_full().p(12).gap(10)
+          .child(h_flex().w_full().h(30).px(8).rounded(6).items_center().bg(gh.canvas).border_1().border_color(gh.border)
+            .on_mouse_down("left", (_e, cx2) => { try { this.pickerInput.focus(); } catch {} cx2.stop_propagation(); })
+            .child(Input.new(this.pickerInput).flex_1().min_w(0).h_full().text_size(12.5).text_color(gh.fg)))
+          .child(h_flex().w_full().gap(8).justify_end()
+            .when(filled, (el) => el.child(
+              div().id(`ghsb-${p}sc-clr`).px(10).h(28).rounded(6).flex().items_center().justify_center()
+                .bg(gh.raised).border_1().border_color(gh.border).text_size(12).text_color(gh.fgMuted)
+                .cursor_pointer().hover((s) => s.bg(gh.hover))
+                .on_click(() => {
+                  host.enqueueSidebarAction((hCx) => set(null, hCx));
+                  closeMe();
+                })
+                .child("Clear")
+            ))
+            .child(div().id(`ghsb-${p}sc-save`).px(12).h(28).rounded(6).flex().items_center().justify_center()
+              .bg(gh.openBg).text_size(12).font_semibold().text_color("#ffffff")
+              .cursor_pointer().hover((s) => s.opacity(0.9))
+              .on_click(() => saveScalar())
+              .child("Save"))));
+    };
 
     const pickerFrame = (headerTitle, rows, emptyMsg) =>
       v_flex().id(`ghsb-pop-${kind}`).size_full().min_h(0).bg(gh.surface).text_color(gh.fg)
@@ -6398,44 +6143,7 @@ export default class GhView extends RichView {
         return pickerFrame(`Set ${field.name}`, rows, "No options");
       }
 
-      // Scalar field editor (date / number / text)
-      const saveScalar = () => {
-        const val = String(this.pickerQuery || "").trim();
-        host.enqueueSidebarAction((hCx) => host.setIssueField(field, val || null, hCx));
-        closeMe();
-      };
-      return v_flex().id("ghsb-pop-scalar").size_full().bg(gh.surface).text_color(gh.fg)
-        .track_focus(this.handle)
-        .on_key_down((ev, cx2) => {
-          if (ev.key === "escape") { closeMe(); cx2.stop_propagation(); }
-          else if (ev.key === "enter") { saveScalar(); cx2.stop_propagation(); }
-        })
-        .child(h_flex().flex_none().w_full().px(12).py(8).gap(6).items_center()
-          .bg(gh.raised).border_b(1).border_color(gh.borderSubtle)
-          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(gh.fgStrong).child(`Edit ${field.name}`))
-          .child(div().id("ghsb-pop-sc-x").size(20).rounded(4).flex().items_center().justify_center()
-            .cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => closeMe())
-            .child(svg(ICON.x).size(12).text_color(gh.fgMuted))))
-        .child(v_flex().flex_1().w_full().p(12).gap(10)
-          .child(h_flex().w_full().h(30).px(8).rounded(6).items_center().bg(gh.canvas).border_1().border_color(gh.border)
-            .on_mouse_down("left", (_e, cx2) => { try { this.pickerInput.focus(); } catch {} cx2.stop_propagation(); })
-            .child(Input.new(this.pickerInput).flex_1().min_w(0).h_full().text_size(12.5).text_color(gh.fg)))
-          .child(h_flex().w_full().gap(8).justify_end()
-            .when(Boolean(liveVal?.value), (el) => el.child(
-              div().id("ghsb-sc-clr").px(10).h(28).rounded(6).flex().items_center().justify_center()
-                .bg(gh.raised).border_1().border_color(gh.border).text_size(12).text_color(gh.fgMuted)
-                .cursor_pointer().hover((s) => s.bg(gh.hover))
-                .on_click(() => {
-                  host.enqueueSidebarAction((hCx) => host.setIssueField(field, null, hCx));
-                  closeMe();
-                })
-                .child("Clear")
-            ))
-            .child(div().id("ghsb-sc-save").px(12).h(28).rounded(6).flex().items_center().justify_center()
-              .bg(gh.openBg).text_size(12).font_semibold().text_color("#ffffff")
-              .cursor_pointer().hover((s) => s.opacity(0.9))
-              .on_click(() => saveScalar())
-              .child("Save"))));
+      return scalarEditor("", `Edit ${field.name}`, Boolean(liveVal?.value), (val, hCx) => host.setIssueField(field, val, hCx));
     }
 
     if (kind === "projectField") {
@@ -6481,44 +6189,7 @@ export default class GhView extends RichView {
         return pickerFrame(`Select ${liveFld.name.toLowerCase()}`, rows, "No options");
       }
 
-      // Scalar ProjectV2 field editor (number / date / text)
-      const saveScalar = () => {
-        const val = String(this.pickerQuery || "").trim();
-        host.enqueueSidebarAction((hCx) => host.setProjectField(liveProj, liveFld, val || null, hCx));
-        closeMe();
-      };
-      return v_flex().id("ghsb-pop-pscalar").size_full().bg(gh.surface).text_color(gh.fg)
-        .track_focus(this.handle)
-        .on_key_down((ev, cx2) => {
-          if (ev.key === "escape") { closeMe(); cx2.stop_propagation(); }
-          else if (ev.key === "enter") { saveScalar(); cx2.stop_propagation(); }
-        })
-        .child(h_flex().flex_none().w_full().px(12).py(8).gap(6).items_center()
-          .bg(gh.raised).border_b(1).border_color(gh.borderSubtle)
-          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(gh.fgStrong).child(`${liveProj.title} · ${liveFld.name}`))
-          .child(div().id("ghsb-pop-psc-x").size(20).rounded(4).flex().items_center().justify_center()
-            .cursor_pointer().hover((s) => s.bg(gh.hover)).on_click(() => closeMe())
-            .child(svg(ICON.x).size(12).text_color(gh.fgMuted))))
-        .child(v_flex().flex_1().w_full().p(12).gap(10)
-          .child(h_flex().w_full().h(30).px(8).rounded(6).items_center().bg(gh.canvas).border_1().border_color(gh.border)
-            .on_mouse_down("left", (_e, cx2) => { try { this.pickerInput.focus(); } catch {} cx2.stop_propagation(); })
-            .child(Input.new(this.pickerInput).flex_1().min_w(0).h_full().text_size(12.5).text_color(gh.fg)))
-          .child(h_flex().w_full().gap(8).justify_end()
-            .when(Boolean(liveFld.value), (el) => el.child(
-              div().id("ghsb-psc-clr").px(10).h(28).rounded(6).flex().items_center().justify_center()
-                .bg(gh.raised).border_1().border_color(gh.border).text_size(12).text_color(gh.fgMuted)
-                .cursor_pointer().hover((s) => s.bg(gh.hover))
-                .on_click(() => {
-                  host.enqueueSidebarAction((hCx) => host.setProjectField(liveProj, liveFld, null, hCx));
-                  closeMe();
-                })
-                .child("Clear")
-            ))
-            .child(div().id("ghsb-psc-save").px(12).h(28).rounded(6).flex().items_center().justify_center()
-              .bg(gh.openBg).text_size(12).font_semibold().text_color("#ffffff")
-              .cursor_pointer().hover((s) => s.opacity(0.9))
-              .on_click(() => saveScalar())
-              .child("Save"))));
+      return scalarEditor("p", `${liveProj.title} · ${liveFld.name}`, Boolean(liveFld.value), (val, hCx) => host.setProjectField(liveProj, liveFld, val, hCx));
     }
 
     if (kind === "subIssueMenu") {
@@ -7306,7 +6977,7 @@ export default class GhView extends RichView {
           // Right controls
           .child(h_flex().flex_none().gap(6).items_center()
             .when(this.isDotsRepo(), (el) => el.child(
-              headerBtn("ghv-rebuild", "Pull & Rebuild", () => this.rebuildNixos(), "mods/workspace-chrome/terminal.svg")
+              headerBtn("ghv-rebuild", "Pull & Rebuild", () => rebuildNixos(this.p?.repo), "mods/workspace-chrome/terminal.svg")
             ))
             .when(Boolean(p.repoName), (el) => el.child(
               headerBtn("ghv-insights", "Insights", () => openGhInsightsTab({ name: p.repoName, repo: p.repo }), ICON.table)

@@ -1,6 +1,6 @@
 // Project icon auto-detection, caching into ~/.config/herdr-app/data/space-icons/,
 // built-in Herdr icon catalog, appearance storage, and unified space mark rendering.
-import { div, image, svg } from "gpui-kit";
+import { image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { exec, appHome, readTextFile, shared, setShared } from "herdr";
 
