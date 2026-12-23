@@ -8,7 +8,8 @@ import { ghTheme } from "./theme.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
 import { published } from "./lib/published.js";
 import { openGhTab } from "./lib/issue-tabs.js";
-import { ghCacheInsights, ghCacheSync } from "./lib/gh-cache.js";
+import { copyWithFeedback } from "./lib/rich/blocks.js";
+import { ghCacheInsights, ghCacheInsightsReport, ghCacheSync } from "./lib/gh-cache.js";
 
 const ICON = {
   prOpen: "assets/octicons/git-pull-request.svg",
@@ -168,6 +169,30 @@ export class InsightsView {
       } finally {
         this.syncing = false;
         this.load(cx2);
+      }
+    });
+  }
+
+  copyReport(cx) {
+    const slug = this.p?.repoName;
+    if (!slug || this.reporting || checking()) return;
+    this.reporting = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx2) => {
+      try {
+        const report = await ghCacheInsightsReport(slug, {
+          days: this.days,
+          author: this.filterAuthor || undefined,
+          label: this.filterLabel || undefined,
+          cwd: this.p?.repo || undefined,
+        });
+        copyWithFeedback(this, "report", report, cx2);
+      } catch (e) {
+        this.error = `Couldn't write the report: ${String(e?.message ?? e).slice(0, 140)}`;
+      } finally {
+        this.reporting = false;
+        cx2.notify();
       }
     });
   }
@@ -799,6 +824,12 @@ export class InsightsView {
               .text_size(12).font_medium().text_color(gh.fg)
               .on_click((_e, cx2) => this.syncNow(cx2))
               .child(this.syncing ? "Syncing…" : "Sync"))
+            .child(h_flex().id("ins-report").flex_none().px(10).h(28).gap(6).items_center().rounded(6)
+              .bg(gh.raised).border_1().border_color(gh.border).cursor_pointer().hover((st) => st.bg(gh.hover))
+              .text_size(12).font_medium().text_color(gh.fg)
+              .tooltip("Copy these insights as Markdown")
+              .on_click((_e, cx2) => this.copyReport(cx2))
+              .child(this.copiedKey === "report" ? "Copied!" : this.reporting ? "Writing…" : "Copy report"))
             // External GitHub link
             .when(Boolean(slug), (el) => el.child(
               h_flex().id("ins-ext").flex_none().px(8).h(28).items_center().rounded(6)

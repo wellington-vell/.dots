@@ -10,24 +10,8 @@ import { publishTerminals, rebuildNixos, spaceCwd } from "./lib/workspace.js";
 import { hydrateTelemetry, publishReading, recordTelemetry, serializeTelemetry } from "./lib/system-feed.js";
 import { publish } from "./lib/published.js";
 import { ghCacheSnapshot, ghCacheSync, ghCacheBackfill, ghCacheUpsert } from "./lib/gh-cache.js";
+import { linearCacheSnapshot, linearCacheSync } from "./lib/linear-cache.js";
 import { runSmoothTerminalJump } from "./lib/terminal-jump.js";
-
-// Linear goes through the linear CLI (`linear api`), fetching all open issues across all teams.
-const LINEAR_TIMEOUT = 30_000;
-const LINEAR_SYNC_QUERY = `query($after: String) {
-  teams(first: 100) { nodes { name } }
-  issues(first: 100, after: $after, filter: { state: { type: { nin: ["completed", "canceled"] } } }) {
-    pageInfo { hasNextPage endCursor }
-    nodes {
-      identifier title url branchName description priority
-      team { name }
-      state { name type }
-      assignee { name displayName }
-      cycle { name number }
-      project { name }
-    }
-  }
-}`;
 
 const REVIEWS_EVERY = 5 * 60_000;
 const GH_PAGE_SIZE = 30;
@@ -56,6 +40,8 @@ export default class CcStatus extends View {
     this.roots = {};
     this.slugs = {};
     this.backfilling = new Set();
+    this.edited = new Map(); // owner/name -> items waiting for writeThrough
+    this.wrote = new Map();  // owner/name -> when writeThrough last redrew it
     this.busy = false;
     this.ghGen = 0;
     this.refreshQueued = false;
@@ -349,63 +335,81 @@ export default class CcStatus extends View {
     cx.notify();
   }
 
+  // Linear's issues are kept in a local cache; what that has is shown while Linear is asked for the rest.
   linear(cx, _forced = false) {
     if (this.linearBusy) return;
     this.linearBusy = true;
     this.linearStarted = Date.now();
     cx.spawn(async (cx) => {
-      const prev = shared("hub.linear") ?? {};
-      publish("hub.linear", { ...prev, running: true, error: null });
+      let last = shared("hub.linear") ?? {};
+      const read = (res) => ({ teams: res.teams, issues: res.issues, at: res.syncedAt, notConnected: false, error: null });
+      publish("hub.linear", { ...last, running: true, error: null });
       try {
-        let teams = [];
-        const issues = [];
-        let after = null;
-        for (let page = 0; page < 20; page++) {
-          const args = ["api", "--no-input"];
-          if (after) args.push("--variables-json", JSON.stringify({ after }));
-          args.push(LINEAR_SYNC_QUERY);
-          const r = await exec("linear", args, { timeout: LINEAR_TIMEOUT });
-          if (r.code === 4) {
-            publish("hub.linear", { ...prev, running: false, notConnected: true, error: null, failedAt: Date.now() });
-            return;
-          }
-          if (r.code !== 0) {
-            const msg = (r.stderr || r.stdout || `linear exited ${r.code}`).trim().split("\n")[0];
-            throw new Error(msg);
-          }
-          const parsed = JSON.parse(r.stdout || "{}");
-          if (parsed?.errors?.length) throw new Error(String(parsed.errors[0]?.message || "Linear API error").split("\n")[0]);
-          const data = parsed?.data;
-          if (!data) throw new Error("Empty response from linear api");
-          if (page === 0) teams = (data.teams?.nodes ?? []).map((t) => t.name).filter(Boolean);
-          const conn = data.issues ?? {};
-          for (const n of conn.nodes ?? []) {
-            issues.push({
-              identifier: n.identifier ?? "",
-              title: n.title ?? "",
-              team: n.team?.name ?? "",
-              state: n.state?.name ?? "",
-              stateType: n.state?.type ?? "",
-              priority: Number(n.priority) || 0,
-              assignee: n.assignee?.name || n.assignee?.displayName || "",
-              url: n.url ?? "",
-              branchName: n.branchName ?? "",
-              description: (n.description ?? "").slice(0, 600),
-              cycle: n.cycle?.name || (n.cycle?.number != null ? `Cycle ${n.cycle.number}` : ""),
-              project: n.project?.name ?? "",
-            });
-          }
-          if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) break;
-          after = conn.pageInfo.endCursor;
+        if (!last.at) {
+          const cached = await linearCacheSnapshot();
+          if (cached.ok && !cached.notInitialized) publish("hub.linear", last = { ...read(cached), running: true });
         }
-        publish("hub.linear", { teams, issues, at: Date.now(), running: false, notConnected: false, error: null });
+        const res = await linearCacheSync();
+        if (res.notConnected) {
+          publish("hub.linear", { ...last, running: false, notConnected: true, error: null, failedAt: Date.now() });
+          return;
+        }
+        if (!res.ok) throw new Error(res.error);
+        if (res.notInitialized) throw new Error("another sync is under way");
+        publish("hub.linear", { ...read(res), running: false });
       } catch (e) {
-        publish("hub.linear", { ...prev, running: false, error: String(e?.message ?? e).slice(0, 160), failedAt: Date.now() });
+        publish("hub.linear", { ...last, running: false, error: String(e?.message ?? e).slice(0, 160), failedAt: Date.now() });
       } finally {
         this.linearBusy = false;
         cx.notify();
       }
     });
+  }
+
+  // Refreshes items edited on GitHub in the local cache, and what is drawn from it. A repository's
+  // edits go one batch at a time, so that an older answer never lands on top of a newer one.
+  writeThrough({ repoName, repo, numbers }, cx, { redraw = true } = {}) {
+    if (!repoName || checking()) return;
+    const key = repoName.toLowerCase();
+    const waiting = this.edited.get(key);
+    const batch = waiting ?? { numbers: new Set(), redraw: false };
+    for (const n of numbers) batch.numbers.add(n);
+    batch.redraw ||= redraw;
+    if (waiting) return;
+    this.edited.set(key, batch);
+    cx.spawn(async () => {
+      try {
+        while (batch.numbers.size) {
+          const nums = [...batch.numbers];
+          const draw = batch.redraw;
+          batch.numbers.clear();
+          batch.redraw = false;
+          const res = await ghCacheUpsert(repoName, nums, { cwd: repo || undefined });
+          if (!res?.ok || !draw) continue;
+          this.wrote.set(key, Date.now());
+          await this.redrawRepo(repoName);
+        }
+      } finally {
+        this.edited.delete(key);
+      }
+    });
+  }
+
+  // Publishes a repository again from the cache, without asking GitHub.
+  async redrawRepo(slug) {
+    const ofSlug = (gh) => Object.values(gh?.repos ?? {}).filter((e) => String(e?.name || "").toLowerCase() === slug.toLowerCase());
+    const [first] = ofSlug(shared("hub.github"));
+    if (!first) return;
+    const snap = await ghCacheSnapshot(slug, { pageSize: GH_PAGE_SIZE, repoPath: first.repo, cwd: first.repo });
+    if (!snap?.ok || snap.notInitialized) return;
+    const gh = shared("hub.github");
+    const names = new Map(spaces().map((s) => [s.id, s.name]));
+    const repos = { ...gh.repos };
+    for (const { repo } of ofSlug(gh)) {
+      const space = Object.entries(gh.spaceRepos ?? {}).find(([, r]) => r === repo)?.[0] ?? "";
+      repos[repo] = this.buildRepoEntry({ repo, space, spaceName: names.get(space) ?? "" }, slug, snap, { error: gh.repos[repo].error });
+    }
+    publish("hub.github", { ...gh, repos, prs: this.dedupedPrs(repos), at: Math.max(Date.now(), (gh.at ?? 0) + 1) });
   }
 
   syncRequests(cx) {
@@ -442,11 +446,13 @@ export default class CcStatus extends View {
     if (ghMut && typeof ghMut.at === "number" && ghMut.at > this.handled.githubMutated) {
       this.handled.githubMutated = ghMut.at;
       const nums = Array.isArray(ghMut.numbers) && ghMut.numbers.length ? ghMut.numbers : [ghMut.number];
-      if (ghMut.repoName && nums.length && !checking()) {
-        cx.spawn(async () => {
-          await ghCacheUpsert(ghMut.repoName, nums, { cwd: ghMut.repo }).catch(() => null);
-        });
-      }
+      // An item that was only opened has nothing the panel didn't already take from `patch`.
+      this.writeThrough({ repoName: ghMut.repoName, repo: ghMut.repo, numbers: nums }, cx, { redraw: !ghMut.fromLiveLoad });
+    }
+    const edited = shared("hub.github.edited");
+    if (edited?.length) {
+      setShared("hub.github.edited", []);
+      for (const e of edited) this.writeThrough(e, cx);
     }
     const ureq = shared("hub.usage.request") ?? 0;
     if (ureq > this.handled.usage) { this.handled.usage = ureq; this.usage(cx, true); }
@@ -601,7 +607,7 @@ export default class CcStatus extends View {
     }
     this.busy = true;
     const gen = ++this.ghGen;
-    this.lastRun = Date.now();
+    const started = this.lastRun = Date.now();
     cx.spawn(async (cx) => {
       const prev = shared("hub.github") ?? {};
       publish("hub.github", { ...prev, running: true });
@@ -778,6 +784,9 @@ export default class CcStatus extends View {
         const nextAt = Math.max(Date.now(), (shared("hub.github")?.at ?? 0) + 1);
         const next = { repos, spaceRepos, prs: this.dedupedPrs(repos), reviews, at: nextAt, running: false, error: reviewsError };
         publish("hub.github", next);
+        // An edit may have reached the cache after this sync read it.
+        for (const [slug, at] of this.wrote) if (at >= started) await this.redrawRepo(slug);
+        this.wrote.clear();
         this.error = reviewsError;
         for (const item of needsBackfill) {
           this.scheduleBackfill(item.slug, item.repo, cx);

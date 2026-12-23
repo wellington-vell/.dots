@@ -15,6 +15,7 @@ import { mermaidKey } from "./lib/rich/diagrams.js";
 import Lightbox from "./lib/rich/lightbox.js";
 import { RichView } from "./lib/rich/view.js";
 import { ago, isLightHex, openExternal as openExternalUrl } from "./lib/rich/util.js";
+import { linearCacheGet, linearCacheUpsert } from "./lib/linear-cache.js";
 import { linearTabs, linearTabKey, openGhTab, openLinearTab } from "./lib/issue-tabs.js";
 
 const linearCompare = globalThis[Symbol.for("herdr.linearComparePick.v1")] ??= { pick: null };
@@ -337,6 +338,8 @@ export default class LinearView extends RichView {
     this.issue = null;
     this.bodyParsed = { blocks: [], mediaList: [], htmlLinks: new Map() };
     this.comments = [];
+    this.github = [];      // PRs and issues the local cache links to this issue
+    this.cachedAt = null;  // when the copy on screen was synced, or null once Linear answered
     if (!this.initRich(cx)) return;
     this.load(cx);
   }
@@ -366,6 +369,8 @@ export default class LinearView extends RichView {
 
   toggleTaskCheckbox(target, markerOffset, nextChecked, cx) {
     if (!target || typeof target.getBody !== "function" || !target.id) return;
+    // The whole text is sent back, so ticking a box in an old copy would undo newer edits.
+    if (this.cachedAt !== null) return;
     const prevBody = target.getBody();
     if (preprocessLinearMarkdown(prevBody) !== prevBody) return;
     if (typeof prevBody !== "string" || markerOffset < 0 || markerOffset >= prevBody.length) return;
@@ -382,6 +387,7 @@ export default class LinearView extends RichView {
     cx.notify();
 
     const seq = this.seq;
+    const identifier = this.issue?.identifier;
     const isComment = target.kind === "comment";
     const mutation = isComment ? UPDATE_COMMENT_BODY_MUTATION : UPDATE_ISSUE_DESC_MUTATION;
     const vars = isComment ? { id: target.id, body: nextBody } : { id: target.id, description: nextBody };
@@ -389,7 +395,6 @@ export default class LinearView extends RichView {
       const res = await exec("linear", [
         "api", "--no-input", "--variables-json", JSON.stringify(vars), mutation,
       ], { timeout: 20_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
       let ok = Boolean(res && res.code === 0);
       let errMsg = (res?.stderr || res?.stdout || "Linear API error").trim().split("\n")[0];
       if (ok) {
@@ -401,6 +406,8 @@ export default class LinearView extends RichView {
           }
         } catch {}
       }
+      if (ok && identifier) void linearCacheUpsert(identifier);
+      if (this.seq !== seq) return;
       if (!ok) {
         target.setBody(prevBody, prevParsed);
         this.taskError = `Couldn't update checkbox: ${errMsg.slice(0, 120)}`;
@@ -422,6 +429,17 @@ export default class LinearView extends RichView {
     cx.notify();
 
     cx.spawn(async (cx) => {
+      // The local copy is on screen while Linear answers, and stays if it can't.
+      let cachedMedia = [];
+      const cachedPromise = linearCacheGet(id).then((cached) => {
+        if (this.seq !== seq || !cached.found) return null;
+        this.github = cached.github ?? [];
+        if (!this.issue) {
+          this.cachedAt = cached.syncedAt || 0;
+          cachedMedia = this.show(cached.issue, cached.issue.comments?.nodes ?? [], seq, cx);
+        } else cx.notify();
+        return cached.issue;
+      }).catch(() => null);
       try {
         const tokenPromise = exec("linear", ["auth", "token", "--no-input"], { timeout: 10_000 }).catch(() => null);
         let issue = null;
@@ -451,106 +469,120 @@ export default class LinearView extends RichView {
         if (this.seq !== seq) return;
         const token = tokenRes?.code === 0 ? tokenRes.stdout.trim() : "";
 
-        const ln = linearTheme(theme());
-        const allMedia = new Map();
-        const avatarUrls = new Set();
-        const codeQueue = [];
-        const codeSeen = new Set();
-        const mermaidQueue = [];
-        const mermaidSeen = new Set();
-
-        const addMedia = (list) => {
-          for (const m of list ?? []) {
-            if (m?.url && !allMedia.has(m.url)) allMedia.set(m.url, m);
-          }
-        };
-        const collectCode = (blocks) => {
-          for (const b of blocks ?? []) {
-            if (b.type === "code" && b.lang) {
-              const k = highlightKey(b.code, b.lang, ln.batTheme);
-              if (!codeSeen.has(k)) { codeSeen.add(k); codeQueue.push({ code: b.code, lang: b.lang }); }
-            } else if (b.type === "mermaid" && b.code) {
-              const k = mermaidKey(b.code, ln.isLight);
-              if (!mermaidSeen.has(k)) { mermaidSeen.add(k); mermaidQueue.push(b.code); }
-            } else if (b.type === "blockquote") {
-              collectCode(b.blocks);
-            } else if (b.type === "details" && b.open) {
-              collectCode(b.blocks);
-            } else if (b.type === "list") {
-              for (const li of b.items ?? []) collectCode(li.children);
-            }
-          }
-        };
-
-        if (issue.creator?.avatarUrl) avatarUrls.add(issue.creator.avatarUrl);
-        if (issue.assignee?.avatarUrl) avatarUrls.add(issue.assignee.avatarUrl);
-
-        const rawDesc = issue.description ?? "";
-        const bodyParsed = parseRichBody(preprocessLinearMarkdown(rawDesc), "", "");
-        addMedia(bodyParsed.mediaList);
-
-        const rawComments = [...commentById.values()].sort((a, b) =>
-          String(a.createdAt || "").localeCompare(String(b.createdAt || ""))
-        );
-        const mappedComments = rawComments.map((c) => {
-          const author = c.user?.name || c.user?.displayName || c.externalUser?.name || "Someone";
-          const avatarUrl = c.user?.avatarUrl || c.externalUser?.avatarUrl || "";
-          if (avatarUrl) avatarUrls.add(avatarUrl);
-          const rawBody = c.body ?? "";
-          const parsed = parseRichBody(preprocessLinearMarkdown(rawBody), "", "");
-          addMedia(parsed.mediaList);
-          return {
-            id: c.id,
-            parentId: c.parent?.id || null,
-            author,
-            avatarUrl,
-            at: c.createdAt,
-            rawBody,
-            parsed,
-            reactions: groupReactions(c.reactions),
-            replies: [],
-          };
-        });
-
-        const byId = new Map(mappedComments.map((c) => [c.id, c]));
-        const topLevel = [];
-        for (const c of mappedComments) {
-          if (c.parentId && byId.has(c.parentId)) {
-            byId.get(c.parentId).replies.push(c);
-          } else {
-            topLevel.push(c);
-          }
-        }
-
-        this.issue = issue;
-        this.bodyParsed = bodyParsed;
-        this.comments = topLevel;
-
-        prewarmBlocks(bodyParsed.blocks, this.makeLinkCtx(bodyParsed));
-        collectCode(bodyParsed.blocks);
-        for (const c of mappedComments) {
-          prewarmBlocks(c.parsed.blocks, this.makeLinkCtx(c.parsed));
-          collectCode(c.parsed.blocks);
-        }
-
+        const comments = [...commentById.values()];
+        this.cachedAt = null;
         this.loading = false;
-        cx.notify();
-
-        if (mermaidQueue.length) {
-          for (const mCode of mermaidQueue) this.requestMermaid(mCode, ln.isLight, cx);
-        }
-
-        this.highlightAll(codeQueue, ln.batTheme, seq, cx);
-        this.loadAvatars(avatarUrls, seq, cx);
-        await this.loadMedia(allMedia.values(), token, seq, cx);
+        const media = this.show(issue, comments, seq, cx);
+        void cachedPromise.then((cached) => {
+          const known = cached?.updatedAt === issue.updatedAt && cached.comments?.nodes?.length === comments.length;
+          if (!known) return linearCacheUpsert(id);
+        });
+        await this.loadMedia(media, token, seq, cx);
       } catch (e) {
+        await cachedPromise;
         if (this.seq === seq) {
           this.error = String(e?.message ?? e);
           this.loading = false;
           cx.notify();
+          if (this.cachedAt !== null) await this.loadMedia(cachedMedia, "", seq, cx); // those already downloaded
         }
       }
     });
+  }
+
+  // Puts an issue on screen, and returns the images and videos in it.
+  show(issue, commentNodes, seq, cx) {
+    const ln = linearTheme(theme());
+    const allMedia = new Map();
+    const avatarUrls = new Set();
+    const codeQueue = [];
+    const codeSeen = new Set();
+    const mermaidQueue = [];
+    const mermaidSeen = new Set();
+
+    const addMedia = (list) => {
+      for (const m of list ?? []) {
+        if (m?.url && !allMedia.has(m.url)) allMedia.set(m.url, m);
+      }
+    };
+    const collectCode = (blocks) => {
+      for (const b of blocks ?? []) {
+        if (b.type === "code" && b.lang) {
+          const k = highlightKey(b.code, b.lang, ln.batTheme);
+          if (!codeSeen.has(k)) { codeSeen.add(k); codeQueue.push({ code: b.code, lang: b.lang }); }
+        } else if (b.type === "mermaid" && b.code) {
+          const k = mermaidKey(b.code, ln.isLight);
+          if (!mermaidSeen.has(k)) { mermaidSeen.add(k); mermaidQueue.push(b.code); }
+        } else if (b.type === "blockquote") {
+          collectCode(b.blocks);
+        } else if (b.type === "details" && b.open) {
+          collectCode(b.blocks);
+        } else if (b.type === "list") {
+          for (const li of b.items ?? []) collectCode(li.children);
+        }
+      }
+    };
+
+    if (issue.creator?.avatarUrl) avatarUrls.add(issue.creator.avatarUrl);
+    if (issue.assignee?.avatarUrl) avatarUrls.add(issue.assignee.avatarUrl);
+
+    const rawDesc = issue.description ?? "";
+    const bodyParsed = parseRichBody(preprocessLinearMarkdown(rawDesc), "", "");
+    addMedia(bodyParsed.mediaList);
+
+    const rawComments = [...commentNodes].sort((a, b) =>
+      String(a.createdAt || "").localeCompare(String(b.createdAt || ""))
+    );
+    const mappedComments = rawComments.map((c) => {
+      const author = c.user?.name || c.user?.displayName || c.externalUser?.name || "Someone";
+      const avatarUrl = c.user?.avatarUrl || c.externalUser?.avatarUrl || "";
+      if (avatarUrl) avatarUrls.add(avatarUrl);
+      const rawBody = c.body ?? "";
+      const parsed = parseRichBody(preprocessLinearMarkdown(rawBody), "", "");
+      addMedia(parsed.mediaList);
+      return {
+        id: c.id,
+        parentId: c.parent?.id || null,
+        author,
+        avatarUrl,
+        at: c.createdAt,
+        rawBody,
+        parsed,
+        reactions: groupReactions(c.reactions),
+        replies: [],
+      };
+    });
+
+    const byId = new Map(mappedComments.map((c) => [c.id, c]));
+    const topLevel = [];
+    for (const c of mappedComments) {
+      if (c.parentId && byId.has(c.parentId)) {
+        byId.get(c.parentId).replies.push(c);
+      } else {
+        topLevel.push(c);
+      }
+    }
+
+    this.issue = issue;
+    this.bodyParsed = bodyParsed;
+    this.comments = topLevel;
+
+    prewarmBlocks(bodyParsed.blocks, this.makeLinkCtx(bodyParsed));
+    collectCode(bodyParsed.blocks);
+    for (const c of mappedComments) {
+      prewarmBlocks(c.parsed.blocks, this.makeLinkCtx(c.parsed));
+      collectCode(c.parsed.blocks);
+    }
+
+    cx.notify();
+
+    if (mermaidQueue.length) {
+      for (const mCode of mermaidQueue) this.requestMermaid(mCode, ln.isLight, cx);
+    }
+
+    this.highlightAll(codeQueue, ln.batTheme, seq, cx);
+    this.loadAvatars(avatarUrls, seq, cx);
+    return allMedia.values();
   }
 
   renderAvatar(author, avatarUrl, ln, size = 20) {
@@ -917,7 +949,12 @@ export default class LinearView extends RichView {
     const branchName = issue?.branchName || p.branchName || "";
     const priority = issue?.priority ?? p.priority ?? 0;
     const labels = issue?.labels?.nodes ?? [];
-    const attachments = issue?.attachments?.nodes ?? [];
+    const attached = issue?.attachments?.nodes ?? [];
+    const attachedUrls = new Set(attached.map((a) => a.url));
+    const attachments = [...attached, ...this.github.filter((g) => g.url && !attachedUrls.has(g.url)).map((g) => ({
+      id: `${g.repoName}-${g.number}`, title: g.title, url: g.url,
+      subtitle: [`${g.repoName}#${g.number}`, g.draft && g.state === "OPEN" ? "draft" : g.state.toLowerCase()].filter(Boolean).join(" · "),
+    }))];
     const children = issue?.children?.nodes ?? [];
     const due = formatDueDate(issue?.dueDate, issue?.state?.type);
     const cycleLabel = issue?.cycle?.name || (issue?.cycle?.number != null ? `Cycle ${issue.cycle.number}` : "");
@@ -1001,7 +1038,7 @@ export default class LinearView extends RichView {
             .when(this.loading && !issue, (el) => el.child(div().p(24).text_color(ln.fgMuted).child("Loading from Linear…")))
             .when(Boolean(this.error), (el) => el.child(
               div().p(14).w_full().max_w(mainMaxW).rounded(8).bg(ln.delBg).border_1().border_color(ln.delFg)
-                .text_color(ln.delFg).child(`Couldn't load: ${this.error}`)
+                .text_color(ln.delFg).child(this.cachedAt !== null ? `Couldn't reach Linear, so this is the copy from ${ago(this.cachedAt) || "an earlier sync"}: ${this.error}` : `Couldn't load: ${this.error}`)
             ))
             .when(Boolean(issue), (el) => el
               .child(v_flex().flex_none().w_full().max_w(mainMaxW).gap(22)

@@ -15,8 +15,9 @@ import { ghTheme } from "./theme.js";
 import Lightbox from "./lib/rich/lightbox.js";
 import { RichView } from "./lib/rich/view.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
-import { ghTabs, ghTabKey, ghOpenRequests, ghItemOpenKey, openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
-import { ghCacheGet } from "./lib/gh-cache.js";
+import { ghTabs, ghTabKey, ghOpenRequests, ghItemOpenKey, openGhTab, openGhInsightsTab, openLinearTab } from "./lib/issue-tabs.js";
+import { ghCacheGet, ghCacheTouch } from "./lib/gh-cache.js";
+import { linearCacheLinks, linearEnabled } from "./lib/linear-cache.js";
 import {
   REOPEN_FRESH_MS,
   getFreshPrefetch,
@@ -844,6 +845,7 @@ export default class GhView extends RichView {
     this.stackMergeStatus = "";
     this.repoMergeMeta = null;
     this.sidebar = null;
+    this.linearIssues = [];
     this.viewerLogin = "";
     this.subToggling = false;
     this.requestingReviewers = new Set();
@@ -1032,6 +1034,14 @@ export default class GhView extends RichView {
     }
   }
 
+  // Marks this item as edited on GitHub, and the `also` ones of the same repository. Bound to the item
+  // on screen now, which may be another one by the time GitHub answers.
+  cacheTouch() {
+    const { repoName, repo, number } = this.p ?? {};
+    const same = (x) => !x.repoName || x.repoName.toLowerCase() === String(repoName).toLowerCase();
+    return (also = []) => ghCacheTouch(repoName, [number, ...also.filter(same).map((x) => x.number)], repo || null);
+  }
+
   toggleTaskCheckbox(target, markerOffset, nextChecked, cx) {
     if (!target || typeof target.getBody !== "function" || !target.endpoint) return;
     const prevBody = target.getBody();
@@ -1052,6 +1062,7 @@ export default class GhView extends RichView {
     const seq = this.seq;
     const method = target.method || "PATCH";
     const payload = JSON.stringify({ body: nextBody });
+    const touch = this.cacheTouch();
     cx.spawn(async (cx) => {
       const res = await exec("sh", [
         "-c",
@@ -1061,6 +1072,7 @@ export default class GhView extends RichView {
         method,
         target.endpoint,
       ], { cwd: this.p?.repo || undefined, timeout: 20_000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (res?.code === 0) touch();
       if (this.seq !== seq) return;
       if (!res || res.code !== 0) {
         target.setBody(prevBody, prevParsed);
@@ -2243,6 +2255,8 @@ export default class GhView extends RichView {
           }
         }
 
+        this.loadLinearIssues(seq, cx);
+
         // Prewarm inline token caches outside render() so render() never parses markdown.
         const yieldTick = () => new Promise((r) => cx.timer.after(0, () => r()));
         const ghPalette = ghTheme(theme());
@@ -2351,6 +2365,20 @@ export default class GhView extends RichView {
           cx.notify();
         }
       }
+    });
+  }
+
+  // The Linear issues this item belongs to, for the sidebar.
+  loadLinearIssues(seq, cx) {
+    if (checking() || !linearEnabled()) return;
+    const { repoName, number, kind } = this.p;
+    const closes = (this.sidebar?.closingIssues ?? []).filter((i) => i.repoName === repoName).map((i) => i.number);
+    const text = kind === "pr" ? [this.pr?.headRefName, this.issue?.title, this.issue?.body].filter(Boolean).join("\n") : "";
+    cx.spawn(async (cx) => {
+      const res = await linearCacheLinks(repoName, number, { text, closes });
+      if (this.seq !== seq || !res.ok) return;
+      this.linearIssues = res.issues ?? [];
+      cx.notify();
     });
   }
 
@@ -5245,17 +5273,20 @@ export default class GhView extends RichView {
   // Sends a sidebar edit that is already on screen, and takes it back with `undo` if GitHub refuses.
   // `body` goes to GraphQL as JSON, for values `gh -f` can't pass; its errors come inside a good answer.
   // `done(answer)` may return false for an answer that is no good either.
-  sendEdit(cx, busyKey, { command, body, failed, undo, done, timeout = 15_000 }) {
+  // `also(answer)` lists other items the edit changed, to refresh in the local cache with this one.
+  sendEdit(cx, busyKey, { command, body, failed, undo, done, also, timeout = 15_000 }) {
     this.pickerBusy.add(busyKey);
+    const touch = this.cacheTouch();
     const seq = this.seq;
     const [name, ...args] = body ? ["sh", "-c", 'printf "%s" "$1" | gh api graphql --input -', "sh", JSON.stringify(body)] : command;
     cx.spawn(async (cx) => {
       const res = await exec(name, args, { cwd: "/tmp", timeout }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
-      if (this.seq !== seq) return;
-      this.pickerBusy.delete(busyKey);
       let answer = null;
       try { answer = JSON.parse(res?.stdout || "null"); } catch {}
       const refused = body ? answer?.errors?.[0]?.message || "" : "";
+      if (res?.code === 0 && !refused) touch(also?.(answer));
+      if (this.seq !== seq) return;
+      this.pickerBusy.delete(busyKey);
       if (!res || res.code !== 0 || refused || done?.(answer) === false) {
         undo?.();
         this.flashSidebarError(`${failed}: ${refused || res?.stderr || "permission denied"}`, cx);
@@ -5300,8 +5331,8 @@ export default class GhView extends RichView {
           },
         ]);
         this.subIssuesExpanded = true;
-        setShared("hub.github.request", Date.now());
       },
+      also: (answer) => [answer?.data?.createIssue?.issue ?? {}],
     });
     this.bumpSidebarTick(cx);
   }
@@ -5330,6 +5361,7 @@ export default class GhView extends RichView {
     this.sendEdit(cx, busyKey, {
       body: { query: ADD_SUB_ISSUE_MUTATION, variables: { issueId: parentId, subIssueId: target.id } },
       failed: `Couldn't link sub-issue #${target.number}`,
+      also: () => [target],
       undo: () => this.setSubIssues(prev),
       done: (answer) => {
         const type = answer?.data?.addSubIssue?.subIssue?.issueType;
@@ -5351,6 +5383,7 @@ export default class GhView extends RichView {
     this.sendEdit(cx, busyKey, {
       body: { query: REMOVE_SUB_ISSUE_MUTATION, variables: { issueId: parentId, subIssueId: sub.id } },
       failed: `Couldn't remove sub-issue #${sub.number}`,
+      also: () => [sub],
       undo: () => this.setSubIssues(prev),
     });
     this.bumpSidebarTick(cx);
@@ -5511,7 +5544,6 @@ export default class GhView extends RichView {
         : ["gh", "api", "-X", "POST", `repos/${slug}/issues/${num}/labels`, "-f", `labels[]=${label.name}`],
       failed: `Couldn't ${has ? "remove" : "add"} label "${label.name}"`,
       undo: () => { if (this.issue) this.issue.labels = prevLabels; },
-      done: () => { setShared("hub.github.request", Date.now()); },
     });
     cx.notify();
   }
@@ -5532,7 +5564,6 @@ export default class GhView extends RichView {
       command: ["gh", "api", "-X", has ? "DELETE" : "POST", `repos/${slug}/issues/${num}/assignees`, "-f", `assignees[]=${login}`],
       failed: `Couldn't update assignee ${login}`,
       undo: () => { if (this.sidebar) this.sidebar.assignees = prev; },
-      done: () => { setShared("hub.github.request", Date.now()); },
     });
     cx.notify();
   }
@@ -5629,6 +5660,7 @@ export default class GhView extends RichView {
         "-f", `prId=${isPr ? sb.nodeId : target.id}`,
         "-f", `query=${has ? REMOVE_CLOSE_ISSUE_REF_MUTATION : ADD_CLOSE_ISSUE_REF_MUTATION}`],
       failed: `Couldn't ${has ? "unlink" : "link"} #${target.number}`,
+      also: () => [target],
       undo: () => { sb[listKey] = prev; },
     });
     this.bumpSidebarTick(cx);
@@ -5687,6 +5719,7 @@ export default class GhView extends RichView {
     const login = sug?.login;
     if (!login || !this.p?.repoName || !this.p?.number || this.requestingReviewers.has(login)) return;
     this.requestingReviewers.add(login);
+    const touch = this.cacheTouch();
     cx.notify();
     const seq = this.seq;
     cx.spawn(async (cx) => {
@@ -5695,6 +5728,7 @@ export default class GhView extends RichView {
         "--repo", this.p.repoName,
         "--add-reviewer", login,
       ], { cwd: "/tmp", timeout: 20_000 }).catch(() => null);
+      if (res?.code === 0) touch();
       if (this.seq !== seq) return;
       this.requestingReviewers.delete(login);
       if (!res || res.code !== 0) {
@@ -6622,6 +6656,17 @@ export default class GhView extends RichView {
               )),
         { pickerKind: "development" }
       ))
+      .when(this.linearIssues.length > 0, (el) => el.child(section("linear", "Linear",
+        v_flex().w_full().gap(6).children(this.linearIssues.map((li) =>
+          h_flex().id(`ghsb-lin-${li.identifier}`).w_full().gap(7).items_start().cursor_pointer()
+            .tooltip(`${li.identifier} · ${li.state}`)
+            .on_click(() => openLinearTab(li))
+            .child(div().flex_none().text_size(11.5).line_height(1.45).text_color(gh.fgMuted).child(li.identifier))
+            .child(div().flex_1().min_w(0).text_size(12.5).font_semibold().line_height(1.35).text_color(gh.fgStrong)
+              .hover((s) => s.text_color(gh.link).underline())
+              .child(li.title))
+        ))
+      )))
       // 7. Notifications
       .child(section("notifications", "Notifications",
         v_flex().w_full().gap(8)

@@ -5,8 +5,9 @@ description: >-
   cross-references (`gh-cache`) before hitting GitHub's API with `gh`. Use for
   searching issues/PRs (accent-insensitive PT-BR full-text search across titles,
   bodies, and closing comments), verifying issue numbers (`#2045`), inspecting
-  sub-issues/epics/references, or pulling repository insights without burning
-  GitHub API rate limits or context tokens.
+  sub-issues/epics/references, pulling repository insights or a Markdown recap
+  without burning GitHub API rate limits or context tokens. Also covers
+  `linear-cache`, the same for Linear issues (`ENG-123`) and their GitHub PRs.
 ---
 
 # gh-cache: Local SQLite + FTS5 GitHub Cache
@@ -57,6 +58,27 @@ gh-cache upsert 2045
 
 # Repository insights (JSON) over 7/14/30/90 days or all time (0)
 gh-cache insights --days 30 --cwd .
+
+# The same as a Markdown report (weekly recap: merged PRs, closed issues, epics, CI, hotspots)
+gh-cache insights --markdown --days 7 --cwd .
+
+# Maintenance: optimize the FTS5 indexes and shrink the file (`--all`: every cached repository)
+gh-cache vacuum --all
+gh-cache sync --all --max-age 600
+```
+
+## Linear: `linear-cache`
+
+The whole Linear workspace (closed issues and comments too) is mirrored in
+`~/.cache/herdr-linear/linear.sqlite`. Use the `linear` CLI for changes, then
+`linear-cache upsert ENG-123`.
+
+```sh
+linear-cache search "importacao planilha"          # every word, in issues and comments
+linear-cache search "is:open team:Core label:bug"  # also is:closed assignee: project: state:
+linear-cache show ENG-123 --comments               # with its sub-issues and GitHub PRs/issues
+linear-cache links --repo owner/name 2045          # Linear issues of a GitHub PR or issue (JSON)
+linear-cache sync --quiet                          # fetch what changed
 ```
 
 ## Notes

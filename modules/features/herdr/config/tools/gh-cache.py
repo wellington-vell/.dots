@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import io
 import json
 import os
 import re
@@ -187,6 +188,24 @@ query($owner:String!, $name:String!, $first:Int!, $after:String) {{
 }}
 """
 
+COMMENT_PAGE_FRAGMENT = """
+fragment CommentPage on IssueCommentConnection {
+  pageInfo { hasNextPage endCursor }
+  nodes { id author { login } body createdAt updatedAt }
+}
+"""
+
+GQL_ITEM_COMMENTS = f"""
+query($owner:String!, $name:String!, $num:Int!, $after:String) {{
+  repository(owner:$owner, name:$name) {{
+    issueOrPullRequest(number:$num) {{
+      ... on PullRequest {{ commentItems: comments(first: 100, after: $after) {{ ...CommentPage }} }}
+      ... on Issue {{ commentItems: comments(first: 100, after: $after) {{ ...CommentPage }} }}
+    }}
+  }}
+}}
+{COMMENT_PAGE_FRAGMENT}"""
+
 GQL_SINGLE_ITEM = f"""
 query($owner:String!, $name:String!, $num:Int!) {{
   repository(owner:$owner, name:$name) {{
@@ -194,20 +213,16 @@ query($owner:String!, $name:String!, $num:Int!) {{
       __typename
       ... on PullRequest {{
         {PR_OPEN_FIELDS}
-        commentItems: comments(first: 100) {{
-          nodes {{ id author {{ login }} body createdAt updatedAt }}
-        }}
+        commentItems: comments(first: 100) {{ ...CommentPage }}
       }}
       ... on Issue {{
         {ISSUE_FIELDS}
-        commentItems: comments(first: 100) {{
-          nodes {{ id author {{ login }} body createdAt updatedAt }}
-        }}
+        commentItems: comments(first: 100) {{ ...CommentPage }}
       }}
     }}
   }}
 }}
-"""
+{COMMENT_PAGE_FRAGMENT}"""
 
 # ---------------------------------------------------------------------------
 # Utilities
@@ -709,6 +724,11 @@ def upsert_items(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> None:
         return
     for r in rows:
         num = r["number"]
+        # A sync that began before an edit may finish after the edit's own upsert: keep the newer row.
+        if r["updated_ms"]:
+            stored = conn.execute("SELECT updated_ms FROM items WHERE number = ?", (num,)).fetchone()
+            if stored and (stored["updated_ms"] or 0) > r["updated_ms"]:
+                continue
         if r.get("_preserve_ci"):
             prev = conn.execute(
                 "SELECT ci, checks_json, failed_json FROM items WHERE number = ?", (num,)
@@ -1029,7 +1049,19 @@ def upsert_single_item(
         return None
     typename = node.get("__typename")
     item = normalize_pr(node) if typename == "PullRequest" else normalize_issue(node)
-    raw_comments = (node.get("commentItems") or {}).get("nodes") or []
+    page = node.get("commentItems") or {}
+    raw_comments = list(page.get("nodes") or [])
+    for _ in range(9):
+        info = page.get("pageInfo") or {}
+        if not info.get("hasNextPage") or not info.get("endCursor"):
+            break
+        more = run_graphql(
+            GQL_ITEM_COMMENTS,
+            {"owner": owner, "name": name, "num": number, "after": info["endCursor"]},
+            cwd=cwd,
+        )
+        page = (((more.get("data") or {}).get("repository") or {}).get("issueOrPullRequest") or {}).get("commentItems") or {}
+        raw_comments.extend(page.get("nodes") or [])
     comments = [
         {
             "id": str(c["id"]),
@@ -1711,7 +1743,41 @@ def execute_query(
 # ---------------------------------------------------------------------------
 
 
+def synced_dbs() -> list[tuple[str, Path]]:
+    """(owner/name, path) of every cache that has been synced. Opening one item of another
+    repository also leaves a small file there, which is not a mirror to keep up to date."""
+    out = []
+    for path in sorted(CACHE_DIR.glob("*.sqlite")):
+        with contextlib.suppress(sqlite3.Error), contextlib.closing(open_db(path, readonly=True)) as conn:
+            slug = get_meta(conn, "repo")
+            if "/" in slug and int(get_meta(conn, "last_sync_ms", "0") or 0) > 0:
+                out.append((slug, path))
+    return out
+
+
+def run_on_all(args: argparse.Namespace) -> int:
+    """Runs the command on every synced cache, one short line each. One that fails (a repository
+    that was deleted, say) doesn't stop the others, so it only counts as failed when all did."""
+    failed = 0
+    dbs = synced_dbs()
+    for slug, path in dbs:
+        one = argparse.Namespace(**{**vars(args), "all": False, "repo": slug, "db": str(path)})
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                args.func(one)
+            res = json.loads(out.getvalue())
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc)}
+        failed += not res.get("ok")
+        keep = ("ok", "error", "skipped", "busy", "totalIndexed", "beforeBytes", "afterBytes")
+        print(json.dumps({"repo": slug, **{k: res[k] for k in keep if k in res}}), flush=True)
+    return 1 if dbs and failed == len(dbs) else 0
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
+    if getattr(args, "all", False):
+        return run_on_all(args)
     slug = args.repo or detect_repo_slug(args.cwd)
     if not slug or "/" not in slug:
         print(json.dumps({"ok": False, "error": "Could not determine owner/repo"}))
@@ -2461,15 +2527,14 @@ def collect_git_insights(
     }
 
 
-def cmd_insights(args: argparse.Namespace) -> int:
+def compute_insights(args: argparse.Namespace, list_limit: int = 10) -> dict[str, Any]:
+    """Everything the Insights tab and the Markdown report show. `list_limit` caps each list of items."""
     slug = args.repo or detect_repo_slug(args.cwd)
     if not slug or "/" not in slug:
-        print(json.dumps({"ok": False, "error": "Could not determine owner/repo"}))
-        return 1
+        return {"ok": False, "error": "Could not determine owner/repo"}
     db_path = db_path_for(slug, args.db)
     if not db_path.exists():
-        print(json.dumps({"ok": True, "notInitialized": True, "repo": slug}))
-        return 0
+        return {"ok": True, "notInitialized": True, "repo": slug}
 
     days = int(args.days)
     filter_author = (args.author or "").strip().lower()
@@ -2491,8 +2556,7 @@ def cmd_insights(args: argparse.Namespace) -> int:
         )
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc).lower():
-            print(json.dumps({"ok": True, "notInitialized": True, "repo": slug}))
-            return 0
+            return {"ok": True, "notInitialized": True, "repo": slug}
         raise
     finally:
         conn.close()
@@ -2628,6 +2692,7 @@ def cmd_insights(args: argparse.Namespace) -> int:
     stale_issues: list[dict[str, Any]] = []
     epics: list[dict[str, Any]] = []
     recent_merged: list[dict[str, Any]] = []
+    recent_closed: list[dict[str, Any]] = []
     workflow_counts: Counter[str] = Counter()
     stuck_items: list[dict[str, Any]] = []
 
@@ -2852,6 +2917,16 @@ def cmd_insights(args: argparse.Namespace) -> int:
             if state == "CLOSED":
                 if in_closed:
                     issues_closed += 1
+                    recent_closed.append(
+                        {
+                            "kind": "issue",
+                            "number": int(r["number"]),
+                            "title": r["title"],
+                            "author": author,
+                            "url": r["url"],
+                            "closedAt": closed_ms,
+                        }
+                    )
                     bi = bucket_idx(closed_ms)
                     if bi is not None:
                         timeline[bi]["issuesClosed"] += 1
@@ -2915,6 +2990,7 @@ def cmd_insights(args: argparse.Namespace) -> int:
     stale_issues.sort(key=lambda x: x["updatedAt"])
     epics.sort(key=lambda x: (x["subTotal"] - x["subCompleted"], x["subTotal"], x["updatedAt"]), reverse=True)
     recent_merged.sort(key=lambda x: x["mergedAt"], reverse=True)
+    recent_closed.sort(key=lambda x: x["closedAt"], reverse=True)
 
     med_merge = _median(merge_hours)
     p90_merge = _percentile(merge_hours, 0.9)
@@ -2924,76 +3000,152 @@ def cmd_insights(args: argparse.Namespace) -> int:
 
     span_total_days = max(1, bucket_count * bucket_days)
 
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "repo": slug,
-                "period": {"days": days, "startMs": start_ms, "endMs": end_ms, "bucketDays": bucket_days},
-                "filters": {"author": filter_author, "label": filter_label},
-                "cache": {
-                    "totalIndexed": total_indexed,
-                    "commentsIndexed": comments_indexed,
-                    "refsIndexed": refs_cnt,
-                    "backfillDone": backfill_done,
-                    "syncedAt": synced_at,
-                },
-                "workflow": {
-                    "counts": dict(workflow_counts.most_common(8)),
-                    "stuckItems": stuck_items[:8],
-                },
-                "summary": {
-                    "prsMerged": prs_merged,
-                    "prsMergedPrev": prs_merged_prev,
-                    "prsDrafted": prs_drafted,
-                    "prsDraftedPrev": prs_drafted_prev,
-                    "prsOpened": prs_opened,
-                    "prsOpenedPrev": prs_opened_prev,
-                    "prsClosed": prs_closed,
-                    "prsOpenNow": prs_open_now,
-                    "prsDraftNow": prs_draft_now,
-                    "prsCiFailNow": prs_ci_fail_now,
-                    "prsApprovedNow": prs_approved_now,
-                    "prsReviewReqNow": prs_review_req_now,
-                    "issuesOpened": issues_opened,
-                    "issuesOpenedPrev": issues_opened_prev,
-                    "issuesClosed": issues_closed,
-                    "issuesClosedPrev": issues_closed_prev,
-                    "issuesOpenNow": issues_open_now,
-                    "netIssues": issues_opened - issues_closed,
-                    "additions": total_add,
-                    "deletions": total_del,
-                    "avgPrSize": int(round((total_add + total_del) / prs_merged)) if prs_merged else 0,
-                    "commitsPerDay": round(git_info["commits"] / span_total_days, 2) if git_info["available"] else 0,
-                    "commentsInPeriod": comments_in_period,
-                    "medianMergeHours": round(med_merge, 1) if med_merge is not None else None,
-                    "p90MergeHours": round(p90_merge, 1) if p90_merge is not None else None,
-                    "medianCloseHours": round(med_close, 1) if med_close is not None else None,
-                    "activeContributors": len(active_authors),
-                },
-                "timeline": timeline,
-                "contributors": contributors,
-                "labels": top_labels,
-                "epics": epics[:10],
-                "health": {
-                    "failingPrs": failing_prs[:8],
-                    "stalePrs": stale_prs[:8],
-                    "staleIssues": stale_issues[:8],
-                    "recentMerged": recent_merged[:10],
-                },
-                "git": {
-                    "available": git_info["available"],
-                    "commits": git_info["commits"],
-                    "commitsPrev": git_info["commitsPrev"],
-                    "additions": git_info["additions"],
-                    "deletions": git_info["deletions"],
-                    "activeDays": git_info["activeDays"],
-                    "byWeekday": git_info["byWeekday"],
-                    "topAreas": git_info["topAreas"],
-                },
-            }
-        )
-    )
+    return {
+        "ok": True,
+        "repo": slug,
+        "period": {"days": days, "startMs": start_ms, "endMs": end_ms, "bucketDays": bucket_days},
+        "filters": {"author": filter_author, "label": filter_label},
+        "cache": {
+            "totalIndexed": total_indexed,
+            "commentsIndexed": comments_indexed,
+            "refsIndexed": refs_cnt,
+            "backfillDone": backfill_done,
+            "syncedAt": synced_at,
+        },
+        "workflow": {
+            "counts": dict(workflow_counts.most_common(8)),
+            "stuckItems": stuck_items[:8],
+        },
+        "summary": {
+            "prsMerged": prs_merged,
+            "prsMergedPrev": prs_merged_prev,
+            "prsDrafted": prs_drafted,
+            "prsDraftedPrev": prs_drafted_prev,
+            "prsOpened": prs_opened,
+            "prsOpenedPrev": prs_opened_prev,
+            "prsClosed": prs_closed,
+            "prsOpenNow": prs_open_now,
+            "prsDraftNow": prs_draft_now,
+            "prsCiFailNow": prs_ci_fail_now,
+            "prsApprovedNow": prs_approved_now,
+            "prsReviewReqNow": prs_review_req_now,
+            "issuesOpened": issues_opened,
+            "issuesOpenedPrev": issues_opened_prev,
+            "issuesClosed": issues_closed,
+            "issuesClosedPrev": issues_closed_prev,
+            "issuesOpenNow": issues_open_now,
+            "netIssues": issues_opened - issues_closed,
+            "additions": total_add,
+            "deletions": total_del,
+            "avgPrSize": int(round((total_add + total_del) / prs_merged)) if prs_merged else 0,
+            "commitsPerDay": round(git_info["commits"] / span_total_days, 2) if git_info["available"] else 0,
+            "commentsInPeriod": comments_in_period,
+            "medianMergeHours": round(med_merge, 1) if med_merge is not None else None,
+            "p90MergeHours": round(p90_merge, 1) if p90_merge is not None else None,
+            "medianCloseHours": round(med_close, 1) if med_close is not None else None,
+            "activeContributors": len(active_authors),
+        },
+        "timeline": timeline,
+        "contributors": contributors,
+        "labels": top_labels,
+        "epics": epics[:list_limit],
+        "health": {
+            "failingPrs": failing_prs[:8],
+            "stalePrs": stale_prs[:8],
+            "staleIssues": stale_issues[:8],
+            "recentMerged": recent_merged[:list_limit],
+            "recentClosed": recent_closed[:list_limit],
+        },
+        "git": {
+            "available": git_info["available"],
+            "commits": git_info["commits"],
+            "commitsPrev": git_info["commitsPrev"],
+            "additions": git_info["additions"],
+            "deletions": git_info["deletions"],
+            "activeDays": git_info["activeDays"],
+            "byWeekday": git_info["byWeekday"],
+            "topAreas": git_info["topAreas"],
+        },
+    }
+
+
+def _md_text(value: Any) -> str:
+    """A title as inline Markdown: one line, and nothing in it that starts a link, code or HTML."""
+    return re.sub(r"([\\`*\[\]<>])", r"\\\1", " ".join(str(value or "").split()))
+
+
+def _md_hours(hours: float | None) -> str:
+    if hours is None:
+        return "n/a"
+    if hours < 1:
+        return f"{max(1, round(hours * 60))}m"
+    return f"{hours:.1f}h" if hours < 48 else f"{hours / 24:.1f}d"
+
+
+def _md_change(cur: int, prev: int, days: int) -> str:
+    return f" ({cur - prev:+d} vs previous {days}d)" if days > 0 else ""
+
+
+def render_insights_markdown(res: dict[str, Any]) -> str:
+    """The insights as a report to paste into a recap or hand to an agent."""
+    s, health, git = res["summary"], res["health"], res["git"]
+    days = res["period"]["days"]
+    day = lambda ms: datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+    end = res["period"]["endMs"]
+    period = f"last {days} days ({day(res['period']['startMs'])} to {day(end)})" if days > 0 else f"all indexed history (to {day(end)})"
+    out = [f"# {res['repo']}: {period}", ""]
+
+    scope = [f"author @{res['filters']['author']}"] if res["filters"]["author"] else []
+    if res["filters"]["label"]:
+        scope.append(f"label `{res['filters']['label']}`")
+    if scope:
+        out += [f"Filtered to {' and '.join(scope)}.", ""]
+    if not res["cache"]["backfillDone"]:
+        out += ["> The local history is still being downloaded, so older items may be missing.", ""]
+
+    out += [
+        "## Summary",
+        "",
+        f"- Merged PRs: {s['prsMerged']}{_md_change(s['prsMerged'], s['prsMergedPrev'], days)}, +{s['additions']} / -{s['deletions']} lines",
+        f"- Closed issues: {s['issuesClosed']}{_md_change(s['issuesClosed'], s['issuesClosedPrev'], days)}, {s['issuesOpened']} opened",
+        f"- Median merge time: {_md_hours(s['medianMergeHours'])} (p90 {_md_hours(s['p90MergeHours'])}); median issue close time: {_md_hours(s['medianCloseHours'])}",
+        f"- Open now: {s['prsOpenNow']} PRs ({s['prsDraftNow']} drafts, {s['prsCiFailNow']} failing CI), {s['issuesOpenNow']} issues",
+    ]
+    if git["available"]:
+        out.append(f"- Commits: {git['commits']} on {git['activeDays']} active days")
+
+    def section(title: str, rows: list[dict[str, Any]], line: Any, total: int | None = None) -> None:
+        if not rows:
+            return
+        out.extend(["", f"## {title}", ""])
+        out.extend(f"- [#{r['number']}]({r['url']}) {_md_text(r['title'])}{line(r)}" for r in rows)
+        if total is not None and total > len(rows):
+            out.append(f"- …and {total - len(rows)} more")
+
+    by = lambda r: f" (@{r['author']})" if r.get("author") else ""
+    failed = lambda r: ", ".join(_md_text(c.get("name")) for c in r["failed"][:4] if c.get("name"))
+    section("Merged PRs", health["recentMerged"], by, s["prsMerged"])
+    section("Closed issues", health["recentClosed"], lambda r: "", s["issuesClosed"])
+    section("Epic progress", res["epics"], lambda r: f": {r['subCompleted']}/{r['subTotal']} ({r['pct']}%)")
+    section("Failing CI", health["failingPrs"], lambda r: by(r) + (f": {failed(r)}" if failed(r) else ""), s["prsCiFailNow"])
+    section("Blocked", res["workflow"]["stuckItems"], lambda r: f": {', '.join(f'`{t}`' for t in r['tags'])}")
+    section("Stale PRs", health["stalePrs"], lambda r: f": no update for {r['staleDays']} days")
+    if git["topAreas"]:
+        out += ["", "## Git hotspots", ""]
+        out += [f"- `{a['area']}`: {a['commits']} commits, +{a['additions']} / -{a['deletions']}" for a in git["topAreas"]]
+    return "\n".join(out) + "\n"
+
+
+def cmd_insights(args: argparse.Namespace) -> int:
+    if not getattr(args, "markdown", False):
+        res = compute_insights(args)
+        print(json.dumps(res))
+        return 0 if res["ok"] else 1
+    res = compute_insights(args, list_limit=30)
+    if not res["ok"] or res.get("notInitialized"):
+        print(res.get("error") or f"Cache not initialized for {res['repo']}. Run: gh-cache sync --repo {res['repo']}", file=sys.stderr)
+        return 1
+    print(render_insights_markdown(res), end="")
     return 0
 
 
@@ -3038,6 +3190,39 @@ def cmd_stats(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def vacuum_db(path: Path, fts_tables: tuple[str, ...]) -> dict[str, Any]:
+    """Merges the FTS5 indexes and gives the file's unused pages back. Waits its turn behind a sync."""
+    with file_lock(path.with_suffix(".sync.lock"), timeout=60.0) as sync_free, file_lock(
+        path.with_suffix(".backfill.lock"), blocking=False
+    ) as backfill_free:
+        if not (sync_free and backfill_free):
+            return {"ok": True, "busy": True}
+        # Checkpoint first, so the size before counts what is still in the WAL.
+        with contextlib.closing(sqlite3.connect(str(path), timeout=30.0, isolation_level=None)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            before = path.stat().st_size
+            for table in fts_tables:
+                conn.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
+            conn.execute("VACUUM")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return {"ok": True, "beforeBytes": before, "afterBytes": path.stat().st_size}
+
+
+def cmd_vacuum(args: argparse.Namespace) -> int:
+    if args.all:
+        return run_on_all(args)
+    slug = args.repo or detect_repo_slug(args.cwd)
+    if not slug or "/" not in slug:
+        print(json.dumps({"ok": False, "error": "Could not determine owner/repo"}))
+        return 1
+    db_path = db_path_for(slug, args.db)
+    if not db_path.exists():
+        print(json.dumps({"ok": True, "notInitialized": True, "repo": slug}))
+        return 0
+    print(json.dumps({"repo": slug, **vacuum_db(db_path, ("items_fts", "comments_fts"))}))
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Local SQLite + FTS5 cache for GitHub Issues & PRs")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -3058,6 +3243,7 @@ def main() -> int:
     p_sync.add_argument("--space", default="")
     p_sync.add_argument("--space-name", default="")
     p_sync.add_argument("--repo-path", default="")
+    p_sync.add_argument("--all", action="store_true", help="Sync every repository already in the cache")
     p_sync.set_defaults(func=cmd_sync)
 
     p_snapshot = sub.add_parser("snapshot", help="Fast read-only snapshot from local SQLite cache")
@@ -3116,17 +3302,24 @@ def main() -> int:
     p_insights.add_argument("--days", type=int, default=30, help="Lookback window in days (0 = all time)")
     p_insights.add_argument("--author", default="", help="Filter insights to a single author/assignee")
     p_insights.add_argument("--label", default="", help="Filter insights to a single label")
+    p_insights.add_argument("--markdown", action="store_true", help="Print a Markdown report instead of JSON")
     p_insights.set_defaults(func=cmd_insights)
 
     p_stats = sub.add_parser("stats", help="Show cache stats for a repository")
     add_common(p_stats)
     p_stats.set_defaults(func=cmd_stats)
 
+    p_vacuum = sub.add_parser("vacuum", help="Optimize the FTS5 indexes and shrink the SQLite file")
+    add_common(p_vacuum)
+    p_vacuum.add_argument("--all", action="store_true", help="Vacuum every repository already in the cache")
+    p_vacuum.set_defaults(func=cmd_vacuum)
+
     parsed = ap.parse_args()
     try:
         return int(parsed.func(parsed))
     except Exception as exc:
-        if parsed.cmd in ("sync", "snapshot", "query", "upsert", "stats", "insights", "get"):
+        as_json = parsed.cmd in ("sync", "snapshot", "query", "upsert", "stats", "insights", "get", "vacuum")
+        if as_json and not getattr(parsed, "markdown", False):
             print(json.dumps({"ok": False, "error": str(exc)}))
         else:
             print(f"Error: {exc}", file=sys.stderr)

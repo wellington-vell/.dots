@@ -63,7 +63,7 @@ const DEV_TOOL_RULES = [
   { key: "nvim", name: "Neovim", category: "editor", comm: /^n?vim\b/i },
   { key: "zed", name: "Zed", category: "editor", comm: /^zed(?:-editor)?\b/i },
   { key: "jetbrains", name: "JetBrains IDE", category: "editor", comm: /^(?:idea|rustrover|pycharm|webstorm|goland|clion)\b/i, args: /\b(?:jetbrains|intellij|pycharm|webstorm|rustrover)\b/i },
-  { key: "herdr", name: "Herdr", category: "editor", comm: /^(?:herdr-app|herdr-core|hc)$/i, args: /herdr-app|herdr-core|gh-cache\.py/i },
+  { key: "herdr", name: "Herdr", category: "editor", comm: /^(?:herdr-app|herdr-core|hc)$/i, args: /herdr-app|herdr-core|(?:gh|linear)-cache\.py/i },
   { key: "blender", name: "Blender", category: "editor", comm: /^\.?blender/i, args: /\/bin\/blender\b/i },
   { key: "terminal", name: "Terminal / tmux", category: "editor", comm: /^(?:\.?ghostty|alacritty|kitty|wezterm-gui|tmux)\b/i },
 

@@ -1,4 +1,4 @@
-"""The Python tools: herdr-sync, gh-cache and image-strip's hook."""
+"""The Python tools: herdr-sync, gh-cache, linear-cache and image-strip's hook."""
 
 import contextlib
 import importlib.util
@@ -26,6 +26,7 @@ def load(path):
 
 sync = load(HERE / "tools/herdr-sync.py")
 cache = load(HERE / "config/tools/gh-cache.py")
+linear = load(HERE / "config/tools/linear-cache.py")
 hook = load(HERE / "config/mods/image-strip/hook.py")
 
 
@@ -356,6 +357,245 @@ class GhCache(Temporary):
         with contextlib.redirect_stdout(out_missing):
             self.assertEqual(cache.cmd_snapshot(miss_args), 0)
         self.assertTrue(json.loads(out_missing.getvalue())["notInitialized"])
+
+
+class CacheFiles(Temporary):
+    """gh-cache's commands, on files in a cache folder of their own."""
+
+    def setUp(self):
+        super().setUp()
+        for target in (cache, linear.gh):
+            patch = mock.patch.object(target, "CACHE_DIR", self.tmp)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def make(self, slug, items=(), synced=True):
+        path = cache.db_path_for(slug)
+        with contextlib.closing(cache.open_db(path)) as conn, conn:
+            cache.upsert_items(conn, list(items))
+            if synced:
+                cache.set_meta(conn, "repo", slug)
+                cache.set_meta(conn, "last_sync_ms", cache.now_ms())
+        return path
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", ["gh-cache", *argv]), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cache.main()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_report(self):
+        now = cache.datetime.now(cache.timezone.utc)
+        day = lambda n: (now - cache.timedelta(days=n)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        failure = {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [{"name": "unit", "conclusion": "FAILURE"}]}}}}]}
+        merged = [
+            cache.normalize_pr(node(n, f"Merged {n}", state="MERGED", url=f"u/{n}", author={"login": "ana"}, createdAt=day(3), mergedAt=day(1), additions=5))
+            for n in range(1, 32)
+        ]
+        self.make("a/b", merged + [
+            cache.normalize_pr(node(40, "Uses `x` [wip]\nnow", url="u/40", updatedAt=day(0), createdAt=day(1), commits=failure)),
+            cache.normalize_issue(node(41, "Fixed", state="CLOSED", url="u/41", createdAt=day(4), closedAt=day(2))),
+            cache.normalize_issue(node(42, "Epic", url="u/42", createdAt=day(90), updatedAt=day(0), subIssuesSummary={"total": 4, "completed": 1})),
+            cache.normalize_issue(node(43, "Waits", url="u/43", createdAt=day(90), updatedAt=day(0), labels={"nodes": [{"name": "blocked"}]})),
+        ])
+        code, out, _ = self.main("insights", "--repo", "a/b", "--days", "7", "--markdown")
+        self.assertEqual(code, 0)
+        for line in [
+            "- Merged PRs: 31 (+31 vs previous 7d), +155 / -0 lines", "- Median merge time: 2.0d (p90 2.0d); median issue close time: 2.0d", "- …and 1 more",
+            "- [#41](u/41) Fixed", "- [#42](u/42) Epic: 1/4 (25%)", "- [#40](u/40) Uses \\`x\\` \\[wip\\] now: unit", "- [#43](u/43) Waits: `blocked`",
+        ]:
+            with self.subTest(line=line):
+                self.assertIn(line, out.splitlines())
+        self.assertNotIn("Git hotspots", out, "no checkout was given")
+        code, out, _ = self.main("insights", "--repo", "a/b", "--days", "7")
+        res = json.loads(out)
+        self.assertEqual((code, res["summary"]["prsMerged"], len(res["health"]["recentMerged"]), res["health"]["recentClosed"][0]["number"]), (0, 31, 10, 41))
+
+    def test_report_without_a_cache_is_an_error(self):
+        code, out, err = self.main("insights", "--repo", "no/such", "--markdown")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("gh-cache sync --repo no/such", err)
+
+    def test_vacuum_shrinks_the_file_and_search_still_works(self):
+        path = self.make("a/b", [cache.normalize_issue(node(n, "Importação", "palavra " * 5000)) for n in range(1, 20)])
+        with contextlib.closing(cache.open_db(path)) as conn, conn:
+            conn.execute("DELETE FROM items WHERE number > 1")
+            conn.execute("DELETE FROM items_fts WHERE number > 1")
+        code, out, _ = self.main("vacuum", "--repo", "a/b")
+        res = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertLess(res["afterBytes"], res["beforeBytes"] / 2)
+        self.assertEqual(path.stat().st_size, res["afterBytes"])
+        self.assertIn("#1 ", self.main("search", "importacao", "--repo", "a/b")[1])
+
+    def test_vacuum_leaves_a_file_being_filled_alone(self):
+        path = self.make("a/b")
+        with cache.file_lock(path.with_suffix(".backfill.lock")):
+            self.assertEqual(json.loads(self.main("vacuum", "--repo", "a/b")[1]), {"repo": "a/b", "ok": True, "busy": True})
+
+    def test_all_takes_synced_repositories_and_goes_on_after_a_failure(self):
+        for slug in ("a/one", "a/two"):
+            self.make(slug)
+        self.make("a/only-opened", synced=False)
+        (self.tmp / "broken.sqlite").write_text("not a database, but long enough to be looked at " * 30)
+        asked = []
+
+        def answer(_args, **_kw):
+            asked.append(1)
+            raise RuntimeError("gone")
+
+        code, out, _ = self.main("sync", "--all", "--max-age", "600")
+        self.assertEqual((code, [(r["repo"], r["skipped"]) for r in map(json.loads, out.splitlines())]), (0, [("a/one", True), ("a/two", True)]))
+        with mock.patch.object(cache, "run_gh", answer):
+            code, out, _ = self.main("sync", "--all")
+            self.assertEqual((code, [r["error"] for r in map(json.loads, out.splitlines())]), (1, ["gone", "gone"]))
+        self.assertTrue(asked)
+
+    def test_an_older_answer_does_not_replace_a_newer_row(self):
+        at = lambda title, day: cache.normalize_issue(node(1, title, updatedAt=f"2026-01-0{day}T00:00:00Z"))
+        path = self.make("a/b", [at("edited", 5)])
+        with contextlib.closing(cache.open_db(path)) as conn, conn:
+            title = lambda: conn.execute("SELECT title FROM items").fetchone()[0]
+            cache.upsert_items(conn, [at("before the edit", 4)])
+            self.assertEqual(title(), "edited")
+            cache.upsert_items(conn, [at("same moment", 5)])
+            self.assertEqual(title(), "same moment")
+
+    def test_upsert_reads_every_page_of_comments(self):
+        page = lambda i, more: {"pageInfo": {"hasNextPage": more, "endCursor": f"c{i}"}, "nodes": [{"id": f"k{i}", "body": f"page{i}"}]}
+        item = {"__typename": "Issue", **node(5, "Long"), "commentItems": page(1, True)}
+        answers = [item, {"commentItems": page(2, True)}, {"commentItems": page(3, False)}]
+        cursors = []
+
+        def graphql(_query, variables, **_kw):
+            cursors.append(variables.get("after"))
+            return {"data": {"repository": {"issueOrPullRequest": answers.pop(0)}}}
+
+        with mock.patch.object(cache, "run_graphql", graphql):
+            self.assertEqual(self.main("upsert", "--repo", "a/b", "5")[0], 0)
+        self.assertEqual(cursors, [None, "c1", "c2"])
+        self.assertIn("#5 ", self.main("search", "page3", "--repo", "a/b")[1])
+
+
+def ticket(number, title, state="started", **more):
+    return {
+        "id": f"id{number}", "identifier": f"COR-{number}", "title": title, "url": f"https://linear.app/x/issue/COR-{number}", "updatedAt": f"2026-01-{number:02}T00:00:00Z",
+        "team": {"name": "Core", "key": "COR"}, "state": {"name": state.title(), "type": state}, "assignee": {"name": "Ana"}, **more,
+    }
+
+
+def attached(*urls):
+    return {"nodes": [{"id": u, "title": u, "url": u} for u in urls]}
+
+
+class LinearCache(CacheFiles):
+    def setUp(self):
+        super().setUp()
+        self.path = self.tmp / "linear" / "linear.sqlite"
+        self.open, self.changed, self.comments, self.workspace, self.asked = [], [], [], "acme", []
+        patch = mock.patch.object(linear, "run_linear", self.answer)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def answer(self, query, variables, **_kw):
+        self.asked.append(variables)
+        if query == linear.OPEN_QUERY:
+            # Two pages, to follow the cursor.
+            first, rest = self.open[:1], self.open[1:]
+            nodes = rest if variables.get("after") else first
+            more = bool(rest) and not variables.get("after")
+            return {"organization": {"urlKey": self.workspace}, "teams": {"nodes": [{"name": "Core", "key": "COR"}]}, "issues": {"nodes": nodes, "pageInfo": {"hasNextPage": more, "endCursor": "c"}}}
+        if query == linear.CHANGED_QUERY:
+            return {"issues": {"nodes": self.changed}}
+        if query == linear.COMMENTS_QUERY:
+            return {"comments": {"nodes": self.comments}}
+        return {"issue": next((i for i in self.open if i["identifier"] == variables["id"]), None)}
+
+    def linear(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = linear.main(["--db", str(self.path), *argv])
+        text = out.getvalue()
+        return code, json.loads(text) if text.startswith("{") else text or err.getvalue()
+
+    def sync(self, open_=(), changed=(), comments=()):
+        self.open, self.changed, self.comments, self.asked = list(open_), list(changed), list(comments), []
+        code, res = self.linear("sync")
+        self.assertEqual((code, res["ok"]), (0, True), res)
+        return [i["identifier"] for i in res["issues"]]
+
+    def found(self, query):
+        return [i["identifier"] for i in self.linear("search", "--json", "--", query)[1]["items"]]
+
+    def test_before_the_first_sync(self):
+        for argv, extra in ((["snapshot"], {}), (["get", "COR-1"], {"found": False}), (["search", "--json", "x"], {"items": []}), (["links", "--repo", "a/b", "1"], {"issues": []})):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.linear(*argv), (0, {"ok": True, "notInitialized": True, **extra}))
+        self.assertFalse(self.path.exists())
+        self.assertIn("linear-cache sync", self.linear("show", "COR-1")[1])
+
+    def test_sync_keeps_history_and_then_asks_for_changes_only(self):
+        done = ticket(1, "Importação de planilhas", "completed")
+        self.assertEqual(self.sync([ticket(2, "Two"), ticket(3, "Three")], [done], [{"id": "k", "body": "veja a tabela", "issue": {"id": "id1"}}]), ["COR-3", "COR-2"])
+        self.assertEqual(self.asked[2]["since"], linear.EPOCH)
+        self.assertEqual((self.found("importacao"), self.found("tabela"), self.found("is:open"), self.found("is:closed")), (["COR-1"], ["COR-1"], ["COR-3", "COR-2"], ["COR-1"]))
+        # COR-2 was finished, and COR-3 is gone from Linear altogether.
+        self.assertEqual(self.sync([ticket(4, "Four")], [ticket(2, "Two", "completed")]), ["COR-4"])
+        self.assertNotEqual(self.asked[1]["since"], linear.EPOCH)
+        self.assertEqual(self.found(""), ["COR-4", "COR-2", "COR-1"])
+
+    def test_a_failed_sync_deletes_nothing_and_starts_over(self):
+        self.sync([ticket(2, "Two")])
+        before = self.linear("snapshot")[1]["syncedAt"]
+        with mock.patch.object(linear, "run_linear", side_effect=linear.NotConnected("log in")):
+            self.assertEqual(self.linear("sync"), (1, {"ok": False, "error": "log in", "notConnected": True}))
+        snap = self.linear("snapshot")[1]
+        self.assertEqual((len(snap["issues"]), snap["syncedAt"]), (1, before))
+
+    def test_another_workspace_starts_an_empty_cache(self):
+        self.sync([ticket(2, "Two")])
+        self.workspace = "other"
+        self.assertEqual(self.sync([ticket(5, "Five")]), ["COR-5"])
+        self.assertEqual(self.asked[1]["since"], linear.EPOCH)
+        self.assertEqual(self.found(""), ["COR-5"])
+
+    def test_search(self):
+        self.sync([ticket(1, "Sheet import", labels={"nodes": [{"name": "Bug"}]}), ticket(12, "Sheet export", "backlog", assignee={"name": "Bo"})])
+        for query, want in [
+            ("sheet", ["COR-12", "COR-1"]), ("sheet import", ["COR-1"]), ("sheet -import", ["COR-12"]), ("label:bug", ["COR-1"]), ("-label:bug", ["COR-12"]),
+            ("assignee:bo", ["COR-12"]), ("cor-1", ["COR-1", "COR-12"]), ("team:100%", []), ("nothing", []),
+        ]:
+            with self.subTest(query=query):
+                self.assertEqual(self.found(query), want)
+        for query in ['"', "a:b:c", "'; DROP TABLE issues; --", "()*", "-"]:
+            with self.subTest(query=query):
+                self.assertEqual(self.linear("search", "--json", "--", query)[0], 0)
+
+    def test_links_with_github_both_ways(self):
+        self.make("a/b", [
+            cache.normalize_issue(node(3, "Attached")),
+            cache.normalize_pr(node(4, "Closes the attached one", "Closes #3")),
+            cache.normalize_pr(node(5, "By branch", state="MERGED", headRefName="ana/cor-2-sheets")),
+            cache.normalize_pr(node(6, "Speaks of COR-22, XCOR-2 and UTF-8")),
+        ])
+        self.sync([ticket(1, "One", attachments=attached("https://github.com/a/b/issues/3", "https://github.com/a/away/pull/9", "https://example.com")), ticket(2, "Two")])
+        by_id = {i["identifier"]: [(g["repoName"], g["number"], g["state"]) for g in i["github"]] for i in self.linear("snapshot")[1]["issues"]}
+        self.assertEqual(by_id, {"COR-1": [("a/b", 4, "OPEN"), ("a/away", 9, ""), ("a/b", 3, "OPEN")], "COR-2": [("a/b", 5, "MERGED")]})
+        self.assertEqual([g["number"] for g in self.linear("get", "cor-1")[1]["github"]], [4, 9, 3])
+        links = lambda *argv: [i["identifier"] for i in self.linear("links", "--repo", *argv)[1]["issues"]]
+        self.assertEqual([links("A/B", str(n)) for n in (3, 4, 5, 6)], [["COR-1"], ["COR-1"], ["COR-2"], []])
+        self.assertEqual(links("a/b", "77", "--text", "fix/cor-2", "--closes", "3"), ["COR-1", "COR-2"], "one gh-cache doesn't have yet")
+
+    def test_get_and_upsert(self):
+        self.sync([ticket(1, "Parent"), ticket(2, "Child", parent={"identifier": "COR-1", "title": "Parent"})], comments=[{"id": "old", "body": "deleted since", "issue": {"id": "id1"}}])
+        self.open[0] = ticket(1, "Renamed", comments={"nodes": [{"id": "new", "body": "still here", "issue": {"id": "id1"}}]})
+        self.assertEqual(self.linear("upsert", "cor-1", "COR-99")[1], {"ok": True, "updated": ["COR-1"]})
+        issue = self.linear("get", "COR-1")[1]["issue"]
+        self.assertEqual((issue["title"], [c["id"] for c in issue["comments"]["nodes"]], [c["identifier"] for c in issue["children"]["nodes"]]), ("Renamed", ["new"], ["COR-2"]))
+        self.assertEqual((self.found("deleted"), self.found("still")), ([], ["COR-1"]))
+        self.assertIn("Sub-issue: COR-2 [Started] Child", self.linear("show", "COR-1")[1])
+        self.assertTrue(self.linear("vacuum")[1]["ok"])
+        self.assertEqual(self.found("still"), ["COR-1"])
 
 
 class Hook(Temporary):

@@ -1,5 +1,5 @@
 // Thin JS client for ~/.config/herdr-app/tools/gh-cache.py (SQLite + FTS5 local cache).
-import { exec, appHome } from "herdr";
+import { exec, appHome, shared, setShared } from "herdr";
 
 function scriptPath() {
   return `${appHome()}/tools/gh-cache.py`;
@@ -89,6 +89,13 @@ export async function ghCacheUpsert(slug, numbers, opts = {}) {
   });
 }
 
+// Items just edited on GitHub. status-bar refreshes them in the cache with ghCacheUpsert, one batch
+// at a time, and redraws the panel and Insights from it.
+export function ghCacheTouch(slug, numbers, repo = null) {
+  const nums = [...new Set(numbers.map(Number))].filter((n) => Number.isFinite(n) && n > 0);
+  if (slug && nums.length) setShared("hub.github.edited", [...(shared("hub.github.edited") ?? []), { repoName: slug, repo, numbers: nums }].slice(-50));
+}
+
 export async function ghCacheGet(slug, number, opts = {}) {
   const num = Number(number);
   if (!slug || !Number.isFinite(num) || num <= 0) return { ok: true, found: false };
@@ -98,7 +105,7 @@ export async function ghCacheGet(slug, number, opts = {}) {
   });
 }
 
-export async function ghCacheInsights(slug, opts = {}) {
+function insightsArgs(slug, opts) {
   const args = [
     "insights",
     "--repo", slug,
@@ -107,5 +114,16 @@ export async function ghCacheInsights(slug, opts = {}) {
   if (opts.author) args.push("--author", opts.author);
   if (opts.label) args.push("--label", opts.label);
   if (opts.cwd) args.push("--cwd", opts.cwd);
-  return runCache(args, { cwd: opts.cwd, timeout: opts.timeout ?? 20_000 });
+  return args;
+}
+
+export async function ghCacheInsights(slug, opts = {}) {
+  return runCache(insightsArgs(slug, opts), { cwd: opts.cwd, timeout: opts.timeout ?? 20_000 });
+}
+
+// The same figures as a Markdown report. Throws when there is none.
+export async function ghCacheInsightsReport(slug, opts = {}) {
+  const res = await exec("python3", [scriptPath(), ...insightsArgs(slug, opts), "--markdown"], { cwd: opts.cwd || undefined, timeout: 20_000 });
+  if (res.code !== 0 || !res.stdout) throw new Error((res.stderr || `gh-cache exited ${res.code}`).trim().split("\n").at(-1).slice(0, 160));
+  return res.stdout;
 }

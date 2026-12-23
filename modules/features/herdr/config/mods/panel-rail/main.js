@@ -10,7 +10,7 @@ import { GIT_READ, location, publishChanges, shortcuts, layoutNow, refreshDue, w
 const PANELS = [
   { id: "inbox", label: "Inbox", action: "tab-bar.inbox", icon: "mods/panel-rail/inbox.svg" },
   { id: "github", label: "GitHub (Issues & PRs)", action: "tab-bar.github", icon: "mods/panel-rail/github.svg" },
-  { id: "linear", label: "Linear", action: "tab-bar.linear", icon: "mods/panel-rail/linear.svg" },
+  { id: "linear", label: "Linear", action: "tab-bar.linear", icon: "assets/icons/linear.svg" },
   { id: "files", label: "Files", action: "tab-bar.files", icon: "mods/files/file.svg" },
   { id: "search", label: "Search", action: "tab-bar.search-open", icon: "mods/workspace-chrome/search.svg" },
   { id: "changes", label: "Changes", action: "tab-bar.changes", icon: "mods/changes/changes.svg" },
