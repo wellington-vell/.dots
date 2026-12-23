@@ -199,6 +199,13 @@
                   }
                 },
                 {
+                  "id": "pulse",
+                  "type": "block",
+                  "content": {
+                    "mod": "pulse-panel"
+                  }
+                },
+                {
                   "id": "github",
                   "type": "block",
                   "content": {

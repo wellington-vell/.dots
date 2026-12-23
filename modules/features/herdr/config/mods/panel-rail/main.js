@@ -1,14 +1,17 @@
 // The side-panel buttons, as a rail on the window's right edge beside where the panel opens.
 // tab-bar owns the panels: a click here sends it the same command its keys do.
 
+import * as fs from "fs/promises";
 import { View, div, svg } from "gpui-kit";
 import { v_flex } from "gpui-base";
-import { agents, exec, checking, run, theme, shared } from "herdr";
+import { agents, exec, checking, run, theme, shared, setShared, notify, watchFolder } from "herdr";
 import { published } from "./lib/published.js";
 import { GIT_READ, location, publishChanges, shortcuts, layoutNow, refreshDue, watchRoot } from "./lib/workspace.js";
+import { coordinatorDataDir, readCoordinatorFeedRaw, summarizeCoordinatorBadge } from "./lib/coordinator-feed.js";
 
 const PANELS = [
   { id: "inbox", label: "Inbox", action: "tab-bar.inbox", icon: "mods/panel-rail/inbox.svg" },
+  { id: "pulse", label: "How it's going", action: "tab-bar.pulse", icon: "mods/panel-rail/pulse.svg" },
   { id: "github", label: "GitHub (Issues & PRs)", action: "tab-bar.github", icon: "mods/panel-rail/github.svg" },
   { id: "linear", label: "Linear", action: "tab-bar.linear", icon: "mods/panel-rail/linear.svg" },
   { id: "files", label: "Files", action: "tab-bar.files", icon: "mods/files/file.svg" },
@@ -69,9 +72,99 @@ export default class Rail extends View {
     this.context = null;
     this.loading = false;
     this.windowActive = true;
+    this._closed = false;
+    this._coordWatch = null;
+    this._coordRaw = null;
+    this._coordInitialized = false;
+    this._coordToasted = new Map();
+    this._coordBadgeSig = "";
+    this._coordPolling = false;
     if (checking()) return;
     this.refreshChanges(cx);
+    this.startCoordinatorWatch(cx);
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
+    cx.timer.every(5000, (cx) => this.pollCoordinators(cx));
+  }
+
+  close() {
+    this._closed = true;
+    if (this._coordWatch) {
+      this._coordWatch.cancel();
+      this._coordWatch = null;
+    }
+  }
+
+  startCoordinatorWatch(cx) {
+    this.pollCoordinators(cx);
+    const dir = coordinatorDataDir();
+    if (!dir) return;
+    cx.spawn(async (cx2) => {
+      await fs.mkdir(dir, { recursive: true }).catch(() => {});
+      while (!this._closed) {
+        const w = watchFolder(dir);
+        this._coordWatch = w;
+        const changes = await w;
+        if (this._coordWatch === w) this._coordWatch = null;
+        if (this._closed) break;
+        if (Array.isArray(changes) && changes.some((p) => String(p).includes("coordinator-updates.json"))) {
+          await this.pollCoordinatorsAsync(cx2);
+        }
+      }
+    });
+  }
+
+  pollCoordinators(cx) {
+    if (checking() || this._closed || this._coordPolling) return;
+    cx.spawn(async (cx2) => this.pollCoordinatorsAsync(cx2));
+  }
+
+  async pollCoordinatorsAsync(cx) {
+    if (checking() || this._closed || this._coordPolling) return;
+    this._coordPolling = true;
+    try {
+      const { raw, data } = await readCoordinatorFeedRaw();
+      if (this._closed) return;
+      if (this._coordInitialized && raw === this._coordRaw) return;
+      const prevInit = this._coordInitialized;
+      this._coordRaw = raw;
+      this._coordInitialized = true;
+
+      for (const c of Object.values(data.coordinators)) {
+        const ts = Number(c?.updatedAt || 0);
+        if (!prevInit) {
+          this._coordToasted.set(c.id, ts);
+          continue;
+        }
+        const last = this._coordToasted.get(c.id) ?? 0;
+        if (ts > last) {
+          this._coordToasted.set(c.id, ts);
+          if (c.notify || c.ask || c.status === "blocked" || c.status === "error") {
+            const level = c.status === "blocked" || c.status === "error" || c.ask
+              ? "warning"
+              : c.status === "done" || c.status === "shipping"
+                ? "success"
+                : "info";
+            notify({
+              title: `${c.domain} · ${String(c.status || "update").toUpperCase()}`,
+              body: c.ask ? `${c.summary} — ${c.ask}` : c.summary,
+              level,
+              timeout: 6000,
+              action: { name: "tab-bar.pulse" },
+            });
+          }
+        }
+      }
+
+      const badge = summarizeCoordinatorBadge(data);
+      const sig = `${badge.unread}|${badge.urgent}|${badge.total}`;
+      if (sig !== this._coordBadgeSig) {
+        this._coordBadgeSig = sig;
+        setShared("hub.pulse.badge", badge);
+        cx.notify();
+      }
+    } finally {
+      this._coordPolling = false;
+    }
   }
 
   current(context) {
@@ -145,6 +238,9 @@ export default class Rail extends View {
     const count = inboxCount(gh);
     const ghCount = githubCounts(gh, loc);
     const linearCount = (lin?.issues ?? []).length;
+    const pulseBadge = shared("hub.pulse.badge");
+    const pulseUnread = Number(pulseBadge?.unread ?? 0) || 0;
+    const pulseUrgent = Number(pulseBadge?.urgent ?? 0) || 0;
     const ch = shared("hub.changes");
     const changesCount = ch?.key === here ? (ch.count ?? 0) : 0;
     const st = shared("hub.settings") ?? {};
@@ -154,17 +250,19 @@ export default class Rail extends View {
     const button = ({ id, label, action, icon }) => {
       const on = panelOpen && panel === id;
       const badge = id === "inbox" ? count
+        : id === "pulse" ? pulseUnread
         : id === "github" ? ghCount.total
         : id === "linear" ? linearCount
         : id === "changes" ? changesCount
         : 0;
       const counted = badge > 0;
       const badgeText = badge > 99 ? "99+" : String(badge);
-      const badgeColor = id === "inbox" ? t.blocked : t.accent;
+      const badgeColor = id === "inbox" || (id === "pulse" && pulseUrgent > 0) ? t.blocked : t.accent;
       const shortcut = keyFor(action);
       const title = shortcut ? `${label} (${shortcut})` : label;
       const name = !counted ? title
         : id === "inbox" ? `${title} · ${badge} waiting`
+        : id === "pulse" ? `${title} · ${badge} coordinator update${badge === 1 ? "" : "s"}${pulseUrgent > 0 ? ` (${pulseUrgent} needs input)` : ""}`
         : id === "github" ? `${title} · ${ghCount.prs} PR${ghCount.prs === 1 ? "" : "s"}, ${ghCount.issues} issue${ghCount.issues === 1 ? "" : "s"}`
         : id === "linear" ? `${title} · ${badge} ${badge === 1 ? "issue" : "issues"}`
         : `${title} · ${badge} modified`;

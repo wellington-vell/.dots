@@ -74,6 +74,7 @@
     "ctrl-,": "app.settings",
     "ctrl-shift-l": "layout.switch",
     "alt-i": "tab-bar.inbox",
+    "alt-h": "tab-bar.pulse",
     "alt-g": "tab-bar.github",
     "ctrl-shift-g": "tab-bar.github-search",
     "alt-l": "tab-bar.linear",

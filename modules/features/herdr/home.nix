@@ -136,6 +136,16 @@
         '';
       };
 
+      # Let coordinator agents publish status updates, progress, and interactive
+      # asks into Herdr's "How it's going" panel.
+      herdrPulse = pkgs.writeShellApplication {
+        name = "herdr-pulse";
+        runtimeInputs = [ pkgs.python3 ];
+        text = ''
+          exec python3 ${./config/tools/herdr-pulse.py} "$@"
+        '';
+      };
+
       herdrLint =
         pkgs.runCommand "herdr-config-lint"
           {
@@ -167,6 +177,7 @@
       environment.systemPackages = [
         herdrSync
         ghCache
+        herdrPulse
       ];
 
       system.checks = [
@@ -195,6 +206,14 @@
             };
             ".claude/skills/gh-cache/SKILL.md" = {
               source = ./skills/gh-cache/SKILL.md;
+              type = "copy";
+            };
+            ".agents/skills/herdr-pulse/SKILL.md" = {
+              source = ./skills/herdr-pulse/SKILL.md;
+              type = "copy";
+            };
+            ".claude/skills/herdr-pulse/SKILL.md" = {
+              source = ./skills/herdr-pulse/SKILL.md;
               type = "copy";
             };
           };

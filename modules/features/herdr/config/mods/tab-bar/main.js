@@ -5,7 +5,7 @@ import { published } from "./lib/published.js";
 import { cleanAgentTitle, shortcuts, findNode, publishLayout, publishNarrow, relatedTerminals } from "./lib/workspace.js";
 
 // Side panels: panel-rail draws their buttons and sends clicks here.
-const PANELS = ["inbox", "github", "linear", "files", "search", "changes"];
+const PANELS = ["inbox", "pulse", "github", "linear", "files", "search", "changes"];
 const GAP = 6, INNER_GAP = 3, MORE = 44, NEW_BTN = 26, DRAG_PX = 5;
 const OPEN_MS = 180, CLOSE_MS = 160, RAIL_MS = 170, FRAME_MS = 16;
 const DEFAULT_PANEL_W = 392, DEFAULT_SIDEBAR_W = 268;

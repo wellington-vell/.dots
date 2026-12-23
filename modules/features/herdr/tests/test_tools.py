@@ -27,6 +27,7 @@ def load(path):
 sync = load(HERE / "tools/herdr-sync.py")
 cache = load(HERE / "config/tools/gh-cache.py")
 hook = load(HERE / "config/mods/image-strip/hook.py")
+pulse_cli = load(HERE / "config/tools/herdr-pulse.py")
 
 
 class Temporary(unittest.TestCase):
@@ -327,6 +328,95 @@ class Hook(Temporary):
         with mock.patch("sys.stdin", io.StringIO("not json")), contextlib.redirect_stdout(out):
             hook.main()
         self.assertEqual(out.getvalue(), "{}\n")
+
+
+
+class HerdrPulse(Temporary):
+    def setUp(self):
+        super().setUp()
+        self.store_file = self.tmp / "coordinator-updates.json"
+
+    def run_cli(self, *args, env=None):
+        out = io.StringIO()
+        err = io.StringIO()
+        patch = mock.patch.dict(os.environ, env or {}, clear=False)
+        with patch, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = pulse_cli.main(["--file", str(self.store_file), *args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_post_list_ack_and_clear_lifecycle(self):
+        rc, out, _ = self.run_cli(
+            "post",
+            "--domain", "sepro · epico 3D",
+            "--status", "shipping",
+            "--progress", "3/5",
+            "--delegates", "2",
+            "--summary", "P&ID parser merged; 2 delegates finishing 3D viewer",
+            "--next", "Waiting on PR #2266 CI",
+            "--json",
+            env={"HC_TERMINAL_ID": "term-coord-1"},
+        )
+        self.assertEqual(rc, 0)
+        entry = json.loads(out)
+        self.assertEqual(entry["id"], "term-coord-1")
+        self.assertEqual(entry["terminal"], "term-coord-1")
+        self.assertEqual(entry["status"], "shipping")
+        self.assertEqual(entry["progress"], {"done": 3, "total": 5, "pct": 60})
+        self.assertEqual(entry["delegates"], 2)
+        self.assertFalse(entry["notify"])
+
+        # Asking a question without explicit --status defaults to blocked + notify=True.
+        rc, out, _ = self.run_cli(
+            "post",
+            "--id", "game-coord",
+            "--domain", "my-game",
+            "--summary", "Need call on export format",
+            "--ask", "Default to GLTF or USDZ?",
+            "--option", "GLTF (Recommended)",
+            "--option", "USDZ",
+            "--json",
+        )
+        self.assertEqual(rc, 0)
+        asked = json.loads(out)
+        self.assertEqual(asked["status"], "blocked")
+        self.assertTrue(asked["notify"])
+        self.assertEqual(asked["ask"], "Default to GLTF or USDZ?")
+        self.assertEqual(asked["options"], ["GLTF (Recommended)", "USDZ"])
+
+        rc, out, _ = self.run_cli("list", "--json")
+        self.assertEqual(rc, 0)
+        listed = json.loads(out)
+        self.assertEqual(len(listed["coordinators"]), 2)
+        self.assertEqual(len(listed["feed"]), 2)
+
+        rc, out, _ = self.run_cli("ack", "term-coord-1", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["acked"], 1)
+        saved = json.loads(self.store_file.read_text())
+        self.assertGreater(saved["coordinators"]["term-coord-1"]["ackedAt"], 0)
+        self.assertEqual(saved["coordinators"]["game-coord"]["ackedAt"], 0)
+
+        rc, out, _ = self.run_cli("ack", "--all", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["acked"], 2)
+
+        rc, out, _ = self.run_cli("clear", "term-coord-1", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["removed"], 1)
+        saved = json.loads(self.store_file.read_text())
+        self.assertNotIn("term-coord-1", saved["coordinators"])
+        self.assertIn("game-coord", saved["coordinators"])
+
+        rc, out, _ = self.run_cli("clear", "--all", "--feed", "--json")
+        self.assertEqual(rc, 0)
+        saved = json.loads(self.store_file.read_text())
+        self.assertEqual(saved["coordinators"], {})
+        self.assertEqual(saved["feed"], [])
+
+    def test_invalid_progress_returns_exit_code_2(self):
+        rc, _, err = self.run_cli("post", "--domain", "x", "--summary", "hi", "--progress", "three-of-five")
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid --progress", err)
 
 
 if __name__ == "__main__":

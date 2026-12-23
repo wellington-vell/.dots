@@ -27,10 +27,10 @@ for (const mod of mods) for (const [what, make] of Object.entries(WORKSPACES)) {
 // How often one redraw may read each thing. Every read copies the whole value, and most of
 // these mods redraw for the same changes.
 const ONCE = new Set(["keys", "panes", "terminals", "spaces", "shared:hub.github", "shared:hub.github.pinned", "shared:hub.linear", "shared:space.colors",
-  "shared:hub.space.pinned", "shared:hub.space.appearances", "shared:hub.space.autoIcons", "shared:hub.inbox.dismissed"]);
+  "shared:hub.space.pinned", "shared:hub.space.appearances", "shared:hub.space.autoIcons", "shared:hub.inbox.dismissed", "shared:hub.pulse.badge"]);
 const LARGE = ["shared:hub.github", "shared:hub.linear"];
 const ALWAYS_SHOWN = ["space-list", "tab-bar", "status-bar", "panel-rail", "sidebar-chrome", "usage-meter", "pane-header", "chat-bar", "inbox-panel"];
-for (const mod of [...ALWAYS_SHOWN, "linear-panel", "github-panel"]) {
+for (const mod of [...ALWAYS_SHOWN, "linear-panel", "github-panel", "pulse-panel"]) {
   test(`${mod} reads each thing once per redraw, and large data only when it is new`, async () => {
     const { render } = await mount(mod, { over: workspace({ agentCount: 16, spaceCount: 4 }) });
     render();
