@@ -7,7 +7,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, HoverCard } from "gpui-base";
 import { spaces, machines, panes, agents, focused, props, run, openOverlay, exec, hc, notify, theme, shared, setShared, setAgentOrder, watchFolder, window, nextCommand, checking } from "herdr";
 import { published } from "./lib/published.js";
-import { cleanAgentTitle, narrow, relatedTerminals, shortcuts, toggleSidebar } from "./lib/workspace.js";
+import { cleanAgentTitle, narrow, relatedTerminals, shortcuts, toggleSidebar, wheelStep } from "./lib/workspace.js";
 import {
   MARK,
   normPath,
@@ -210,7 +210,7 @@ export default class Spaces extends View {
     this.hoveredStackTrigger = null;
     this.hoveredStackCard = null;
     this.stackFront = new Map(); // spaceId -> { address, at }
-    this.stackWheelState = new Map(); // spaceId -> { accum, at, dir }
+    this.stackWheelState = new Map(); // spaceId -> what wheelStep() keeps
     this.gitSyncing = new Map(); // where() -> "pull" | "push"
     this.pendingColors = new Map(); // pinKey -> color to restore when waking a pinned space
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
@@ -1604,30 +1604,9 @@ export default class Spaces extends View {
 
   handleStackScroll(spaceId, flat, frontIdx, curFocusedAddr, focusEntry, e, cx) {
     cx.stop_propagation();
-    const lines = e.delta_lines;
-    const rawY = lines ? lines.y : (e.delta?.y ?? 0);
-    const rawX = lines ? lines.x : (e.delta?.x ?? 0);
-    const primary = Math.abs(rawY) >= Math.abs(rawX) ? rawY : rawX;
-    if (!primary) return;
-
-    let step = 0;
-    const now = Date.now();
-    if (lines) {
-      const prev = this.stackWheelState.get(spaceId);
-      if (prev && now - prev.at < 50 && Math.sign(prev.dir) === Math.sign(primary)) return;
-      step = primary < 0 ? 1 : -1;
-      this.stackWheelState.set(spaceId, { accum: 0, at: now, dir: primary });
-    } else {
-      const prev = this.stackWheelState.get(spaceId);
-      const stale = !prev || now - prev.at > 220 || e.touch_phase === "started";
-      let accum = (stale ? 0 : prev.accum) + primary;
-      if (Math.abs(accum) >= 28) {
-        step = accum < 0 ? 1 : -1;
-        accum = 0;
-      }
-      this.stackWheelState.set(spaceId, { accum, at: now, dir: primary });
-    }
-
+    let last = this.stackWheelState.get(spaceId);
+    if (!last) this.stackWheelState.set(spaceId, last = {});
+    const step = wheelStep(last, e), now = Date.now();
     if (!step) return;
     const nextIdx = (frontIdx + step + flat.length) % flat.length;
     const next = flat[nextIdx];

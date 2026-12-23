@@ -1,16 +1,20 @@
 // Compact bottom-right quick-reply alert cards for off-screen agents (blocked / newly done).
 // Zero idle chrome: renders nothing (0x0) when no background agent needs attention.
+// Several alerts stack into a deck: scroll through it, or expand it into a list.
 // Click header to jump to the agent, click option pills to answer, or reply inline without leaving your tab.
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { cleanAgentTitle, relatedTerminals } from "./lib/workspace.js";
-import { agents, spaces, panes, focused, shared, setShared, theme, run, hc, settings, nextCommand, checking } from "herdr";
+import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { CARD_W, deckLayout, pickFront } from "./deck.js";
+import { cleanAgentTitle, relatedTerminals, wheelStep } from "./lib/workspace.js";
+import { agents, spaces, panes, focused, shared, setShared, theme, run, hc, settings, nextCommand, checking, placement } from "herdr";
 import { parseScreen, parseDoneScreen, nextScreen, paragraphs, codey } from "./screen.js";
 
 const API_VERSION = 1;
-const MAX_OPEN = 3;
-const CARD_W = 380;
+const MAX_OPEN = 8;
+const LIST_H = 560; // the expanded list scrolls past this
+const MOVE = { response: 260, damping: 0.86 };
+const GROW = { duration: 180, easing: "ease-out" };
 
 const closedMap = () => shared("chat-bar.closed") ?? {};
 
@@ -201,6 +205,11 @@ export default class ChatBar extends View {
     this.queues = {};          // address -> serialized hc key/send promise chain
     this.toggleSeq = {};       // address -> optimistic checkbox toggle counter
     this.activeList = [];
+    this.front = null;         // address of the card in front of the deck
+    this.expanded = false;
+    this.heights = {};         // address -> its card's height, once drawn
+    this.wheel = {};
+    this.scroll = ScrollHandle.new(); // the expanded list's position
     this.reads = 0;
     this.owner = Array(MAX_OPEN).fill(null);
     this.inputs = this.owner.map((_, i) => {
@@ -223,7 +232,7 @@ export default class ChatBar extends View {
           this.focusCard(cx);
         } else if (c === "dismiss") {
           const target = (this.focusedSlot >= 0 && this.activeList.find((a) => a.address === this.owner[this.focusedSlot]))
-            || this.activeList[0];
+            || this.activeList.find((a) => a.address === this.front);
           if (target) {
             const wasFocused = this.focusedSlot >= 0;
             this.dismiss(target);
@@ -237,6 +246,7 @@ export default class ChatBar extends View {
         } else if (c in PREVIEW_SAMPLES) {
           const s = PREVIEW_SAMPLES[c];
           this.preview = s;
+          this.front = "__preview__";
           this.screens.__preview__ = {
             status: s.status,
             summary: s.summary,
@@ -299,7 +309,12 @@ export default class ChatBar extends View {
       if (curIdx >= 0 && this.activeList.length > 1) idx = (curIdx + 1) % this.activeList.length;
       else if (curIdx >= 0) idx = curIdx;
     }
-    const target = this.activeList[idx];
+    else idx = Math.max(0, this.activeList.findIndex((a) => a.address === this.front));
+    this.answer(this.activeList[idx], cx);
+  }
+
+  // Puts the keyboard in a card's reply field, which also brings the card to the front.
+  answer(target, cx) {
     const slot = this.owner.indexOf(target.address);
     if (slot < 0) return;
     const opts = this.optionsFor(target);
@@ -307,8 +322,15 @@ export default class ChatBar extends View {
       this.selectedOpt[target.address] = this.defaultOptIdx(opts);
     }
     this.focusedSlot = slot;
+    if (this.expanded) this.scroll.scroll_to_item(this.activeList.indexOf(target));
     try { this.inputs[slot].focus(); } catch {}
     cx.timer.after(20, () => { try { this.inputs[slot]?.focus(); } catch {} });
+    cx.notify();
+  }
+
+  show(a, cx) {
+    this.front = a.address;
+    if (this.focusedSlot >= 0) this.answer(a, cx);
     cx.notify();
   }
 
@@ -605,7 +627,8 @@ export default class ChatBar extends View {
     if (this.preview) active.unshift(this.preview);
     if (active.length > MAX_OPEN) active.length = MAX_OPEN;
 
-    const activeSet = new Set(active.map((a) => a.address));
+    const order = active.map((a) => a.address), activeSet = new Set(order);
+    const before = this.activeList;
     this.activeList = active;
 
     // Keep each InputState bound to its agent so typing doesn't jump between cards.
@@ -614,6 +637,7 @@ export default class ChatBar extends View {
         this.owner[i] = null;
         if (this.focusedSlot === i) this.focusedSlot = -1;
         delete this.selectedOpt[addr];
+        delete this.heights[addr];
         this.inputs[i].set_value("");
       }
     });
@@ -629,17 +653,78 @@ export default class ChatBar extends View {
       if (a.address !== "__preview__" && !this.screens[a.address]) this.read(a.address, a.status, cx);
     }
 
+    if (active.length < 2) this.expanded = false;
     if (!active.length) return div();
+
+    const spot = placement();
+    this.front = pickFront({
+      order,
+      before: before.map((a) => a.address),
+      front: this.front,
+      answering: this.owner[this.focusedSlot] ?? (this.inputs[this.owner.indexOf(this.front)]?.value().trim() ? this.front : null),
+      arrived: active.some((a) => !before.some((b) => b.address === a.address && b.status === a.status)),
+      held: Boolean(spot?.hovered),
+    });
+    // The deck grows away from the edge it sits on.
+    const below = spot?.edge === "top" || Boolean(spot?.vertical && spot.align === "start");
 
     const ctx = buildContext(allSpaces, allPanes, relatedTerminals(), all);
 
+    // The controls sit on that edge: they stay put while cards of other heights come to the front.
+    const bar = active.length > 1 ? this.deckBar(t, active) : null;
     return v_flex()
       .id("chat-bar")
-      .items_end()
-      .gap(8)
+      .gap(6)
       .px(4)
       .pb(4)
-      .children(active.map((a) => this.card(t, a, ctx)));
+      .when(Boolean(bar) && !this.expanded, (el) => el.on_scroll_wheel((e, cx) => {
+        cx.stop_propagation();
+        const step = wheelStep(this.wheel, e, 40), at = active.findIndex((a) => a.address === this.front);
+        if (step) this.show(active[(at + step + active.length) % active.length], cx);
+      }))
+      .when(Boolean(bar) && below, (el) => el.child(bar))
+      .child(this.deck(t, active, ctx, below))
+      .when(Boolean(bar) && !below, (el) => el.child(bar));
+  }
+
+  deck(t, active, ctx, below) {
+    const { expanded, front, heights } = this;
+    const { spots, height } = deckLayout({ order: active.map((a) => a.address), front, heights, expanded, below });
+    const scrolls = expanded && height > LIST_H;
+    const cards = [...active].sort((a, b) => spots[b.address].depth - spots[a.address].depth); // the front one is drawn last
+    return div().id("chat-bar-deck").w(CARD_W).h(scrolls ? LIST_H : height).flex_none().transition("height", GROW)
+      .relative()
+      .when(scrolls, (el) => el.overflow_y_scrollbar().track_scroll(this.scroll))
+      .when(!scrolls, (el) => el.overflow_hidden())
+      .children(cards.map((a) => {
+        const addr = a.address, s = spots[addr], shown = expanded || addr === front;
+        const { color } = statusStyle(t, a.status, this.screens[addr]);
+        const focused = this.focusedSlot >= 0 && this.owner[this.focusedSlot] === addr;
+        return div().id(`chat-bar-card-${addr}`).absolute().left(s.left).top(s.top).w(s.width).h(s.height).opacity(s.opacity)
+          .spring("left", MOVE).spring("top", MOVE).spring("width", MOVE).transition("height", GROW).transition("opacity", GROW)
+          .overflow_hidden().rounded(10).bg(shown ? t.popover ?? t.raised : t.raised).border_1()
+          .border_color(focused ? t.accent : shown ? color : color + "80")
+          .when(shown, (el) => el.child(this.card(t, a, ctx)))
+          .when(!shown && s.opacity > 0, (el) => el.cursor_pointer().on_click((_e, cx) => this.show(a, cx)));
+      }))
+      .child(div().w(CARD_W).h(height).flex_none()); // what there is to scroll: the cards themselves float
+  }
+
+  deckBar(t, active) {
+    const at = active.findIndex((a) => a.address === this.front);
+    return h_flex().id("chat-bar-bar").w(CARD_W).h(22).flex_none().px(6).gap(8).items_center().text_size(11).text_color(t.muted)
+      .when(!this.expanded, (el) => el.child(h_flex().gap(1).items_center().children(active.map((a, i) =>
+        h_flex().id(`chat-bar-dot-${a.address}`).h(18).px(2).items_center().cursor_pointer()
+          .on_click((_e, cx) => this.show(a, cx))
+          .child(div().id(`chat-bar-pip-${a.address}`).w(i === at ? 16 : 6).h(6).rounded(3).transition("width", GROW)
+            .bg(statusStyle(t, a.status, this.screens[a.address]).color).opacity(i === at ? 1 : 0.5))))))
+      .child(div().flex_1().child(this.expanded ? `${active.length} alertas` : `${at + 1} de ${active.length}`))
+      .child(h_flex().id("chat-bar-expand").h(20).px(6).gap(4).items_center().rounded(5).cursor_pointer()
+        .hover((el) => el.bg(t.hover).text_color(t.foreground))
+        .tooltip(this.expanded ? "Empilhar os alertas" : "Mostrar todos os alertas")
+        .on_click((_e, cx) => { this.expanded = !this.expanded; cx.notify(); })
+        .child(svg(`mods/workspace-chrome/${this.expanded ? "layers" : "chevron-down"}.svg`).size(12).flex_none().text_color(t.muted))
+        .child(this.expanded ? "Recolher" : "Expandir"));
   }
 
   card(t, a, ctx) {
@@ -808,16 +893,17 @@ export default class ChatBar extends View {
       : null;
 
     return v_flex()
-      .id(`chat-bar-card-${addr}`)
-      .w(CARD_W)
+      .id(`chat-bar-body-${addr}`)
+      .w(CARD_W - 2)
       .flex_none()
-      .overflow_hidden()
       .p(12)
       .gap(8)
-      .rounded(10)
-      .bg(t.popover ?? t.raised)
-      .border_1()
-      .border_color(isFocused ? t.accent : sc)
+      .on_size_change((size, cx) => {
+        const height = Math.round(size.height / (settings().zoom || 1)) + 2;
+        if (this.heights[addr] === height) return;
+        this.heights[addr] = height;
+        cx.notify();
+      })
       .on_key_down((ev, cx) => {
         const k = (ev.key ?? "").toLowerCase();
         const mod = Boolean(ev.modifiers?.control || ev.modifiers?.platform);
