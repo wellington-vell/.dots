@@ -6,6 +6,7 @@ import { flush, mount } from "./support/mount.js";
 import { workspace } from "./support/fixture.js";
 import { byId, click as clickId, texts } from "./support/fake-gpui.js";
 import { buildFileTree, flattenFileTree, ancestorDirPaths, formatRenameFrom } from "../config/mods/github-view/file-tree.js";
+import { buildSearchQuery } from "../config/mods/github-panel/filter.js";
 import { parseAgyModels } from "../config/mods/github-view/main.js";
 import { clearGhPrefetchCache, getFreshPrefetch } from "../lib/gh-prefetch.js";
 import { ghTabs, openGhTab } from "../lib/issue-tabs.js";
@@ -681,4 +682,130 @@ test("github-view agent-action-menu: shows versioned Claude and Antigravity mode
   for (const name of ["Gemini Neon", "Gemini Carbon", "Gemini Helium", "Gemini Hydrogen", "Orchestrator (Neon)", "Orchestrator (Carbon)", "Claude Opus 5.5", "Claude Sonnet 5.5"]) {
     assert.ok(agyText.includes(name), `expected Antigravity model name ${name} in ${agyText.join(", ")}`);
   }
+});
+
+test("status-bar: hydrates GitHub list from local SQLite snapshot immediately while sync is running, and preserves it on sync error", async () => {
+  let releaseSync;
+  const syncGate = new Promise((r) => { releaseSync = r; });
+  let syncResult = {
+    code: 0,
+    stdout: JSON.stringify({
+      ok: true,
+      repo: "acme/app",
+      prs: [{ kind: "pr", number: 2, title: "Fresh synced PR", state: "OPEN", repo: "/src/r", repoName: "acme/app", labels: [], updatedAt: 2000 }],
+      issues: [{ kind: "issue", number: 20, title: "Fresh synced issue", state: "OPEN", repo: "/src/r", repoName: "acme/app", labels: [], updatedAt: 2000 }],
+      prTotal: 1,
+      issueTotal: 1,
+      prHasMore: false,
+      issueHasMore: false,
+      pageSize: 30,
+      totalIndexed: 2,
+      commentsIndexed: 0,
+      syncedAt: 2000,
+      backfillDone: true,
+    }),
+    stderr: "",
+  };
+
+  const m = await mount("status-bar", {
+    over: {
+      spaces: [{ id: "sp0", name: "sepro", folder: "/src/r", active: true, tabs: [{ id: "t0", active: true, title: "sh", panes: 1 }] }],
+      panes: [{ pane: "p0", tab: "t0", cwd: "/src/r", kind: "terminal", active: true }],
+      focused: { pane: "p0", cwd: "/src/r", terminal: "term0" },
+      shared: {},
+      exec: async (cmd, args) => {
+        if (cmd === "git" && args.includes("--show-toplevel")) return { code: 0, stdout: "/src/r\n", stderr: "" };
+        if (cmd === "git" && args.includes("get-url")) return { code: 0, stdout: "git@github.com:acme/app.git\n", stderr: "" };
+        if (cmd === "python3" && args[1] === "snapshot") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              repo: "acme/app",
+              prs: [{ kind: "pr", number: 1, title: "Cached PR", state: "OPEN", repo: "/src/r", repoName: "acme/app", labels: [], updatedAt: 1000 }],
+              issues: [{ kind: "issue", number: 10, title: "Cached issue", state: "OPEN", repo: "/src/r", repoName: "acme/app", labels: [], updatedAt: 1000 }],
+              prTotal: 1,
+              issueTotal: 1,
+              prHasMore: false,
+              issueHasMore: false,
+              pageSize: 30,
+              totalIndexed: 2,
+              commentsIndexed: 0,
+              syncedAt: 1000,
+              backfillDone: true,
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "python3" && args[1] === "sync") {
+          await syncGate;
+          return syncResult;
+        }
+        if (cmd === "gh" && args[0] === "search") return { code: 0, stdout: "[]", stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    },
+  });
+
+  m.view.refresh(m.cx, false);
+  await flush();
+
+  // While sync is still blocked, hub.github must ALREADY contain the hydrated cached list with running=true.
+  const mid = herdr.state.shared["hub.github"];
+  assert.equal(mid?.running, true);
+  assert.equal(mid?.repos?.["/src/r"]?.prs?.[0]?.title, "Cached PR");
+  assert.equal(mid?.repos?.["/src/r"]?.issues?.[0]?.title, "Cached issue");
+  assert.equal(mid?.repos?.["/src/r"]?.prTotal, 1);
+
+  // Once sync finishes, hub.github updates to the fresh synced items with running=false.
+  releaseSync();
+  await flush();
+  const done = herdr.state.shared["hub.github"];
+  assert.equal(done?.running, false);
+  assert.equal(done?.repos?.["/src/r"]?.prs?.[0]?.title, "Fresh synced PR");
+
+  // If a subsequent sync fails, cached items must stay visible with error attached instead of being wiped.
+  syncResult = { code: 1, stdout: "", stderr: "HTTP 502 Bad Gateway" };
+  m.view.lastRun = 0;
+  m.view.refresh(m.cx, false);
+  await flush();
+  const afterErr = herdr.state.shared["hub.github"];
+  assert.equal(afterErr?.running, false);
+  assert.equal(afterErr?.repos?.["/src/r"]?.prs?.[0]?.title, "Fresh synced PR");
+  assert.ok(afterErr?.repos?.["/src/r"]?.error?.includes("502"));
+});
+
+test("github-panel: falls back to spaceRepos when cwd is outside repo root while checking, and keeps filtered list on manual refresh", async () => {
+  const over = workspace({ prCount: 2, issueCount: 2 });
+  // Simulate pane cwd in a worktree/folder outside the cached repo root while sync is running.
+  over.panes[0].cwd = "/src/worktree-other";
+  over.focused.cwd = "/src/worktree-other";
+  over.shared["hub.github"].running = true;
+
+  const m = await mount("github-panel", { over });
+  const tree = m.render();
+  const allText = texts(tree).join(" ");
+  assert.ok(!allText.includes("Loading GitHub issues & PRs"), "must not blank the list while updating when spaceRepos has cached repo");
+  assert.ok(allText.includes("checking…"), "header should still show checking…");
+  assert.equal(m.view.lastShownItems.length, 2, "cached PRs should stay rendered");
+
+  // Manual refresh with an active filter marks searches stale instead of clearing them.
+  m.view.query.prs = "is:draft";
+  const state = m.view._lastState;
+  const searchKey = `prs:${buildSearchQuery("acme/app", "prs", "is:draft")}`;
+  state.searches.set(searchKey, {
+    pages: [[m.view.lastShownItems[0]]],
+    cursors: [null],
+    hasMore: false,
+    total: 1,
+    page: 1,
+    loadingPage: null,
+    error: null,
+    fetchedAt: Date.now(),
+    seq: 1,
+  });
+  m.view.manualRefresh(m.cx);
+  assert.equal(state.searches.size, 1, "manualRefresh must keep cached search bucket for stale-while-revalidate");
+  assert.equal(state.searches.get(searchKey).fetchedAt, 0, "manualRefresh should mark search bucket stale");
+  assert.equal(state.searches.get(searchKey).pages[0].length, 1, "cached search rows stay visible while revalidating");
 });

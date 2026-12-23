@@ -123,22 +123,27 @@ function renderMatchedText(text, indexSet, offset, baseColor, hiColor) {
   );
 }
 
-function repoEntryForRoot(root) {
-  if (!root) return null;
-  const repos = shared("hub.github")?.repos ?? {};
-  let best = null;
-  for (const [rpath, entry] of Object.entries(repos)) {
-    if ((root === rpath || root.startsWith(`${rpath}/`)) && (!best || rpath.length > best.repo.length)) {
-      best = entry;
+function repoEntryForRoot(root, spaceId) {
+  const gh = shared("hub.github");
+  const repos = gh?.repos ?? {};
+  if (root) {
+    let best = null;
+    for (const [rpath, entry] of Object.entries(repos)) {
+      if ((root === rpath || root.startsWith(`${rpath}/`)) && (!best || rpath.length > best.repo.length)) {
+        best = entry;
+      }
     }
+    if (best) return best;
   }
-  return best;
+  const mapped = spaceId ? gh?.spaceRepos?.[spaceId] : null;
+  return mapped && repos[mapped] ? repos[mapped] : null;
 }
 
 export default class QuickOpen extends View {
   init(_props, cx) {
     const loc = location();
     this.root = loc.cwd;
+    this.space = loc.space;
     this.on = loc.on;
     this.rawQuery = "";
     this.allFiles = [];
@@ -264,7 +269,7 @@ export default class QuickOpen extends View {
   scheduleGhSearch(cx) {
     const dseq = ++this.ghDebounceSeq;
     const raw = (this.rawQuery ?? "").trimStart().slice(1).trim();
-    const entry = repoEntryForRoot(this.root);
+    const entry = repoEntryForRoot(this.root, this.space);
     if (!entry?.name || checking()) {
       this.ghItems = [];
       this.ghLoading = false;

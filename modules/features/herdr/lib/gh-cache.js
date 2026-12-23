@@ -25,6 +25,18 @@ async function runCache(args, opts = {}) {
   }
 }
 
+export async function ghCacheSnapshot(slug, opts = {}) {
+  const args = [
+    "snapshot",
+    "--repo", slug,
+    "--page-size", String(opts.pageSize || 30),
+  ];
+  if (opts.space) args.push("--space", opts.space);
+  if (opts.spaceName) args.push("--space-name", opts.spaceName);
+  if (opts.repoPath) args.push("--repo-path", opts.repoPath);
+  return runCache(args, { cwd: opts.cwd, timeout: opts.timeout ?? 5_000 });
+}
+
 export async function ghCacheSync(slug, opts = {}) {
   const args = [
     "sync",

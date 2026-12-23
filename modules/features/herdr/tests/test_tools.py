@@ -288,6 +288,75 @@ class GhCache(Temporary):
         self.assertEqual(alice_only["summary"]["prsMerged"], 1)
         self.assertEqual(sum(b["commits"] for b in alice_only["timeline"]), 2)
 
+    def test_snapshot_and_readonly_queries_work_while_sync_lock_and_writer_are_active(self):
+        import argparse
+
+        db_path = self.tmp / "snap.sqlite"
+        conn = cache.open_db(db_path)
+        self.assertFalse(conn.in_transaction, "open_db must not leave an uncommitted write transaction")
+        with conn:
+            cache.upsert_items(conn, [
+                cache.normalize_pr(node(10, "Open PR", author={"login": "alice"})),
+                cache.normalize_issue(node(11, "Open Issue", author={"login": "bob"})),
+            ])
+            cache.set_meta(conn, "last_sync_ms", "1700000000000")
+            cache.set_meta(conn, "pr_open_total", "1")
+            cache.set_meta(conn, "issue_open_total", "1")
+
+        # Hold BOTH .sync.lock AND an active SQLite write transaction simultaneously.
+        # WAL readers (snapshot, query, get) must still succeed immediately without blocking.
+        lock_path = db_path.with_suffix(".sync.lock")
+        with cache.file_lock(lock_path, blocking=True) as acquired:
+            self.assertTrue(acquired)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                out_snap = io.StringIO()
+                snap_args = argparse.Namespace(
+                    repo="a/b", cwd=None, db=str(db_path), page_size=30,
+                    space="sp0", space_name="sepro", repo_path="/src/r",
+                )
+                with contextlib.redirect_stdout(out_snap):
+                    rc = cache.cmd_snapshot(snap_args)
+                self.assertEqual(rc, 0)
+                snap = json.loads(out_snap.getvalue())
+                self.assertTrue(snap["ok"])
+                self.assertEqual([p["number"] for p in snap["prs"]], [10])
+                self.assertEqual([i["number"] for i in snap["issues"]], [11])
+                self.assertEqual((snap["prTotal"], snap["issueTotal"]), (1, 1))
+
+                out_q = io.StringIO()
+                q_args = argparse.Namespace(
+                    repo="a/b", cwd=None, db=str(db_path), tab="prs", q="Open",
+                    page=1, page_size=30, space="sp0", space_name="sepro", repo_path="/src/r",
+                )
+                with contextlib.redirect_stdout(out_q):
+                    rc_q = cache.cmd_query(q_args)
+                self.assertEqual(rc_q, 0)
+                qres = json.loads(out_q.getvalue())
+                self.assertTrue(qres["ok"])
+                self.assertEqual([p["number"] for p in qres["items"]], [10])
+
+                out_get = io.StringIO()
+                get_args = argparse.Namespace(repo="a/b", cwd=None, db=str(db_path), number=10)
+                with contextlib.redirect_stdout(out_get):
+                    rc_get = cache.cmd_get(get_args)
+                self.assertEqual(rc_get, 0)
+                gres = json.loads(out_get.getvalue())
+                self.assertTrue(gres["ok"] and gres["found"])
+            finally:
+                conn.rollback()
+                conn.close()
+
+        # Missing DB returns notInitialized cleanly.
+        out_missing = io.StringIO()
+        miss_args = argparse.Namespace(
+            repo="a/b", cwd=None, db=str(self.tmp / "missing.sqlite"), page_size=30,
+            space="", space_name="", repo_path="",
+        )
+        with contextlib.redirect_stdout(out_missing):
+            self.assertEqual(cache.cmd_snapshot(miss_args), 0)
+        self.assertTrue(json.loads(out_missing.getvalue())["notInitialized"])
+
 
 class Hook(Temporary):
     def setUp(self):

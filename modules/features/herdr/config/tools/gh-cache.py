@@ -342,18 +342,36 @@ def run_graphql(query: str, variables: dict[str, Any], cwd: str | None = None, t
 # ---------------------------------------------------------------------------
 
 
-def open_db(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def open_db(path: Path, readonly: bool = False) -> sqlite3.Connection:
+    if not readonly:
+        path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA busy_timeout = 5000")
+    if readonly:
+        return conn
+    mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+    if not mode_row or str(mode_row[0]).lower() != "wal":
+        conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
     ensure_schema(conn)
     return conn
 
 
+def _schema_ready(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        if not row or str(row["value"]) != SCHEMA_VERSION:
+            return False
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()}
+        return "linked_prs_json" in cols
+    except sqlite3.OperationalError:
+        return False
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
+    if _schema_ready(conn):
+        return
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS meta (
@@ -446,12 +464,13 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         """
     )
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()}
-    if "linked_prs_json" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN linked_prs_json TEXT NOT NULL DEFAULT '[]'")
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
-        (SCHEMA_VERSION,),
-    )
+    with conn:
+        if "linked_prs_json" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN linked_prs_json TEXT NOT NULL DEFAULT '[]'")
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+            (SCHEMA_VERSION,),
+        )
 
 
 def get_meta(conn: sqlite3.Connection, key: str, default: str = "") -> str:
@@ -1724,20 +1743,32 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     lock_path = db_path.with_suffix(".sync.lock")
     with file_lock(lock_path, blocking=not args.non_blocking, timeout=20.0) as acquired:
-        conn = open_db(db_path)
-        try:
-            if not acquired:
+        if not acquired:
+            if not db_path.exists():
+                print(json.dumps({"ok": True, "repo": slug, "skipped": True, "busy": True, "notInitialized": True}))
+                return 0
+            conn = open_db(db_path, readonly=True)
+            try:
                 res = _sync_summary_payload(conn, slug, args, skipped=True, busy=True)
                 print(json.dumps(res))
                 return 0
+            except sqlite3.OperationalError:
+                print(json.dumps({"ok": True, "repo": slug, "skipped": True, "busy": True, "notInitialized": True}))
+                return 0
+            finally:
+                conn.close()
 
+        conn = open_db(db_path)
+        try:
             last_ms = int(get_meta(conn, "last_sync_ms", "0") or 0)
             if args.max_age > 0 and last_ms > 0 and (now_ms() - last_ms) < args.max_age * 1000:
                 res = _sync_summary_payload(conn, slug, args, skipped=True, busy=False)
                 print(json.dumps(res))
                 return 0
 
-            set_meta(conn, "repo", slug)
+            if get_meta(conn, "repo") != slug:
+                with conn:
+                    set_meta(conn, "repo", slug)
             prev_sync_iso = get_meta(conn, "last_sync_at")
             meta_synced = int(get_meta(conn, "meta_synced_at", "0") or 0)
 
@@ -1833,6 +1864,31 @@ def _sync_summary_payload(
     }
 
 
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    """Fast, lock-free read of cached open PRs & issues without hitting GitHub or waiting on sync."""
+    slug = args.repo or detect_repo_slug(args.cwd)
+    if not slug or "/" not in slug:
+        print(json.dumps({"ok": False, "error": "Could not determine owner/repo"}))
+        return 1
+    db_path = db_path_for(slug, args.db)
+    if not db_path.exists():
+        print(json.dumps({"ok": True, "notInitialized": True, "repo": slug}))
+        return 0
+    conn = open_db(db_path, readonly=True)
+    try:
+        res = _sync_summary_payload(conn, slug, args, skipped=True, busy=False)
+        if res["totalIndexed"] == 0 and res["syncedAt"] == 0:
+            print(json.dumps({"ok": True, "notInitialized": True, "repo": slug}))
+            return 0
+        print(json.dumps(res))
+        return 0
+    except sqlite3.OperationalError:
+        print(json.dumps({"ok": True, "notInitialized": True, "repo": slug}))
+        return 0
+    finally:
+        conn.close()
+
+
 def cmd_query(args: argparse.Namespace) -> int:
     slug = args.repo or detect_repo_slug(args.cwd)
     if not slug or "/" not in slug:
@@ -1842,7 +1898,7 @@ def cmd_query(args: argparse.Namespace) -> int:
     if not db_path.exists():
         print(json.dumps({"ok": False, "notInitialized": True, "repo": slug}))
         return 0
-    conn = open_db(db_path)
+    conn = open_db(db_path, readonly=True)
     try:
         res = execute_query(
             conn,
@@ -1858,6 +1914,11 @@ def cmd_query(args: argparse.Namespace) -> int:
         res["ok"] = True
         print(json.dumps(res))
         return 0
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            print(json.dumps({"ok": False, "notInitialized": True, "repo": slug}))
+            return 0
+        raise
     finally:
         conn.close()
 
@@ -1902,7 +1963,7 @@ def cmd_search(args: argparse.Namespace) -> int:
     else:
         raw_q = " ".join(raw_parts)
 
-    conn = open_db(db_path)
+    conn = open_db(db_path, readonly=True)
     try:
         res = execute_query(conn, slug=slug, tab=tab, raw_query=raw_q, page=1, page_size=args.limit)
         if args.json:
@@ -1937,9 +1998,15 @@ def cmd_get(args: argparse.Namespace) -> int:
     if not db_path.exists():
         print(json.dumps({"ok": True, "found": False, "repo": slug}))
         return 0
-    conn = open_db(db_path)
+    conn = open_db(db_path, readonly=True)
     try:
-        row = conn.execute("SELECT * FROM items WHERE number = ?", (args.number,)).fetchone()
+        try:
+            row = conn.execute("SELECT * FROM items WHERE number = ?", (args.number,)).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                print(json.dumps({"ok": True, "found": False, "repo": slug}))
+                return 0
+            raise
         if not row:
             print(json.dumps({"ok": True, "found": False, "repo": slug}))
             return 0
@@ -2042,7 +2109,7 @@ def cmd_show(args: argparse.Namespace) -> int:
     if not db_path.exists():
         print(f"Cache not initialized for {slug}. Run: gh-cache sync --repo {slug}", file=sys.stderr)
         return 1
-    conn = open_db(db_path)
+    conn = open_db(db_path, readonly=True)
     try:
         row = conn.execute("SELECT * FROM items WHERE number = ?", (args.number,)).fetchone()
         if not row:
@@ -2110,7 +2177,7 @@ def cmd_refs(args: argparse.Namespace) -> int:
     if not db_path.exists():
         print(f"Cache not initialized for {slug}", file=sys.stderr)
         return 1
-    conn = open_db(db_path)
+    conn = open_db(db_path, readonly=True)
     try:
         out_rows = conn.execute(
             """
@@ -2412,7 +2479,7 @@ def cmd_insights(args: argparse.Namespace) -> int:
     start_ms = (now_t - days * 86400) * 1000 if days > 0 else 0
     prev_start_ms = (now_t - days * 2 * 86400) * 1000 if days > 0 else 0
 
-    conn = open_db(db_path)
+    conn = open_db(db_path, readonly=True)
     try:
         items = conn.execute("SELECT * FROM items").fetchall()
         comments = conn.execute("SELECT item_number, author, created_at FROM comments").fetchall()
@@ -2422,6 +2489,11 @@ def cmd_insights(args: argparse.Namespace) -> int:
             get_meta(conn, "backfill_prs_done") == "1"
             and get_meta(conn, "backfill_issues_done") == "1"
         )
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            print(json.dumps({"ok": True, "notInitialized": True, "repo": slug}))
+            return 0
+        raise
     finally:
         conn.close()
 
@@ -2934,7 +3006,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
     if not db_path.exists():
         print(json.dumps({"ok": True, "exists": False, "repo": slug, "db": str(db_path)}))
         return 0
-    conn = open_db(db_path)
+    conn = open_db(db_path, readonly=True)
     try:
         counts = {}
         for r in conn.execute("SELECT kind, state, COUNT(*) AS c FROM items GROUP BY kind, state"):
@@ -2987,6 +3059,14 @@ def main() -> int:
     p_sync.add_argument("--space-name", default="")
     p_sync.add_argument("--repo-path", default="")
     p_sync.set_defaults(func=cmd_sync)
+
+    p_snapshot = sub.add_parser("snapshot", help="Fast read-only snapshot from local SQLite cache")
+    add_common(p_snapshot)
+    p_snapshot.add_argument("--page-size", type=int, default=30)
+    p_snapshot.add_argument("--space", default="")
+    p_snapshot.add_argument("--space-name", default="")
+    p_snapshot.add_argument("--repo-path", default="")
+    p_snapshot.set_defaults(func=cmd_snapshot)
 
     p_query = sub.add_parser("query", help="JSON query for Herdr github-panel")
     add_common(p_query)
@@ -3046,7 +3126,7 @@ def main() -> int:
     try:
         return int(parsed.func(parsed))
     except Exception as exc:
-        if parsed.cmd in ("sync", "query", "upsert", "stats", "insights", "get"):
+        if parsed.cmd in ("sync", "snapshot", "query", "upsert", "stats", "insights", "get"):
             print(json.dumps({"ok": False, "error": str(exc)}))
         else:
             print(f"Error: {exc}", file=sys.stderr)

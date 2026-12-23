@@ -162,15 +162,16 @@ function ago(ms) {
 function activeCwd(space) {
   const f = focused();
   const all = panes();
-  const pane = f?.pane ? all.find((p) => p.pane === f.pane) : null;
   const tabIds = new Set((space?.tabs ?? []).map((t) => t.id));
+  const pane = f?.pane ? all.find((p) => p.pane === f.pane) : null;
+  const paneInSpace = pane && (!space?.id || tabIds.has(pane.tab)) ? pane : null;
   const spacePaneCwd = all.find((p) => tabIds.has(p.tab) && p.cwd)?.cwd;
-  const liveCwd = pane?.cwd || f?.cwd || spacePaneCwd;
+  const liveCwd = paneInSpace?.cwd || (paneInSpace ? f?.cwd : null) || spacePaneCwd || f?.cwd;
   if (space?.id && liveCwd) spaceCwd.set(space.id, liveCwd);
   return liveCwd || (space?.id ? spaceCwd.get(space.id) : null) || space?.folder || null;
 }
 
-function repoForSpace(gh, space) {
+function resolveRepoForSpace(gh, space) {
   const repos = gh?.repos ?? {};
   const cwd = activeCwd(space);
   if (cwd) {
@@ -180,10 +181,11 @@ function repoForSpace(gh, space) {
         best = entry;
       }
     }
-    return best;
+    if (best) return { entry: best, cwd, matchedByCwd: true };
   }
   const mapped = space?.id ? gh?.spaceRepos?.[space.id] : null;
-  return mapped && repos[mapped] ? repos[mapped] : null;
+  const fallback = mapped && repos[mapped] ? repos[mapped] : null;
+  return { entry: fallback, cwd, matchedByCwd: false };
 }
 
 const openUrl = (url) => url && exec("xdg-open", [url]);
@@ -199,6 +201,7 @@ export default class GitHub extends View {
     this.tab = savedTab === "issues" ? "issues" : "prs";
     this.claude = ["claude"];
     this.lastAsked = 0;
+    this.lastAskedCwd = null;
     this.scroll = ScrollHandle.new();
     // Per-repo pagination & search cache keyed by entry.repo
     this.cache = new Map();
@@ -557,21 +560,27 @@ export default class GitHub extends View {
     if (prev.syncAt !== syncAt) {
       prev.syncAt = syncAt;
       prev.pageSize = pageSize;
-      prev.pr.pages[0] = prList;
-      prev.pr.cursors[1] = entry.prPageInfo?.endCursor ?? null;
-      prev.pr.total = prTotal;
-      if (prev.page.prs === 1) {
-        prev.pr.pages.length = 1;
-        prev.pr.cursors.length = 2;
-        prev.pr.hasMore = Boolean(entry.prPageInfo?.hasNextPage);
+      const keepPr = Boolean(entry.error && prList.length === 0 && prev.pr.pages[0]?.length > 0);
+      if (!keepPr) {
+        prev.pr.pages[0] = prList;
+        prev.pr.cursors[1] = entry.prPageInfo?.endCursor ?? null;
+        prev.pr.total = prTotal;
+        if (prev.page.prs === 1) {
+          prev.pr.pages.length = 1;
+          prev.pr.cursors.length = 2;
+          prev.pr.hasMore = Boolean(entry.prPageInfo?.hasNextPage);
+        }
       }
-      prev.issue.pages[0] = issList;
-      prev.issue.cursors[1] = entry.issuePageInfo?.endCursor ?? null;
-      prev.issue.total = issTotal;
-      if (prev.page.issues === 1) {
-        prev.issue.pages.length = 1;
-        prev.issue.cursors.length = 2;
-        prev.issue.hasMore = Boolean(entry.issuePageInfo?.hasNextPage);
+      const keepIss = Boolean(entry.error && issList.length === 0 && prev.issue.pages[0]?.length > 0);
+      if (!keepIss) {
+        prev.issue.pages[0] = issList;
+        prev.issue.cursors[1] = entry.issuePageInfo?.endCursor ?? null;
+        prev.issue.total = issTotal;
+        if (prev.page.issues === 1) {
+          prev.issue.pages.length = 1;
+          prev.issue.cursors.length = 2;
+          prev.issue.hasMore = Boolean(entry.issuePageInfo?.hasNextPage);
+        }
       }
       // Mark cached remote searches stale so active filters (e.g. `-is:draft`) revalidate on sync.
       for (const sb of prev.searches.values()) {
@@ -1058,10 +1067,13 @@ export default class GitHub extends View {
   }
 
   manualRefresh(cx) {
-    if (this._lastState) {
-      this._lastState.searches.clear();
-    }
     const now = Date.now();
+    if (this._lastState) {
+      for (const sb of this._lastState.searches.values()) {
+        sb.fetchedAt = 0;
+        sb.invalidatedAt = now;
+      }
+    }
     this.lastGhReq = now;
     setShared("hub.github.request", now);
     if (!isDefaultView(this.query[this.tab])) {
@@ -1105,7 +1117,7 @@ export default class GitHub extends View {
     }
     const space = spaces().find((s) => s.active);
     const gh = published("hub.github") ?? {};
-    const entry = repoForSpace(gh, space);
+    const { entry, cwd, matchedByCwd } = resolveRepoForSpace(gh, space);
     const state = this.getRepoState(entry, gh.at ?? 0);
     this._lastEntry = entry;
     this._lastSpace = space;
@@ -1242,10 +1254,18 @@ export default class GitHub extends View {
     this._lastSug = sug;
     if (this.suggestIdx >= sug.items.length) this.suggestIdx = 0;
 
-    // If we switched into a space whose repo isn't loaded yet, ask status-bar once.
-    if (space && !entry && !gh.running && Date.now() - this.lastAsked > 10_000 && shared("hub.settings")?.github?.enabled !== false) {
-      this.lastAsked = Date.now();
-      setShared("hub.github.request", this.lastAsked);
+    // If we switched into a space or folder whose repo isn't loaded yet, ask status-bar once.
+    if (matchedByCwd) this.lastAskedCwd = null;
+    if (space && !gh.running && Date.now() - this.lastAsked > 10_000 && shared("hub.settings")?.github?.enabled !== false) {
+      if (!entry) {
+        this.lastAsked = Date.now();
+        this.lastAskedCwd = cwd;
+        setShared("hub.github.request", this.lastAsked);
+      } else if (!matchedByCwd && cwd && cwd !== this.lastAskedCwd) {
+        this.lastAsked = Date.now();
+        this.lastAskedCwd = cwd;
+        setShared("hub.github.request", this.lastAsked);
+      }
     }
 
     const stop = (_e, cx) => cx.stop_propagation();
@@ -1654,8 +1674,8 @@ export default class GitHub extends View {
               .on_mouse_down("left", (ev, cx) => { cx.stop_propagation(); this.clearSearchText(cx); })
               .child("×"),
           ))))
-      .when(Boolean(gh.error), (el) => el.child(v_flex().flex_none().px(14).py(8).gap(2).bg(t.raised).border_b(1).border_color(t.border)
-        .child(div().text_size(12).text_color(t.blocked).child(`GitHub: ${gh.error}`))))
+      .when(Boolean(gh.error || (rows.length > 0 && entry?.error)), (el) => el.child(v_flex().flex_none().px(14).py(8).gap(2).bg(t.raised).border_b(1).border_color(t.border)
+        .child(div().text_size(12).text_color(t.blocked).child(`GitHub: ${gh.error || entry?.error}`))))
       .when(Boolean(pageError), (el) => el.child(h_flex().flex_none().px(14).py(6).gap(8).items_center().bg(t.raised).border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(TRANSIENT_ERROR.test(pageError) ? t.muted : t.blocked)
           .child(TRANSIENT_ERROR.test(pageError) ? "GitHub didn't respond in time — showing local matches." : pageError))
