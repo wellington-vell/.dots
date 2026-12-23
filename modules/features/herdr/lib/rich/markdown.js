@@ -2326,9 +2326,13 @@ export function renderMarkdownBlocks(blocks, opts) {
         ));
     }
 
-    // 12. Standalone Media / Media Comparison Grid
+    // 12. Standalone Media / Media Comparison Grid / Custom Blocks
     if (b.type === "media" && renderMediaBlock) return renderMediaBlock(b, idx, id);
     if (b.type === "media_grid" && renderMediaGridBlock) return renderMediaGridBlock(b, idx, id);
+    if (opts.renderCustomBlock) {
+      const custom = opts.renderCustomBlock(b, idx, id);
+      if (custom) return custom;
+    }
 
     return div();
   });

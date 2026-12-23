@@ -5,7 +5,7 @@
   "link_handlers": [
     {
       "kind": "file",
-      "pattern": "(?i)\\.(?:md|markdown|mdx)$"
+      "pattern": "(?i)\\.(?:md|markdown|mdx|html?)$"
     }
   ]
 }

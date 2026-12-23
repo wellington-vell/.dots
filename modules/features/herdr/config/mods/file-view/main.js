@@ -12,6 +12,7 @@ import { parseAnsi, highlightCode, highlightKey } from "./lib/rich/highlight.js"
 import { hashStr, openExternal } from "./lib/rich/util.js";
 import { hashBytes, parseImageDimensions } from "./lib/images.js";
 import { parseRichBody } from "./lib/rich/media.js";
+import { parseHtmlDocument } from "./lib/rich/html.js";
 import { renderMarkdownBlocks, prewarmBlocks } from "./lib/rich/markdown.js";
 import { blockActions, initBlocks } from "./lib/rich/blocks.js";
 import { renderMermaidDiagram, mermaidKey } from "./lib/rich/diagrams.js";
@@ -22,6 +23,7 @@ const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", 
 const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
 const isSvgPath = (path) => Boolean(path && /\.svg$/i.test(String(path)));
 const isMarkdownPath = (path) => Boolean(path && /\.(?:md|markdown|mdx)$/i.test(String(path)));
+const isHtmlPath = (path) => Boolean(path && /\.html?$/i.test(String(path)));
 const RASTER_IMG_RE = /\.(png|jpe?g|jfif|gif|webp|bmp|ico|avif|heic|heif|tiff?|tga|pbm|pgm|ppm|qoi|jxl)$/i;
 const NATIVE_IMG_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
 const isRasterImagePath = (path) => Boolean(path && RASTER_IMG_RE.test(String(path)));
@@ -440,6 +442,16 @@ export default class Viewer extends View {
     this.mdMedia = new Map();
     this.mdViewportW = 0;
     this.mdScroll = ScrollHandle.new();
+
+    // Rich HTML preview toggle (open .html/.htm files rendered unless jumping to a line/search match)
+    this.htmlPreview = this.p.kind === "file" && isHtmlPath(this.p.path) && typeof this.p.line !== "number" && !this.p.query;
+    this.htmlParsed = null;
+    this.htmlLoading = false;
+    this.htmlError = null;
+    this.htmlMedia = new Map();
+    this.htmlFailed = new Set();
+    this.htmlViewportW = 0;
+    this.htmlScroll = ScrollHandle.new();
     initBlocks(this);
 
     // Raster image preview (.png, .jpg, .webp, .gif, .bmp, .ico, .avif, .heic, .tiff, ...)
@@ -715,8 +727,19 @@ export default class Viewer extends View {
     cx.notify();
   }
 
-  openMdLightbox(entry) {
+  toggleHtmlPreview(cx) {
+    if (!isHtmlPath(this.p?.path)) return;
+    this.htmlPreview = !this.htmlPreview;
+    if (this.htmlPreview && this.findOpen) this.closeFind(cx);
+    if (this.htmlPreview && !this.htmlParsed && !this.htmlLoading) {
+      this.loadHtmlPreview(cx);
+    }
+    cx.notify();
+  }
+
+  openMdLightbox(entry, gallery = null, contextTitle = null) {
     if (!entry?.relPath) return;
+    const list = Array.isArray(gallery) && gallery.length ? gallery : [entry];
     openOverlay({
       mod: "file-view",
       kind: "dialog",
@@ -726,8 +749,8 @@ export default class Viewer extends View {
       props: {
         role: "lightbox",
         items: [entry],
-        gallery: [entry],
-        contextTitle: entry.label || this.p?.path || "Image",
+        gallery: list,
+        contextTitle: contextTitle || entry.label || this.p?.path || "Image",
       },
     });
   }
@@ -739,15 +762,32 @@ export default class Viewer extends View {
       openExternal(raw);
       return;
     }
-    if (isMarkdownPath(raw.split("#")[0].split("?")[0]) && this.p?.root) {
-      const clean = raw.split("#")[0].split("?")[0];
+    const clean = raw.split("#")[0].split("?")[0];
+    if ((isMarkdownPath(clean) || isHtmlPath(clean) || isRasterImagePath(clean) || isSvgPath(clean)) && this.p?.root) {
+      let decoded = clean;
+      try { decoded = decodeURIComponent(clean); } catch {}
       const curFull = under(this.p.root, this.p.path || "");
       const curDir = curFull.slice(0, Math.max(0, curFull.lastIndexOf("/")));
-      const abs = clean.startsWith("/") ? normPath(clean) : normPath(`${curDir}/${clean}`);
-      const idx = abs.lastIndexOf("/");
-      const root = idx <= 0 ? "/" : abs.slice(0, idx);
-      const rel = idx <= 0 ? abs.replace(/^\/+/, "") : abs.slice(idx + 1);
-      openViewerTab(rel, { kind: "file", root, path: rel, on: this.p.on ?? null }, { space: this.p.space });
+      const abs = decoded.startsWith("file://")
+        ? normPath(decoded.replace(/^file:\/\/(?:localhost)?/i, ""))
+        : decoded.startsWith("~/")
+          ? normPath(`${home()}/${decoded.slice(2)}`)
+          : decoded.startsWith("/")
+            ? normPath(decoded)
+            : normPath(`${curDir}/${decoded}`);
+      const spFolder = spaces().find((s) => s.id === this.p.space)?.folder;
+      const normSp = spFolder ? normPath(spFolder) : "";
+      let root, rel;
+      if (normSp && normSp !== "/" && abs.startsWith(normSp + "/")) {
+        root = normSp;
+        rel = abs.slice(normSp.length + 1);
+      } else {
+        const idx = abs.lastIndexOf("/");
+        root = idx <= 0 ? "/" : abs.slice(0, idx);
+        rel = idx <= 0 ? abs.replace(/^\/+/, "") : abs.slice(idx + 1);
+      }
+      const tabName = abs.split("/").pop() || rel;
+      openViewerTab(tabName, { kind: "file", root, path: rel, on: this.p.on ?? null }, { space: this.p.space });
       return;
     }
     openExternal(raw);
@@ -928,6 +968,299 @@ export default class Viewer extends View {
       .child(Scrollbar.vertical("viewer-md-scroll").viewport_from_layout().absolute().inset_0());
   }
 
+  async resolveHtmlImage(rawSrc, curDir) {
+    const u = String(rawSrc || "").trim();
+    if (!u || /^https?:\/\//i.test(u)) return null;
+
+    if (u.startsWith("data:image/")) {
+      const m = u.match(/^data:image\/([a-z0-9.+-]+)(;base64)?,([\s\S]*)$/i);
+      if (!m) return null;
+      const subtype = m[1].toLowerCase();
+      const isB64 = Boolean(m[2]);
+      const payload = m[3];
+      if (subtype === "svg+xml") {
+        let svgText = "";
+        if (isB64) {
+          svgText = new TextDecoder().decode(decodeBase64(payload));
+        } else {
+          try { svgText = decodeURIComponent(payload); } catch { svgText = payload; }
+        }
+        const info = await cacheSvgPreview(svgText, "html");
+        return info ? { ...info, absPath: null } : null;
+      }
+      if (!isB64) return null;
+      const ext = subtype === "jpeg" ? "jpg" : subtype.split("+")[0];
+      const bytes = decodeBase64(payload);
+      const info = await cacheRasterImage(bytes, `inline.${ext}`, "html");
+      return info ? { ...info, absPath: null } : null;
+    }
+
+    const clean = u.split("#")[0].split("?")[0];
+    let decoded = clean;
+    try { decoded = decodeURIComponent(clean); } catch {}
+    const abs = decoded.startsWith("file://")
+      ? normPath(decoded.replace(/^file:\/\/(?:localhost)?/i, ""))
+      : decoded.startsWith("~/")
+        ? normPath(`${home()}/${decoded.slice(2)}`)
+        : decoded.startsWith("/")
+          ? normPath(decoded)
+          : normPath(`${curDir}/${decoded}`);
+
+    if (isSvgPath(abs)) {
+      const svgText = await readTextFile(abs).catch(() => null);
+      if (!svgText) return null;
+      const info = await cacheSvgPreview(svgText, "html");
+      return info ? { ...info, absPath: abs } : null;
+    }
+
+    const bytes = await readLocalBytes(abs);
+    if (!bytes?.length) return null;
+    const info = await cacheRasterImage(bytes, abs, "html");
+    return info ? { ...info, absPath: abs } : null;
+  }
+
+  loadHtmlPreview(cx) {
+    const p = this.p;
+    if (!p?.root || p.kind !== "file" || !isHtmlPath(p.path)) return;
+    this.htmlLoading = true;
+    this.htmlError = null;
+    const seq = (this.htmlSeq = (this.htmlSeq ?? 0) + 1);
+    const fullPath = under(p.root, p.path);
+    const curDir = fullPath.slice(0, Math.max(0, fullPath.lastIndexOf("/")));
+    const pal = mdPalette(theme(), isLightTheme(theme()));
+
+    cx.spawn(async (cx) => {
+      try {
+        const text = await readTextFile(fullPath, { on: p.on }).catch(() => null);
+        if (this.htmlSeq !== seq) return;
+        if (text === null) {
+          this.htmlParsed = null;
+          this.htmlError = "This file is no longer available";
+          return;
+        }
+        const parsed = parseHtmlDocument(text);
+        prewarmBlocks(parsed.blocks, {});
+        this.htmlParsed = parsed;
+        this.htmlMedia = new Map();
+        this.htmlFailed = new Set();
+        this.htmlLoading = false;
+        cx.notify();
+
+        if (!checking()) {
+          this.prewarmRichBlocks(parsed.blocks, pal, cx);
+          if (!p.on && Array.isArray(parsed.mediaList) && parsed.mediaList.length) {
+            const queue = parsed.mediaList.slice();
+            let cursor = 0;
+            let loadedSinceNotify = 0;
+            const worker = async () => {
+              while (cursor < queue.length && this.htmlSeq === seq) {
+                const item = queue[cursor++];
+                const src = String(item?.src || "").trim();
+                if (!src) continue;
+                try {
+                  const info = await this.resolveHtmlImage(src, curDir);
+                  if (this.htmlSeq !== seq) return;
+                  if (info) {
+                    const label = item.caption || item.alt || src.split("/").pop() || "image";
+                    this.htmlMedia.set(src, { ...info, src, label, alt: item.alt || "" });
+                  } else {
+                    this.htmlFailed.add(src);
+                  }
+                } catch {
+                  if (this.htmlSeq === seq) this.htmlFailed.add(src);
+                }
+                loadedSinceNotify++;
+                if (loadedSinceNotify >= 4) {
+                  loadedSinceNotify = 0;
+                  cx.notify();
+                }
+              }
+            };
+            const concurrency = Math.min(6, queue.length);
+            await Promise.all(Array.from({ length: concurrency }, worker));
+            if (this.htmlSeq === seq && loadedSinceNotify > 0) cx.notify();
+          }
+        }
+      } catch (e) {
+        if (this.htmlSeq === seq) {
+          this.htmlError = String(e?.message ?? e);
+          this.htmlLoading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  renderHtmlPreview(t, light, cx) {
+    const pal = mdPalette(t, light);
+    const zoom = settings().zoom || 1;
+    const mono = settings().font_family ?? "JetBrains Mono";
+    const parsed = this.htmlParsed;
+    const availW = this.htmlViewportW > 0 ? this.htmlViewportW - 64 : 960;
+    const maxW = parsed?.hasGallery ? 1440 : 900;
+    const contentW = Math.max(360, Math.min(maxW, availW));
+
+    if (this.htmlError) {
+      return div().p(20).text_color(t.ansi1).child(this.htmlError);
+    }
+    if (this.htmlLoading && !parsed) {
+      return div().p(20).text_color(t.dim).child("Rendering HTML…");
+    }
+
+    const blocks = parsed?.blocks ?? [];
+    const buildGallery = () => {
+      const out = [];
+      for (const item of parsed?.mediaList ?? []) {
+        const m = this.htmlMedia.get(item.src);
+        if (!m?.relPath) continue;
+        out.push({
+          kind: "image",
+          url: item.src,
+          relPath: m.relPath,
+          absPath: m.absPath,
+          width: m.width || 800,
+          height: m.height || 450,
+          alt: item.alt || "",
+          label: item.caption || item.alt || m.label || item.src,
+        });
+      }
+      return out;
+    };
+
+    const rendered = blocks.length
+      ? renderMarkdownBlocks(blocks, {
+          gh: pal,
+          mono,
+          contentW,
+          scopeId: "fv-html",
+          ctx: {},
+          openUrl: (u) => this.openMarkdownLink(u),
+          toggleDetails: (detKey, defOpen, cx2, innerBlocks) => {
+            const cur = this.openDetails.has(detKey) ? this.openDetails.get(detKey) : Boolean(defOpen);
+            this.openDetails.set(detKey, !cur);
+            if (!cur && innerBlocks) this.prewarmRichBlocks(innerBlocks, pal, cx2);
+            cx2.notify();
+          },
+          ...blockActions(this, (entry) => this.openMdLightbox(entry)),
+          zoom,
+          onToggleTask: null,
+          requestHighlight: null,
+          renderCustomBlock: (b, _idx, id) => {
+            if (b.type === "html_nav") {
+              return h_flex().id(id).flex_none().w_full().flex_wrap().gap(8).pb(4).children(
+                (b.links ?? []).map((lnk, li) =>
+                  div().id(`${id}-n-${li}`).px(10).py(4).rounded(6)
+                    .bg(pal.surface).border_1().border_color(pal.border)
+                    .cursor_pointer().hover((s) => s.bg(pal.hover))
+                    .text_size(12.5).font_medium().text_color(pal.link)
+                    .tooltip(lnk.href)
+                    .on_click(() => this.openMarkdownLink(lnk.href))
+                    .child(lnk.label)
+                )
+              );
+            }
+            if (b.type === "html_gallery") {
+              const items = b.items ?? [];
+              if (!items.length) return div();
+              const desiredCols = Math.max(1, Math.min(b.cols || 1, items.length));
+              const cols = contentW < 620 ? 1 : desiredCols;
+              const gap = 12;
+              const colW = Math.max(140, Math.floor((contentW - (cols - 1) * gap) / cols));
+              const rows = [];
+              for (let r = 0; r < items.length; r += cols) {
+                rows.push(items.slice(r, r + cols));
+              }
+              return v_flex().id(id).flex_none().w_full().gap(14).children(
+                rows.map((rowItems, ri) =>
+                  h_flex().id(`${id}-r${ri}`).flex_none().w_full().gap(gap).items_start().children(
+                    rowItems.map((item, ci) => {
+                      const cellId = `${id}-r${ri}-c${ci}`;
+                      const m = this.htmlMedia.get(item.src);
+                      const failed = this.htmlFailed.has(item.src);
+                      let mediaEl;
+                      if (m?.relPath) {
+                        const iw = Math.max(1, m.width || 800);
+                        const ih = Math.max(1, m.height || 450);
+                        const innerW = Math.max(80, colW - 2);
+                        let drawW, drawH;
+                        if (cols >= 2) {
+                          const maxH = 680;
+                          const scale = Math.min(innerW / iw, maxH / ih);
+                          drawW = Math.max(32, Math.round(iw * scale));
+                          drawH = Math.max(24, Math.round(ih * scale));
+                        } else {
+                          const maxSingleW = Math.min(innerW, 960);
+                          const maxSingleH = 560;
+                          const scale = Math.min(maxSingleW / iw, maxSingleH / ih, 1);
+                          drawW = Math.max(32, Math.round(iw * scale));
+                          drawH = Math.max(24, Math.round(ih * scale));
+                        }
+                        const entry = {
+                          kind: "image",
+                          url: item.src,
+                          relPath: m.relPath,
+                          absPath: m.absPath,
+                          width: m.width || 800,
+                          height: m.height || 450,
+                          alt: item.alt || "",
+                          label: item.caption || item.alt || m.label || item.src,
+                        };
+                        mediaEl = div().id(`${cellId}-img`)
+                          .when(cols >= 2, (el) => el.w(colW))
+                          .rounded(6).overflow_hidden().border_1().border_color(pal.border).bg(pal.surface)
+                          .flex().items_center().justify_center().cursor_pointer()
+                          .tooltip("Click to zoom in lightbox")
+                          .on_click(() => this.openMdLightbox(entry, buildGallery(), parsed?.title || this.p?.path || "HTML Preview"))
+                          .child(image(m.relPath).w(drawW).h(drawH).flex_none());
+                      } else if (failed) {
+                        mediaEl = div().id(`${cellId}-err`)
+                          .w(cols >= 2 ? colW : Math.min(colW, 480)).px(12).py(16)
+                          .rounded(6).border_1().border_color(pal.border).bg(pal.surface)
+                          .text_size(12).text_color(pal.fgMuted)
+                          .child(item.alt ? `${item.alt} (${item.src})` : item.src);
+                      } else {
+                        mediaEl = div().id(`${cellId}-ld`)
+                          .w(cols >= 2 ? colW : Math.min(colW, 480)).h(180)
+                          .rounded(6).border_1().border_color(pal.border).bg(pal.surface)
+                          .flex().items_center().justify_center()
+                          .text_size(12).text_color(pal.fgSubtle)
+                          .child("Loading image…");
+                      }
+
+                      return v_flex().id(cellId).w(colW).flex_none().gap(5)
+                        .child(mediaEl)
+                        .when(Boolean(item.caption), (el) => el.child(
+                          div().text_size(12.5).line_height(1.4).text_color(pal.fgMuted).child(item.caption)
+                        ));
+                    })
+                  )
+                )
+              );
+            }
+            return null;
+          },
+        })
+      : [div().text_size(13).text_color(pal.fgMuted).child("Empty HTML document")];
+
+    return div().id("viewer-html-wrap").flex_1().min_h(0).w_full().relative().bg(pal.canvas)
+      .on_mouse_down("left", () => this.handle.focus())
+      .on_size_change((sz, cx2) => {
+        const w = Math.floor((sz?.width ?? 0) / zoom);
+        if (w > 0 && Math.abs(w - this.htmlViewportW) >= 4) {
+          this.htmlViewportW = w;
+          cx2.notify();
+        }
+      })
+      .child(
+        div().id("viewer-html-scroll").size_full().overflow_y_scroll().track_scroll(this.htmlScroll)
+          .child(
+            v_flex().w_full().items_center().px(28).py(24)
+              .child(v_flex().w(contentW).max_w_full().gap(12).children(rendered))
+          )
+      )
+      .child(Scrollbar.vertical("viewer-html-scroll").viewport_from_layout().absolute().inset_0());
+  }
+
   loadSvgPreview(cx) {
     const p = this.p;
     if (!p?.root || !isSvgPath(p.path)) return;
@@ -1083,6 +1416,7 @@ export default class Viewer extends View {
       this.pendingLine = this.jumpLine;
       const nextQuery = typeof j.query === "string" && j.query ? j.query : null;
       if (this.mdPreview && (this.jumpLine || nextQuery)) this.mdPreview = false;
+      if (this.htmlPreview && (this.jumpLine || nextQuery)) this.htmlPreview = false;
       if (nextQuery) {
         this.findQuery = nextQuery;
         this.recomputeMatches(false);
@@ -1273,6 +1607,7 @@ export default class Viewer extends View {
     const batTheme = isLightTheme(theme()) ? "Catppuccin Latte" : "Catppuccin Mocha";
     if (this.svgPreview && isSvgPath(p.path)) this.loadSvgPreview(cx);
     if (this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)) this.loadMarkdownPreview(cx);
+    if (this.htmlPreview && p.kind === "file" && isHtmlPath(p.path)) this.loadHtmlPreview(cx);
 
     cx.spawn(async (cx) => {
       try {
@@ -1509,6 +1844,8 @@ export default class Viewer extends View {
         const k = (ev.key ?? "").toLowerCase();
         if (mod && !shift && !alt && k === "f") {
           cx.stop_propagation();
+          if (this.mdPreview) this.mdPreview = false;
+          if (this.htmlPreview) this.htmlPreview = false;
           this.openFind(cx);
           return;
         }
@@ -1560,7 +1897,10 @@ export default class Viewer extends View {
           .child(headerBtn("v-svg-preview", "Preview", this.svgPreview ? "Show SVG source" : "Preview SVG icon", (cx) => this.toggleSvgPreview(cx), this.svgPreview)))
         .when(p.kind === "file" && isMarkdownPath(p.path), (el) => el
           .child(headerBtn("v-md-preview", "Preview", this.mdPreview ? "Show Markdown source" : "Render Markdown preview", (cx) => this.toggleMdPreview(cx), this.mdPreview)))
-        .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)), (el) => el
+        .when(p.kind === "file" && isHtmlPath(p.path), (el) => el
+          .child(headerBtn("v-html-preview", "Preview", this.htmlPreview ? "Show HTML source" : "Render HTML preview", (cx) => this.toggleHtmlPreview(cx), this.htmlPreview))
+          .child(headerBtn("v-html-browser", "Browser", "Open in external browser", () => p.root && openExternal(under(p.root, p.path)))))
+        .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)) && !(this.htmlPreview && p.kind === "file" && isHtmlPath(p.path)), (el) => el
           .child(headerBtn("v-find", "Find", "Find in file (Ctrl+F)", (cx) => this.findOpen ? this.closeFind(cx) : this.openFind(cx), this.findOpen))
           .child(headerBtn("v-wrap", "Wrap", this.wrap ? "Word wrap ON (Alt+Z to disable)" : "Word wrap OFF (Alt+Z to enable)", (cx) => this.toggleWrap(cx), this.wrap)))
         .child(headerBtn("v-reload", "↻", "Reload", (cx) => this.load(cx))))
@@ -1589,16 +1929,17 @@ export default class Viewer extends View {
             ))
           ))
       ))
-      // Body: raster image preview, SVG preview, Markdown preview, bat-highlighted virtualized code/diff view, or fallback Editor
+      // Body: raster image preview, SVG preview, Markdown preview, HTML preview, bat-highlighted virtualized code/diff view, or fallback Editor
       .when(p.kind !== "commit" && isRasterImagePath(p.path), (el) => el.child(this.renderImagePreview(t)))
       .when(this.svgPreview && isSvgPath(p.path), (el) => el.child(this.renderSvgPreview(t, cx)))
       .when(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path), (el) => el.child(this.renderMarkdownPreview(t, light, cx)))
-      .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.svgPreview && isSvgPath(p.path)) && !(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)) && !useVirtual, (el) => el.child(
+      .when(this.htmlPreview && p.kind === "file" && isHtmlPath(p.path), (el) => el.child(this.renderHtmlPreview(t, light, cx)))
+      .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.svgPreview && isSvgPath(p.path)) && !(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)) && !(this.htmlPreview && p.kind === "file" && isHtmlPath(p.path)) && !useVirtual, (el) => el.child(
         this.code
           ? Editor.new(this.code).font_family(font.font_family ?? "JetBrains Mono").text_size(size).flex_1().min_h(0)
           : div().p(16).text_color(t.dim).child(this.error || (this.loading ? "Loading…" : "Empty file"))
       ))
-      .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.svgPreview && isSvgPath(p.path)) && !(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)) && useVirtual, (el) => el.child(
+      .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.svgPreview && isSvgPath(p.path)) && !(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)) && !(this.htmlPreview && p.kind === "file" && isHtmlPath(p.path)) && useVirtual, (el) => el.child(
         this.error
           ? div().p(16).text_color(t.ansi1).child(String(this.error))
           : div().id("viewer-body").flex_1().min_h(0).relative().py(6).font_family(font.font_family ?? "JetBrains Mono").text_size(size)

@@ -10,6 +10,7 @@ import { cleanForMatch, extractNeedles } from "../lib/terminal-jump.js";
 import { location, narrow, panelHidden, refreshDue, shortcuts } from "../lib/workspace.js";
 import { cleanImageLabel, fmtDur, hashStr, isLightHex } from "../lib/rich/util.js";
 import { parseMarkdownBlocks } from "../lib/rich/markdown.js";
+import { parseHtmlDocument } from "../lib/rich/html.js";
 
 beforeEach(() => setup());
 
@@ -150,4 +151,44 @@ test("markdown: finds the blocks of a document", () => {
   assert.equal(blocks.length, 4, JSON.stringify(blocks));
   assert.ok(JSON.stringify(blocks[0]).includes("Title"));
   assert.ok(JSON.stringify(blocks[3]).includes("let a = 1;"));
+});
+
+test("html: parses semantic blocks, nav links, css image grids, and ignores hidden dialogs and scripts", () => {
+  const doc = parseHtmlDocument(`<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>SEPRO 01</title>
+    <style>.g{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:900px){.g{grid-template-columns:1fr}}</style>
+    <main>
+      <nav><a href="vistas-02.html">Ver a SEPRO 02</a></nav>
+      <h1>SEPRO 01: foto &amp; cen&#225;rio</h1>
+      <p><b>Resumo:</b> 2 * 3 com <code>preto/original</code> e <a href="notas.md">notas</a>.</p>
+      <section>
+        <h2>De cima</h2>
+        <div class="g">
+          <figure><img src="foto/01.jpg" alt="Foto"><figcaption>Foto aérea</figcaption></figure>
+          <figure><img src="novo/01.jpg" alt="Novo"><figcaption>Botão novo</figcaption></figure>
+        </div>
+      </section>
+      <pre><code class="language-js">const x = 1;</code></pre>
+      <table><tr><th>Col</th><th>Val</th></tr><tr><td>A</td><td>1</td></tr></table>
+      <ul><li>um</li><li>dois</li></ul>
+    </main>
+    <dialog><img alt="" src="hidden.jpg"></dialog>
+    <script>alert(1)</script></html>`);
+  assert.equal(doc.title, "SEPRO 01");
+  assert.equal(doc.hasGallery, true);
+  assert.deepEqual(doc.blocks[0], { type: "html_nav", links: [{ label: "Ver a SEPRO 02", href: "vistas-02.html" }] });
+  assert.deepEqual(doc.blocks[1], { type: "heading", level: 1, text: "SEPRO 01: foto & cenário" });
+  assert.equal(doc.blocks[2].type, "paragraph");
+  assert.ok(doc.blocks[2].text.includes("<b>Resumo:</b>"));
+  assert.ok(doc.blocks[2].text.includes("<code>preto/original</code>"));
+  assert.ok(doc.blocks[2].text.includes('<a href="notas.md">notas</a>'));
+  const gallery = doc.blocks.find((b) => b.type === "html_gallery");
+  assert.equal(gallery.cols, 2);
+  assert.deepEqual(gallery.items.map((x) => [x.src, x.caption]), [
+    ["foto/01.jpg", "Foto aérea"],
+    ["novo/01.jpg", "Botão novo"],
+  ]);
+  assert.deepEqual(doc.mediaList.map((m) => m.src), ["foto/01.jpg", "novo/01.jpg"]);
+  assert.equal(doc.blocks.find((b) => b.type === "code")?.lang, "js");
+  assert.equal(doc.blocks.find((b) => b.type === "table")?.rows[0][0], "A");
+  assert.equal(doc.blocks.find((b) => b.type === "list")?.items.length, 2);
 });

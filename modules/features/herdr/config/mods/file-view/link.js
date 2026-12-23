@@ -1,8 +1,8 @@
-// Terminal link handler: Ctrl-clicking a Markdown file path opens it inside Herdr's file-view tab.
+// Terminal link handler: Ctrl-clicking a Markdown or HTML file path opens it inside Herdr's file-view tab.
 import { exec, home, spaces } from "herdr";
 import { normPath, openViewerTab } from "./lib/viewer-tabs.js";
 
-const MD_EXT_RE = /\.(?:md|markdown|mdx)$/i;
+const VIEWABLE_EXT_RE = /\.(?:md|markdown|mdx|html?)$/i;
 
 function resolvePath(raw, cwd) {
   let p = String(raw || "").trim();
@@ -34,7 +34,7 @@ export async function handleLink(click) {
   if (click?.link?.kind !== "file") return "pass";
 
   const candidate = click.link.path || String(click.link.raw || "").replace(/(?:#L\d+(?:-\d+)?|:\d+(?::\d+|-\d+)?)$/i, "");
-  if (!candidate || !MD_EXT_RE.test(String(candidate))) return "pass";
+  if (!candidate || !VIEWABLE_EXT_RE.test(String(candidate))) return "pass";
 
   const machine = click.source?.machine ?? null;
   const abs = resolvePath(candidate, click.source?.cwd);

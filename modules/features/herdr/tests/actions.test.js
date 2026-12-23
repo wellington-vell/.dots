@@ -181,3 +181,41 @@ test("markdown: every way to write an image is found", () => {
   assert.deepEqual(mediaList.map((x) => [x.url, x.alt, x.hint]).sort(), [
     ["https://github.com/o/r/raw/HEAD/local.png", "five", "image"], ["https://x.dev/1.png", "one", "image"], ["https://x.dev/2.png", "two", "image"], ["https://x.dev/3.png", "three", "image"], ["https://x.dev/4.png", "four", "image"]]);
 });
+
+test("file-view: html links open in file-view and render preview with a browser button", async () => {
+  const { handleLink } = await import("../config/mods/file-view/link.js");
+  await mount("file-view");
+  herdr.log.exec.length = 0;
+  herdr.state.exec = async (cmd, args) => {
+    if (cmd === "test") return { code: 0, stdout: "", stderr: "" };
+    if (cmd === "herdr-app" && args[0] === "do") return { code: 0, stdout: JSON.stringify({ tab: "tb-html", pane: "p-html" }), stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const handled = await handleLink({ link: { kind: "file", path: "/tmp/vistas-01.html" }, source: { cwd: "/tmp" } });
+  assert.equal(handled, "handled");
+  assert.ok(ran().some((c) => c.includes("tab.new") && c.includes("vistas-01.html")));
+  const passed = await handleLink({ link: { kind: "file", path: "/tmp/plain.txt" }, source: { cwd: "/tmp" } });
+  assert.equal(passed, "pass");
+
+  const m = await mount("file-view", { props: { kind: "file", root: "/tmp", path: "vistas-01.html" } });
+  assert.equal(m.view.htmlPreview, true);
+  m.view.htmlSeq = (m.view.htmlSeq ?? 0) + 1;
+  m.view.htmlLoading = false;
+  m.view.htmlError = null;
+  m.view.htmlParsed = {
+    title: "Vistas",
+    hasGallery: true,
+    blocks: [
+      { type: "html_nav", links: [{ label: "SEPRO 02", href: "vistas-02.html" }] },
+      { type: "heading", level: 1, text: "Vistas 01" },
+    ],
+    mediaList: [],
+  };
+  const tree = m.render();
+  assert.ok(find(tree, "v-html-preview"));
+  assert.ok(find(tree, "v-html-browser"));
+  assert.ok(find(tree, "viewer-html-wrap"));
+  herdr.log.exec.length = 0;
+  click(tree, "v-html-browser");
+  assert.ok(ran().some((c) => c === "xdg-open /tmp/vistas-01.html"), ran().join("; "));
+});
