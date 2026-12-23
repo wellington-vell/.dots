@@ -450,6 +450,10 @@ export default class Viewer extends View {
     this.htmlError = null;
     this.htmlMedia = new Map();
     this.htmlFailed = new Set();
+    this.htmlSnap = null;
+    this.htmlSnapLoading = false;
+    this.htmlSnapFailed = false;
+    this.htmlViewMode = "auto"; // auto | snapshot | static
     this.htmlViewportW = 0;
     this.htmlScroll = ScrollHandle.new();
     initBlocks(this);
@@ -1043,10 +1047,16 @@ export default class Viewer extends View {
         this.htmlParsed = parsed;
         this.htmlMedia = new Map();
         this.htmlFailed = new Set();
+        this.htmlSnap = null;
+        this.htmlSnapLoading = false;
+        this.htmlSnapFailed = false;
         this.htmlLoading = false;
         cx.notify();
 
         if (!checking()) {
+          if (!p.on && (parsed.isDynamic || parsed.hasInlineSvg)) {
+            this.renderHtmlSnapshot(fullPath, text, seq, cx);
+          }
           this.prewarmRichBlocks(parsed.blocks, pal, cx);
           if (!p.on && Array.isArray(parsed.mediaList) && parsed.mediaList.length) {
             const queue = parsed.mediaList.slice();
@@ -1086,6 +1096,65 @@ export default class Viewer extends View {
           this.htmlError = String(e?.message ?? e);
           this.htmlLoading = false;
           cx.notify();
+        }
+      }
+    });
+  }
+
+  renderHtmlSnapshot(fullPath, text, seq, cx) {
+    this.htmlSnapLoading = true;
+    this.htmlSnapFailed = false;
+    cx.notify();
+    cx.spawn(async (cx2) => {
+      try {
+        const dir = `${appHome()}/data/viewer-img-preview`;
+        await fs.mkdir(dir, { recursive: true });
+        const fileName = `htmlsnap-${hashStr(`${fullPath}:${text}`)}.png`;
+        const outAbs = `${dir}/${fileName}`;
+        if (!(await fs.exists(outAbs))) {
+          const url = `file://${encodeURI(fullPath)}`;
+          const r = await exec(
+            "chromium",
+            [
+              "--headless=new",
+              "--disable-gpu",
+              "--hide-scrollbars",
+              "--virtual-time-budget=1500",
+              "--window-size=1280,1400",
+              `--screenshot=${outAbs}`,
+              url,
+            ],
+            { timeout: 15_000 },
+          ).catch(() => null);
+          if (this.htmlSeq !== seq) return;
+          if (r?.code !== 0 || !(await fs.exists(outAbs))) {
+            this.htmlSnapFailed = true;
+            this.htmlSnapLoading = false;
+            cx2.notify();
+            return;
+          }
+        }
+        const bytes = await fs.readFile(outAbs).catch(() => null);
+        if (this.htmlSeq !== seq) return;
+        if (!bytes?.length) {
+          this.htmlSnapFailed = true;
+          this.htmlSnapLoading = false;
+          cx2.notify();
+          return;
+        }
+        const { width, height } = parseImageDimensions(bytes);
+        this.htmlSnap = {
+          relPath: `data/viewer-img-preview/${fileName}`,
+          absPath: outAbs,
+          width: width || 1280,
+          height: height || 1400,
+        };
+      } catch {
+        if (this.htmlSeq === seq) this.htmlSnapFailed = true;
+      } finally {
+        if (this.htmlSeq === seq) {
+          this.htmlSnapLoading = false;
+          cx2.notify();
         }
       }
     });
@@ -1242,6 +1311,71 @@ export default class Viewer extends View {
         })
       : [div().text_size(13).text_color(pal.fgMuted).child("Empty HTML document")];
 
+    const isDynamic = Boolean(parsed?.isDynamic || parsed?.hasInlineSvg);
+    const fullPath = this.p?.root && this.p?.path ? under(this.p.root, this.p.path) : "";
+    const showSnap = Boolean(this.htmlSnap?.relPath && this.htmlViewMode !== "static");
+
+    const dynamicBanner = isDynamic
+      ? h_flex().id("fv-html-dynamic-bar").w_full().px(12).py(8).gap(8).items_center().justify_between().rounded(8)
+        .bg(pal.surface).border_1().border_color(pal.border).text_size(12)
+        .child(
+          div().flex_1().min_w(0).truncate().text_color(pal.fgMuted).child(
+            this.htmlSnapLoading
+              ? "Rendering interactive HTML via headless Chromium…"
+              : showSnap
+                ? "Interactive HTML snapshot (rendered via Chromium) — click image to zoom or open live in browser"
+                : this.htmlSnapFailed
+                  ? "Interactive JavaScript HTML — open in browser for full view"
+                  : "Interactive HTML · static text fallback",
+          ),
+        )
+        .child(
+          h_flex().flex_none().gap(6).items_center()
+            .when(Boolean(this.htmlSnap?.relPath), (el) => el.child(
+              div().id("fv-html-snap-toggle").px(8).py(3).rounded(5).bg(pal.canvas).border_1().border_color(pal.border)
+                .text_size(11.5).text_color(pal.fg).cursor_pointer().hover((s) => s.bg(pal.hover))
+                .on_click((_e, cx2) => {
+                  this.htmlViewMode = showSnap ? "static" : "snapshot";
+                  cx2.notify();
+                })
+                .child(showSnap ? "Static" : "Snapshot"),
+            ))
+            .when(Boolean(fullPath && !this.p?.on), (el) => el.child(
+              div().id("fv-html-open-browser").px(9).py(3).rounded(5).bg(t.accent).text_size(11.5).font_medium()
+                .text_color(t.accent_foreground ?? "#ffffff").cursor_pointer().hover((s) => s.opacity(0.9))
+                .on_click(() => openExternal(`file://${encodeURI(fullPath)}`))
+                .child("Open in Browser"),
+            )),
+        )
+      : null;
+
+    let bodyEls;
+    if (showSnap) {
+      const snap = this.htmlSnap;
+      const drawW = Math.min(contentW, snap.width || 1280);
+      const drawH = Math.max(120, Math.round(drawW * ((snap.height || 1400) / Math.max(1, snap.width || 1280))));
+      const entry = {
+        kind: "image",
+        url: fullPath,
+        relPath: snap.relPath,
+        absPath: snap.absPath,
+        width: snap.width,
+        height: snap.height,
+        alt: parsed?.title || this.p?.path || "HTML snapshot",
+        label: parsed?.title || this.p?.path || "HTML snapshot",
+      };
+      bodyEls = [
+        div().id("fv-html-snapshot").w(drawW).rounded(8).overflow_hidden().border_1().border_color(pal.border)
+          .bg(pal.surface).cursor_pointer().tooltip("Click to zoom in lightbox")
+          .on_click(() => this.openMdLightbox(entry, [entry], parsed?.title || this.p?.path || "HTML Preview"))
+          .child(image(snap.relPath).w(drawW).h(drawH).flex_none()),
+      ];
+    } else if (isDynamic && this.htmlSnapLoading && !blocks.length) {
+      bodyEls = [div().p(20).text_size(12.5).text_color(pal.fgMuted).child("Rendering interactive HTML…")];
+    } else {
+      bodyEls = rendered;
+    }
+
     return div().id("viewer-html-wrap").flex_1().min_h(0).w_full().relative().bg(pal.canvas)
       .on_mouse_down("left", () => this.handle.focus())
       .on_size_change((sz, cx2) => {
@@ -1255,7 +1389,11 @@ export default class Viewer extends View {
         div().id("viewer-html-scroll").size_full().overflow_y_scroll().track_scroll(this.htmlScroll)
           .child(
             v_flex().w_full().items_center().px(28).py(24)
-              .child(v_flex().w(contentW).max_w_full().gap(12).children(rendered))
+              .child(
+                v_flex().w(contentW).max_w_full().gap(12)
+                  .when(Boolean(dynamicBanner), (el) => el.child(dynamicBanner))
+                  .children(bodyEls),
+              )
           )
       )
       .child(Scrollbar.vertical("viewer-html-scroll").viewport_from_layout().absolute().inset_0());

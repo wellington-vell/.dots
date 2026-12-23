@@ -31,9 +31,12 @@ export class View {}
 export const PathBuilder = new Proxy({}, { get: () => () => element("path") });
 
 // A list draws the rows in view: here, the first thirty.
-export const v_virtual_list = (id, count, _size, key, draw) => {
+export const v_virtual_list = (id, count, size, key, draw) => {
+  if (Array.isArray(size) && size.length !== count) {
+    throw new Error(`v_virtual_list(${id}): item_sizes length ${size.length} !== item_count ${count}`);
+  }
   for (let i = 0; i < Math.min(count, 30); i++) key(i);
-  return element("list", id).children(draw({ start: 0, end: Math.min(count, 30) }));
+  return element("list", id, size).children(draw({ start: 0, end: Math.min(count, 30) }));
 };
 export const list = (id, count, key, draw) => {
   const out = [];

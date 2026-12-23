@@ -214,6 +214,8 @@ export default class Spaces extends View {
     this.gitSyncing = new Map(); // where() -> "pull" | "push"
     this.pendingColors = new Map(); // pinKey -> color to restore when waking a pinned space
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
+    this.railScroll = ScrollHandle.new();
+    this._listHeight = 0;
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
     this.foldedAgents = new Set();
@@ -246,6 +248,8 @@ export default class Spaces extends View {
 
   close() {
     this.overlay?.close?.();
+    try { this.scroll?.release(); } catch {}
+    try { this.railScroll?.release(); } catch {}
   }
 
   // A redraw means something changed; otherwise once a second is enough.
@@ -1602,7 +1606,14 @@ export default class Spaces extends View {
       }));
   }
 
-  handleStackScroll(spaceId, flat, frontIdx, curFocusedAddr, focusEntry, e, cx) {
+  handleStackScroll(spaceId, flat, frontIdx, curFocusedAddr, focusEntry, e, cx, fromRailTrigger = false) {
+    // When the collapsed rail itself overflows, let plain wheel events scroll the rail;
+    // Alt+scroll or scrolling over the hover card still cycles the stacked agents.
+    if (fromRailTrigger && !e?.modifiers?.alt) {
+      const contentH = this.railScroll?.content_size?.()?.height ?? 0;
+      const viewH = this.railScroll?.viewport_size?.()?.height ?? 0;
+      if (contentH > viewH + 1) return;
+    }
     cx.stop_propagation();
     let last = this.stackWheelState.get(spaceId);
     if (!last) this.stackWheelState.set(spaceId, last = {});
@@ -1738,7 +1749,8 @@ export default class Spaces extends View {
       .when(needCount === 0 && workingCount === 0 && doneCount === 0, (el) => el.bg(t.chrome).border_1().border_color(t.input).text_color(t.muted))
       .child(total > 9 ? "9+" : String(total));
 
-    const onScroll = (e, cx) => this.handleStackScroll(w.id, flat, frontIdx, curFocusedAddr, focusEntry, e, cx);
+    const onScroll = (e, cx) => this.handleStackScroll(w.id, flat, frontIdx, curFocusedAddr, focusEntry, e, cx, false);
+    const onTriggerScroll = (e, cx) => this.handleStackScroll(w.id, flat, frontIdx, curFocusedAddr, focusEntry, e, cx, true);
 
     const trigger = div()
       .id(`rail-stack-${w.id}`)
@@ -1754,7 +1766,7 @@ export default class Spaces extends View {
           cx.notify();
         }
       })
-      .on_scroll_wheel(onScroll)
+      .on_scroll_wheel(onTriggerScroll)
       .on_click((_e, cx) => {
         const front = flat[frontIdx];
         const target = (activePreview && front && !front.focused)
@@ -2094,6 +2106,7 @@ export default class Spaces extends View {
       .id("space-rail")
       .size_full()
       .min_h(0)
+      .overflow_hidden()
       .bg(t.chrome)
       .child(
         v_flex()
@@ -2110,10 +2123,12 @@ export default class Spaces extends View {
           .id("rail-list")
           .flex_1()
           .min_h(0)
+          .w_full()
           .pb(8)
           .gap(6)
           .items_center()
           .overflow_y_scrollbar()
+          .track_scroll(this.railScroll)
           .children(cards),
       )
       .child(
@@ -2174,22 +2189,30 @@ export default class Spaces extends View {
       return this.renderRail(t, sp, ps, kept, now);
     }
     const list = this.grouped(t, sp, ps, published("hub.github"), kept, now);
-    // Bring the active space (or focused agent) into view when it changes; a row already in view stays put.
+    // Bring the active space (or focused agent) into view only when the active target itself changes.
     const activeKey = `${sp.find(p => p.active)?.id ?? ""}:${focused()?.agent ?? ""}`;
-    if (activeKey !== this.revealed || this.activeAt !== this.revealedAt) {
+    if (activeKey !== this.revealed) {
       this.revealed = activeKey;
-      this.revealedAt = this.activeAt;
       if (this.activeAt >= 0) this.scroll.scroll_to_item(this.activeAt);
     }
-    return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
-      .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
+    return v_flex().id("space-list").size_full().min_h(0).overflow_hidden().bg(t.chrome).text_size(13)
+      .child(h_flex().h(31).flex_none().pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
         .child("Spaces")
         .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip("New space (<prefix> C)")
           .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
-      .child(v_flex().flex_1().min_h(0).px(8).gap(2).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
-        // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
-        .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
+      .child(v_flex().id("space-list-scroll").flex_1().min_h(0).w_full().px(8).gap(2).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
+        // Only reveal the active space when the container height actually changes (e.g. window resize or Usage drawer toggle).
+        .on_size_change((size, cx) => {
+          const h = Math.round(size?.height ?? 0);
+          if (h <= 0) return;
+          const prev = this._listHeight ?? 0;
+          this._listHeight = h;
+          if (prev > 0 && Math.abs(h - prev) > 4 && this.activeAt >= 0) {
+            this.scroll.scroll_to_item(this.activeAt);
+            cx.notify();
+          }
+        })
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; this.over = null; this.pressedPin = null; this.overPin = null; cx.notify(); })
         .children(list));
   }

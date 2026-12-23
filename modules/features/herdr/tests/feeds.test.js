@@ -61,7 +61,7 @@ const LAYOUTS = {
   "open": (l) => { find(l, "panel").hidden = false; find(l, "panel-body").active = "changes"; },
   "rail": (l) => { find(l, "sidebar").size = { px: 52 }; },
 };
-for (const name of ["panel-rail", "pane-header", "space-list", "sidebar-chrome", "usage-meter"]) test(`${name}: draws the same from the published layout`, async () => {
+for (const name of ["panel-rail", "pane-header", "space-list", "sidebar-chrome", "usage-meter", "chat-bar"]) test(`${name}: draws the same from the published layout`, async () => {
   for (const change of Object.values(LAYOUTS)) {
     const over = () => ({ ...workspace(), layout: layoutWith(change) });
     const direct = await drawn(name, over()), fed = await drawn(name, over(), () => publishLayout(herdr.layout()));

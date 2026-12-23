@@ -7,7 +7,7 @@ import { USAGE_EVERY, claudeCredsSnapshot, claudeUsage, grokUsage, antigravityUs
 import { WINDOW, sample } from "./system.js";
 import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
 import { publishTerminals, rebuildNixos, spaceCwd } from "./lib/workspace.js";
-import { publishReading } from "./lib/system-feed.js";
+import { hydrateTelemetry, publishReading, recordTelemetry, serializeTelemetry } from "./lib/system-feed.js";
 import { publish } from "./lib/published.js";
 import { ghCacheSync, ghCacheBackfill, ghCacheUpsert } from "./lib/gh-cache.js";
 import { runSmoothTerminalJump } from "./lib/terminal-jump.js";
@@ -78,6 +78,11 @@ export default class CcStatus extends View {
     };
     this.settings = withDefaults({});
     this.settingsPath = `${appHome()}/hub.json`;
+    this.telemetrySavedAt = 0;
+    try {
+      const saved = JSON.parse(localStorage.getItem("telemetry.v1") || "null");
+      if (saved) hydrateTelemetry(saved);
+    } catch {}
     if (checking()) return;
     cx.spawn(async (cx) => {
       await this.readSettings();
@@ -308,6 +313,13 @@ export default class CcStatus extends View {
       const next = await sample().catch(() => null);
       this.sampling = false;
       const published = next ? { ...next, window: WINDOW } : null;
+      if (published) {
+        recordTelemetry(published, agents());
+        if (Date.now() - this.telemetrySavedAt >= 60_000) {
+          this.telemetrySavedAt = Date.now();
+          try { localStorage.setItem("telemetry.v1", JSON.stringify(serializeTelemetry())); } catch {}
+        }
+      }
       if (!same(published, this.system ?? null)) {
         this.system = published;
         publishReading(published);

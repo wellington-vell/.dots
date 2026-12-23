@@ -72,7 +72,7 @@ export const setAgentOrder = (order) => { state.agentOrder = order; return null;
 export const nextCommand = () => new Promise((resolve) => { state.commands.push(resolve); });
 export const updates = () => ({ app: { version: "0", available: null, ready: null }, core: {}, mode: "off" });
 export const terminalRows = () => null;
-export const placement = () => null;
+export const placement = () => state.placement ?? null;
 export function watchFolder(path) {
   let settle;
   const pending = new Promise((resolve) => { settle = resolve; });

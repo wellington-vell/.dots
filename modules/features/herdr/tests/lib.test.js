@@ -191,4 +191,18 @@ test("html: parses semantic blocks, nav links, css image grids, and ignores hidd
   assert.equal(doc.blocks.find((b) => b.type === "code")?.lang, "js");
   assert.equal(doc.blocks.find((b) => b.type === "table")?.rows[0][0], "A");
   assert.equal(doc.blocks.find((b) => b.type === "list")?.items.length, 2);
+  assert.equal(doc.isDynamic, false);
+});
+
+test("html: detects JS-rendered pages and separates select options cleanly", () => {
+  const doc = parseHtmlDocument(`<!doctype html><html><body>
+    <div><b>Galeria</b><button>Tema escuro</button></div>
+    <div><label>Situação <select><option>Com fotos</option><option>Sem fotos</option><option>Envio com falha</option></select></label></div>
+    <main id="app"></main>
+    <script>document.querySelector("#app").innerHTML = "<h1>Loaded</h1>";</script>
+  </body></html>`);
+  assert.equal(doc.isDynamic, true);
+  const allText = doc.blocks.map((b) => b.text || "").join(" ");
+  assert.ok(allText.includes("Com fotos | Sem fotos | Envio com falha"), allText);
+  assert.ok(!allText.includes("Com fotosSem fotos"), allText);
 });

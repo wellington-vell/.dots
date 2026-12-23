@@ -198,9 +198,95 @@ class GhCache(Temporary):
     def test_references(self):
         self.assertEqual(set(cache.extract_refs(1, "Closes #3, see #4 and #1")), {(1, 3, "closes"), (1, 4, "mentions")})
 
+    def test_linked_prs_on_issues(self):
+        # Issue #3 already has PR #1 referencing it via "Closes #3"
+        items = cache.execute_query(self.db, "a/b", "issues", "")["items"]
+        iss3 = next(i for i in items if i["number"] == 3)
+        self.assertEqual([p["number"] for p in iss3["linkedPrs"]], [1])
+        self.assertEqual(iss3["linkedPrs"][0]["state"], "OPEN")
+
+        # Manual Development link (closedByPullRequestsReferences) without "Closes #N" text
+        cache.upsert_items(self.db, [
+            cache.normalize_issue(node(
+                5,
+                "Manual link issue",
+                closedByPullRequestsReferences={"nodes": [
+                    {"number": 4, "title": "Merged work", "state": "MERGED", "isDraft": False, "url": "https://example/4"},
+                    {"number": 2, "title": "Draft work", "state": "OPEN", "isDraft": True, "url": "https://example/2"},
+                ]},
+            )),
+        ])
+        items2 = cache.execute_query(self.db, "a/b", "issues", "")["items"]
+        iss5 = next(i for i in items2 if i["number"] == 5)
+        # OPEN draft PR sorts ahead of MERGED PR
+        self.assertEqual([p["number"] for p in iss5["linkedPrs"]], [2, 4])
+        self.assertEqual(self.numbers("issues", "linked:pr"), [3, 5])
+
     def test_dates(self):
         self.assertEqual(cache.parse_iso_ms("1970-01-01T00:00:01Z"), 1000)
         self.assertEqual((cache.parse_iso_ms(None), cache.parse_iso_ms("soon")), (0, 0))
+
+    def test_insights_contributors_commits_drafted_merged(self):
+        import argparse
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        d1 = (now - timedelta(days=2)).strftime("%Y-%m-%dT12:00:00Z")
+        d2 = (now - timedelta(days=1)).strftime("%Y-%m-%dT12:00:00Z")
+        ts1 = int((now - timedelta(days=2)).timestamp())
+        ts2 = int((now - timedelta(days=1)).timestamp())
+
+        db_path = self.tmp / "insights.sqlite"
+        conn = cache.open_db(db_path)
+        cache.upsert_items(conn, [
+            cache.normalize_pr(node(10, "Draft PR", author={"login": "alice"}, isDraft=True, createdAt=d1, updatedAt=d1)),
+            cache.normalize_pr(node(11, "Merged PR", author={"login": "alice"}, state="MERGED", isDraft=False, createdAt=d1, updatedAt=d2, mergedAt=d2)),
+            cache.normalize_pr(node(12, "Bob Draft", author={"login": "bob"}, isDraft=True, createdAt=d2, updatedAt=d2)),
+        ])
+        conn.commit()
+        conn.close()
+
+        git_out = (
+            f"{ts1}|Alice Smith|12345+alice@users.noreply.github.com\n"
+            f"{ts2}|alice|alice@example.com\n"
+            f"{ts2}|bob|bob@example.com\n"
+        )
+        fake_proc = mock.Mock(returncode=0, stdout=git_out, stderr="")
+        fake_numstat = mock.Mock(returncode=0, stdout="", stderr="")
+
+        def run_insights(author=""):
+            out = io.StringIO()
+            args = argparse.Namespace(repo="a/b", cwd=str(self.tmp), db=str(db_path), days=7, author=author, label="")
+            with mock.patch.object(cache.subprocess, "run", side_effect=[fake_proc, fake_numstat]), contextlib.redirect_stdout(out):
+                rc = cache.cmd_insights(args)
+            self.assertEqual(rc, 0)
+            return json.loads(out.getvalue())
+
+        res = run_insights()
+        self.assertEqual(res["period"]["bucketDays"], 1)
+        self.assertEqual(res["summary"]["prsDrafted"], 2)
+        self.assertEqual(res["summary"]["prsMerged"], 1)
+        self.assertEqual(res["git"]["commits"], 3)
+        self.assertEqual(sum(b["commits"] for b in res["timeline"]), 3)
+        self.assertEqual(sum(b["prsDrafted"] for b in res["timeline"]), 2)
+        self.assertEqual(sum(b["prsMerged"] for b in res["timeline"]), 1)
+
+        by_author = {c["author"]: c for c in res["contributors"]}
+        self.assertEqual(by_author["alice"]["commits"], 2)
+        self.assertEqual(by_author["alice"]["prsDrafted"], 1)
+        self.assertEqual(by_author["alice"]["prsMerged"], 1)
+        self.assertEqual(sum(by_author["alice"]["daily"]["commits"]), 2)
+        self.assertEqual(sum(by_author["alice"]["daily"]["prsDrafted"]), 1)
+        self.assertEqual(sum(by_author["alice"]["daily"]["prsMerged"]), 1)
+        self.assertEqual(by_author["bob"]["commits"], 1)
+        self.assertEqual(by_author["bob"]["prsDrafted"], 1)
+
+        # Filtering by author scopes commits, drafted PRs, and merged PRs.
+        alice_only = run_insights(author="alice")
+        self.assertEqual(alice_only["git"]["commits"], 2)
+        self.assertEqual(alice_only["summary"]["prsDrafted"], 1)
+        self.assertEqual(alice_only["summary"]["prsMerged"], 1)
+        self.assertEqual(sum(b["commits"] for b in alice_only["timeline"]), 2)
 
 
 class Hook(Temporary):

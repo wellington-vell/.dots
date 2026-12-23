@@ -26,7 +26,7 @@ for (const mod of mods) for (const [what, make] of Object.entries(WORKSPACES)) {
 
 // How often one redraw may read each thing. Every read copies the whole value, and most of
 // these mods redraw for the same changes.
-const ONCE = new Set(["keys", "panes", "terminals", "spaces", "shared:hub.github", "shared:hub.linear", "shared:space.colors",
+const ONCE = new Set(["keys", "panes", "terminals", "spaces", "shared:hub.github", "shared:hub.github.pinned", "shared:hub.linear", "shared:space.colors",
   "shared:hub.space.pinned", "shared:hub.space.appearances", "shared:hub.space.autoIcons", "shared:hub.inbox.dismissed"]);
 const LARGE = ["shared:hub.github", "shared:hub.linear"];
 const ALWAYS_SHOWN = ["space-list", "tab-bar", "status-bar", "panel-rail", "sidebar-chrome", "usage-meter", "pane-header", "chat-bar", "inbox-panel"];
@@ -93,6 +93,38 @@ function* tips(el) {
   for (const [name, args] of node.calls) if (name === "tooltip" && typeof args[0] === "string") yield args[0];
   for (const c of node.children) yield* tips(c);
 }
+
+test("panel-rail: shows open counts for github and linear", async () => {
+  const over = workspace({ prCount: 5, issueCount: 12 });
+  const { render } = await mount("panel-rail", { over });
+  const drawn = render();
+  const ghBtn = byId(drawn, "rail-github");
+  const linBtn = byId(drawn, "rail-linear");
+  assert.deepEqual(texts({ $: ghBtn }), ["10"]); // 5 PRs + 5 issues (fixture slices issues from prs)
+  assert.deepEqual(texts({ $: linBtn }), ["12"]);
+});
+
+test("space-list: scroll container keeps stable id and does not yank scroll on initial size or redraws", async () => {
+  const { render, view, cx } = await mount("space-list");
+  const tree = render();
+  const scrollNode = byId(tree, "space-list-scroll");
+  assert.ok(scrollNode, "expected stable id space-list-scroll");
+  const onSize = scrollNode.calls.find(([n]) => n === "on_size_change")?.[1]?.[0];
+  assert.ok(onSize, "expected on_size_change handler");
+
+  // Initial size report records height without snapping scroll again.
+  view.scroll.at = -1;
+  onSize({ width: 268, height: 320 }, cx);
+  assert.equal(view.scroll.at, -1);
+
+  // Same height (or <=4px jitter) does not yank scroll.
+  onSize({ width: 268, height: 322 }, cx);
+  assert.equal(view.scroll.at, -1);
+
+  // Real container resize (>4px) reveals active space.
+  onSize({ width: 268, height: 220 }, cx);
+  assert.equal(view.scroll.at, view.activeAt);
+});
 
 test("tab-bar: every tab of the space has its close and select targets", async () => {
   const { render } = await mount("tab-bar");

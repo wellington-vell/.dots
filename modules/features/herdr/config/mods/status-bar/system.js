@@ -1,6 +1,7 @@
 // This computer's CPU, GPU, temperature, memory, and root disk usage (Linux): nothing kept running.
 
 import { exec } from "herdr";
+import { summarizeDevTools } from "./lib/system-feed.js";
 
 // Seconds each CPU reading averages over; the status bar samples a little less often than this.
 export const WINDOW = 4;
@@ -94,59 +95,153 @@ async function readGpu() {
   return null;
 }
 
-const SCRIPT = `
-read -r _ u1 n1 s1 i1 w1 q1 sq1 st1 _ < /proc/stat
-sleep "$1"
-read -r _ u2 n2 s2 i2 w2 q2 sq2 st2 _ < /proc/stat
-tot1=$((u1 + n1 + s1 + i1 + w1 + q1 + sq1 + st1))
-tot2=$((u2 + n2 + s2 + i2 + w2 + q2 + sq2 + st2))
-idl1=$((i1 + w1))
-idl2=$((i2 + w2))
-dt=$((tot2 - tot1))
-di=$((idl2 - idl1))
-mem_total=0
-mem_avail=0
-while read -r k v _; do
-  case "$k" in
-    MemTotal:) mem_total=$v ;;
-    MemAvailable:) mem_avail=$v ;;
-  esac
-done < /proc/meminfo
-psi=0
-if [ -r /proc/pressure/memory ]; then
-  while read -r kind a10 _; do
-    if [ "$kind" = "some" ]; then psi="\${a10#avg10=}"; break; fi
-  done < /proc/pressure/memory
-fi
-cpu_temp=0
-for h in /sys/class/hwmon/hwmon*; do
-  [ -r "$h/name" ] || continue
-  case "$(cat "$h/name" 2>/dev/null)" in
-    k10temp|zenpower)
-      cpu_temp=$(cat "$h/temp1_input" 2>/dev/null || echo 0)
-      break
-      ;;
-    coretemp)
-      for f in "$h"/temp*_input; do
-        if [ "$(cat "\${f%_input}_label" 2>/dev/null)" = "Package id 0" ]; then
-          cpu_temp=$(cat "$f" 2>/dev/null || echo 0)
-          break
-        fi
-      done
-      [ "$cpu_temp" = "0" ] && cpu_temp=$(cat "$h/temp1_input" 2>/dev/null || echo 0)
-      break
-      ;;
-  esac
-done
-if [ "$cpu_temp" = "0" ]; then
-  for z in /sys/class/thermal/thermal_zone*; do
-    if [ "$(cat "$z/type" 2>/dev/null)" = "x86_pkg_temp" ]; then
-      cpu_temp=$(cat "$z/temp" 2>/dev/null || echo 0)
-      break
-    fi
-  done
-fi
-printf '%s %s %s %s %s %s\\n' "$dt" "$di" "$mem_total" "$mem_avail" "$psi" "$cpu_temp"
+const PROC_SCRIPT = `
+import glob, json, os, sys, time
+
+window = float(sys.argv[1])
+self_pid = os.getpid()
+page_kb = os.sysconf("SC_PAGE_SIZE") / 1024.0
+
+def cpu_stat():
+    with open("/proc/stat", "r") as f:
+        parts = [int(x) for x in f.readline().split()[1:9]]
+    return sum(parts), parts[3] + parts[4]
+
+def proc_ticks():
+    out = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == self_pid:
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                s = f.read()
+            rp = s.rfind(b")")
+            if rp < 0:
+                continue
+            fields = s[rp + 2:].split()
+            out[pid] = int(fields[11]) + int(fields[12])
+        except OSError:
+            pass
+    return out
+
+def proc_snap(prev_ticks, d_total):
+    procs = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == self_pid:
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                s = f.read()
+            lp = s.find(b"(")
+            rp = s.rfind(b")")
+            if lp < 0 or rp < 0:
+                continue
+            comm = s[lp + 1:rp].decode("utf-8", "replace")
+            fields = s[rp + 2:].split()
+            ticks = int(fields[11]) + int(fields[12])
+            rss_mb = (int(fields[21]) * page_kb) / 1024.0
+            dt = max(0, ticks - prev_ticks.get(pid, 0))
+            cpu = (dt / d_total) * 100.0 if d_total > 0 else 0.0
+            if cpu < 0.3 and rss_mb < 12.0:
+                continue
+            args = ""
+            try:
+                with open(f"/proc/{name}/cmdline", "rb") as cf:
+                    raw = cf.read(1024)
+                args = raw.replace(b"\\x00", b" ").decode("utf-8", "replace").strip()[:640]
+            except OSError:
+                pass
+            swap_mb = 0.0
+            if rss_mb >= 12.0:
+                try:
+                    with open(f"/proc/{name}/status", "r") as sf:
+                        for sline in sf:
+                            if sline.startswith("VmSwap:"):
+                                swap_mb = int(sline.split()[1]) / 1024.0
+                                break
+                except OSError:
+                    pass
+            procs.append({"comm": comm, "args": args, "cpu": round(cpu, 2), "ramMb": round(rss_mb, 1), "swapMb": round(swap_mb, 1)})
+        except OSError:
+            pass
+    return procs
+
+def mem_info():
+    total = avail = 0
+    with open("/proc/meminfo", "r") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                total = int(line.split()[1])
+            elif line.startswith("MemAvailable:"):
+                avail = int(line.split()[1])
+    return total, avail
+
+def mem_psi():
+    try:
+        with open("/proc/pressure/memory", "r") as f:
+            for line in f:
+                if line.startswith("some "):
+                    for tok in line.split():
+                        if tok.startswith("avg10="):
+                            return float(tok.split("=", 1)[1])
+    except OSError:
+        pass
+    return 0.0
+
+def cpu_temp_milli():
+    for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        try:
+            with open(f"{h}/name", "r") as f:
+                nm = f.read().strip()
+        except OSError:
+            continue
+        if nm in ("k10temp", "zenpower"):
+            try:
+                return int(open(f"{h}/temp1_input").read().strip())
+            except OSError:
+                pass
+        elif nm == "coretemp":
+            for inp in sorted(glob.glob(f"{h}/temp*_input")):
+                lbl_path = inp.replace("_input", "_label")
+                try:
+                    if open(lbl_path).read().strip() == "Package id 0":
+                        return int(open(inp).read().strip())
+                except OSError:
+                    pass
+            try:
+                return int(open(f"{h}/temp1_input").read().strip())
+            except OSError:
+                pass
+    for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+        try:
+            if open(f"{z}/type").read().strip() == "x86_pkg_temp":
+                return int(open(f"{z}/temp").read().strip())
+        except OSError:
+            pass
+    return 0
+
+t1, i1 = cpu_stat()
+p1 = proc_ticks()
+time.sleep(window)
+t2, i2 = cpu_stat()
+dt = max(1, t2 - t1)
+di = max(0, i2 - i1)
+mem_total, mem_avail = mem_info()
+print(json.dumps({
+    "dt": dt,
+    "di": di,
+    "memTotalKb": mem_total,
+    "memAvailKb": mem_avail,
+    "psi": mem_psi(),
+    "cpuTempMilli": cpu_temp_milli(),
+    "procs": proc_snap(p1, dt),
+}))
 `;
 
 // As fine as the meter shows; anything finer would make every reading look new.
@@ -155,22 +250,27 @@ const tenth = (gb) => (gb === null ? null : Math.round(gb * 10) / 10);
 export async function sample() {
   const diskPromise = readDisk();
   const gpuPromise = readGpu();
-  const r = await exec("sh", ["-c", SCRIPT, "sh", String(WINDOW)], { timeout: (WINDOW + 5) * 1000 });
+  const r = await exec("python3", ["-c", PROC_SCRIPT, String(WINDOW)], { timeout: (WINDOW + 5) * 1000 });
   if (r.code !== 0) throw new Error("proc sampling failed");
-  const [dt, di, memTotalKb, memAvailKb, psiRaw, cpuTempRaw] = r.stdout.trim().split(/\s+/);
-  const dTotal = Number(dt), dIdle = Number(di), totalKb = Number(memTotalKb), availKb = Number(memAvailKb);
+  const parsed = JSON.parse(r.stdout || "{}");
+  const dTotal = Number(parsed.dt), dIdle = Number(parsed.di);
+  const totalKb = Number(parsed.memTotalKb), availKb = Number(parsed.memAvailKb);
   if (!dTotal || !totalKb) throw new Error("proc gave no reading");
-  const cpu = Math.max(0, Math.min(100, Math.round(((dTotal - dIdle) / dTotal) * 100)));
-  const cpuTempMilli = Number(cpuTempRaw) || 0;
+  const cpuExact = Math.max(0, Math.min(100, Math.round(((dTotal - dIdle) / dTotal) * 1000) / 10));
+  const cpu = Math.round(cpuExact);
+  const cpuTempMilli = Number(parsed.cpuTempMilli) || 0;
   const cpuTemp = cpuTempMilli > 0 ? Math.round(cpuTempMilli / 100) / 10 : null;
   const usedKb = Math.max(0, totalKb - availKb);
   const ram = Math.max(0, Math.min(100, Math.round((usedKb / totalKb) * 100)));
-  const psi = Number(psiRaw) || 0;
+  const psi = Number(parsed.psi) || 0;
   // Map PSI some avg10 / usage onto 1 (normal), 2 (high), 4 (critical) to match the status bar thresholds.
   const pressure = psi >= 25 || ram >= 90 ? 4 : psi >= 5 || ram >= 75 ? 2 : 1;
+  const totalGbRaw = totalKb / (1024 * 1024);
+  const devTools = summarizeDevTools(parsed.procs, totalGbRaw, cpuExact);
   const [disk, gpuInfo] = await Promise.all([diskPromise, gpuPromise]);
   return {
     cpu,
+    cpuExact,
     cpuTemp,
     gpu: gpuInfo?.gpu ?? null,
     gpuName: gpuInfo?.gpuName ?? null,
@@ -181,9 +281,10 @@ export async function sample() {
     ram,
     disk: disk.disk,
     usedGb: tenth(usedKb / (1024 * 1024)),
-    totalGb: tenth(totalKb / (1024 * 1024)),
+    totalGb: tenth(totalGbRaw),
     diskUsedGb: tenth(disk.usedGb),
     diskTotalGb: tenth(disk.totalGb),
     pressure,
+    devTools,
   };
 }

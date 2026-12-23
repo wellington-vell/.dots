@@ -5,8 +5,8 @@
 // authenticated private-repo images (with side-by-side lightbox), inline animated-WebP video
 // playback via ffmpeg, CI checks, review threads, and PR diff inspection.
 
-import { div, image, svg, list } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle, Scrollbar, InputState, Input } from "gpui-base";
+import { div, image, svg } from "gpui-kit";
+import { v_flex, h_flex, ScrollHandle, Scrollbar, v_virtual_list, VirtualListScrollHandle, InputState, Input } from "gpui-base";
 import { spaces, panes, exec, run, knownAgents, theme, settings, props, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
 import { parseRichBody, } from "./lib/rich/media.js";
 import { prewarmBlocks, estimateBlocksHeight } from "./lib/rich/markdown.js";
@@ -15,9 +15,19 @@ import { ghTheme } from "./theme.js";
 import Lightbox from "./lib/rich/lightbox.js";
 import { RichView } from "./lib/rich/view.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
-import { ghTabs, ghTabKey, openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
+import { ghTabs, ghTabKey, ghOpenRequests, ghItemOpenKey, openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
 import { ghCacheGet } from "./lib/gh-cache.js";
+import {
+  REOPEN_FRESH_MS,
+  getFreshPrefetch,
+  prefetchGhItem,
+  fetchOrReuseGhItem,
+  invalidateGhPrefetch,
+  ghPrefetchKey,
+} from "./lib/gh-prefetch.js";
 import { rebuildNixos } from "./lib/workspace.js";
+import { folderIcon, fileIcon } from "./lib/material-icons/icons.js";
+import { buildFileTree, flattenFileTree, ancestorDirPaths, formatRenameFrom } from "./file-tree.js";
 import { InsightsView } from "./insights.js";
 
 const ghCompare = globalThis[Symbol.for("herdr.ghComparePick.v1")] ??= { pick: null };
@@ -121,476 +131,6 @@ function formatCommitDate(isoOrMs) {
   const d = new Date(ms);
   return `${MONTHS_SHORT[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
 }
-
-const COMMON_TIMELINE_TYPES = `
-  CROSS_REFERENCED_EVENT, REFERENCED_EVENT,
-  ASSIGNED_EVENT, UNASSIGNED_EVENT,
-  LABELED_EVENT, UNLABELED_EVENT,
-  CLOSED_EVENT, REOPENED_EVENT,
-  RENAMED_TITLE_EVENT, MILESTONED_EVENT, DEMILESTONED_EVENT,
-  LOCKED_EVENT, UNLOCKED_EVENT
-`;
-
-const COMMON_TIMELINE_FIELDS = `
-  __typename
-  ... on CrossReferencedEvent {
-    id
-    createdAt
-    willCloseTarget
-    actor { login avatarUrl }
-    source {
-      __typename
-      ... on PullRequest { number title state isDraft url repository { nameWithOwner } }
-      ... on Issue { number title state url repository { nameWithOwner } }
-    }
-  }
-  ... on ReferencedEvent {
-    id
-    createdAt
-    actor { login avatarUrl }
-    commit { oid abbreviatedOid messageHeadline messageBody commitUrl }
-    commitRepository { nameWithOwner }
-  }
-  ... on AssignedEvent {
-    id
-    createdAt
-    actor { login avatarUrl }
-    assignee { __typename ... on User { login avatarUrl } }
-  }
-  ... on UnassignedEvent {
-    id
-    createdAt
-    actor { login avatarUrl }
-    assignee { __typename ... on User { login avatarUrl } }
-  }
-  ... on LabeledEvent {
-    id
-    createdAt
-    actor { login avatarUrl }
-    label { name color }
-  }
-  ... on UnlabeledEvent {
-    id
-    createdAt
-    actor { login avatarUrl }
-    label { name color }
-  }
-  ... on ClosedEvent {
-    id
-    createdAt
-    stateReason
-    actor { login avatarUrl }
-  }
-  ... on ReopenedEvent {
-    id
-    createdAt
-    actor { login avatarUrl }
-  }
-  ... on RenamedTitleEvent {
-    id
-    createdAt
-    previousTitle
-    currentTitle
-    actor { login avatarUrl }
-  }
-  ... on MilestonedEvent {
-    id
-    createdAt
-    milestoneTitle
-    actor { login avatarUrl }
-  }
-  ... on DemilestonedEvent {
-    id
-    createdAt
-    milestoneTitle
-    actor { login avatarUrl }
-  }
-  ... on LockedEvent {
-    id
-    createdAt
-    lockReason
-    actor { login avatarUrl }
-  }
-  ... on UnlockedEvent {
-    id
-    createdAt
-    actor { login avatarUrl }
-  }
-`;
-
-const PROJECT_ITEMS_FRAGMENT = `
-  projectItems(first: 10) {
-    nodes {
-      id
-      project {
-        id
-        title
-        url
-        fields(first: 25) {
-          nodes {
-            __typename
-            ... on ProjectV2SingleSelectField {
-              id
-              name
-              options { id name color }
-            }
-            ... on ProjectV2Field {
-              id
-              name
-              dataType
-            }
-            ... on ProjectV2IterationField {
-              id
-              name
-            }
-          }
-        }
-      }
-      fieldValues(first: 25) {
-        nodes {
-          __typename
-          ... on ProjectV2ItemFieldSingleSelectValue {
-            name
-            color
-            optionId
-            field { ... on ProjectV2SingleSelectField { id name } }
-          }
-          ... on ProjectV2ItemFieldDateValue {
-            date
-            field { ... on ProjectV2Field { id name } }
-          }
-          ... on ProjectV2ItemFieldTextValue {
-            text
-            field { ... on ProjectV2Field { id name } }
-          }
-          ... on ProjectV2ItemFieldNumberValue {
-            number
-            field { ... on ProjectV2Field { id name } }
-          }
-          ... on ProjectV2ItemFieldIterationValue {
-            title
-            startDate
-            duration
-            field { ... on ProjectV2IterationField { id name } }
-          }
-        }
-      }
-    }
-  }
-`;
-
-const PR_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
-  viewer { login }
-  repository(owner:$owner, name:$name) {
-    mergeCommitAllowed
-    squashMergeAllowed
-    rebaseMergeAllowed
-    deleteBranchOnMerge
-    viewerPermission
-    pullRequest(number:$num) {
-      id
-      locked
-      activeLockReason
-      viewerSubscription
-      viewerCanSubscribe
-      mergeable
-      mergeStateStatus
-      canBeRebased
-      viewerCanUpdateBranch
-      baseRef { target { oid } }
-      headRef { id name }
-      headRefOid
-      isCrossRepository
-      merged
-      mergedAt
-      mergedBy { login avatarUrl }
-      assignees(first: 20) {
-        nodes { login avatarUrl }
-      }
-      reviewRequests(first: 20) {
-        nodes {
-          requestedReviewer {
-            __typename
-            ... on User { login avatarUrl }
-            ... on Team { name slug avatarUrl }
-            ... on Bot { login avatarUrl }
-          }
-        }
-      }
-      latestReviews(first: 30) {
-        nodes {
-          state
-          author { login avatarUrl }
-        }
-      }
-      suggestedReviewers {
-        isAuthor
-        isCommenter
-        reviewer { login avatarUrl }
-      }
-      milestone {
-        id
-        number
-        title
-        url
-        state
-        progressPercentage
-        openIssueCount
-        closedIssueCount
-      }
-      ${PROJECT_ITEMS_FRAGMENT}
-      closingIssuesReferences(first: 20) {
-        nodes {
-          id
-          number
-          title
-          state
-          url
-          repository { nameWithOwner }
-        }
-      }
-      participants(first: 30) {
-        totalCount
-        nodes { login avatarUrl }
-      }
-      commits(first: 100) {
-        totalCount
-        nodes {
-          commit {
-            oid
-            abbreviatedOid
-            messageHeadline
-            messageBody
-            committedDate
-            commitUrl
-            statusCheckRollup { state }
-            authors(first: 5) {
-              nodes {
-                name
-                email
-                user { login avatarUrl }
-                avatarUrl
-              }
-            }
-          }
-        }
-      }
-      reviewThreads(first:100) {
-        nodes {
-          id isResolved isOutdated startLine line
-          resolvedBy { login }
-          comments(first:1) { nodes { databaseId } }
-        }
-      }
-      stackEntry { position }
-      stack {
-        id
-        number
-        size
-        baseRefName
-        entries(first: 50) {
-          nodes {
-            position
-            pullRequest {
-              number
-              title
-              state
-              isDraft
-              headRefName
-              baseRefName
-              mergeable
-              mergeStateStatus
-              reviewDecision
-              url
-              commits(last: 1) {
-                nodes {
-                  commit {
-                    statusCheckRollup { state }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-      timelineItems(first: 100, itemTypes: [
-        ADDED_TO_STACK_EVENT, REMOVED_FROM_STACK_EVENT,
-        READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT, MERGED_EVENT,
-        HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT,
-        REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT,
-        ${COMMON_TIMELINE_TYPES}
-      ]) {
-        nodes {
-          ${COMMON_TIMELINE_FIELDS}
-          ... on AddedToStackEvent {
-            id
-            createdAt
-            stackNumber
-            actor { login avatarUrl }
-          }
-          ... on RemovedFromStackEvent {
-            id
-            createdAt
-            stackNumber
-            actor { login avatarUrl }
-          }
-          ... on ReadyForReviewEvent {
-            id
-            createdAt
-            actor { login avatarUrl }
-          }
-          ... on ConvertToDraftEvent {
-            id
-            createdAt
-            actor { login avatarUrl }
-          }
-          ... on MergedEvent {
-            id
-            createdAt
-            mergeRefName
-            commit { oid abbreviatedOid commitUrl }
-            actor { login avatarUrl }
-          }
-          ... on HeadRefDeletedEvent {
-            id
-            createdAt
-            headRefName
-            actor { login avatarUrl }
-          }
-          ... on HeadRefRestoredEvent {
-            id
-            createdAt
-            actor { login avatarUrl }
-          }
-          ... on ReviewRequestedEvent {
-            id
-            createdAt
-            actor { login avatarUrl }
-            requestedReviewer { __typename ... on User { login } ... on Team { name slug } }
-          }
-          ... on ReviewRequestRemovedEvent {
-            id
-            createdAt
-            actor { login avatarUrl }
-            requestedReviewer { __typename ... on User { login } ... on Team { name slug } }
-          }
-        }
-      }
-    }
-  }
-}`;
-
-const ISSUE_DETAILS_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
-  viewer { login }
-  repository(owner:$owner, name:$name) {
-    id
-    viewerPermission
-    issue(number:$num) {
-      id
-      locked
-      activeLockReason
-      viewerSubscription
-      viewerCanSubscribe
-      parent {
-        id
-        number
-        title
-        state
-        url
-        repository { nameWithOwner }
-      }
-      subIssuesSummary {
-        total
-        completed
-        percentCompleted
-      }
-      subIssues(first: 50) {
-        nodes {
-          id
-          number
-          title
-          state
-          url
-          issueType { name color }
-          assignees(first: 3) { nodes { login avatarUrl } }
-          repository { nameWithOwner }
-        }
-      }
-      assignees(first: 20) {
-        nodes { login avatarUrl }
-      }
-      milestone {
-        id
-        number
-        title
-        url
-        state
-        progressPercentage
-        openIssueCount
-        closedIssueCount
-      }
-      issueType {
-        id
-        name
-        color
-        description
-      }
-      issueFieldValues(first: 25) {
-        nodes {
-          __typename
-          ... on IssueFieldSingleSelectValue {
-            id
-            optionId
-            name
-            color
-            field { ... on IssueFieldSingleSelect { id name options { id name color } } }
-          }
-          ... on IssueFieldDateValue {
-            id
-            value
-            field { ... on IssueFieldDate { id name } }
-          }
-          ... on IssueFieldTextValue {
-            id
-            value
-            field { ... on IssueFieldText { id name } }
-          }
-          ... on IssueFieldNumberValue {
-            id
-            value
-            field { ... on IssueFieldNumber { id name } }
-          }
-        }
-      }
-      ${PROJECT_ITEMS_FRAGMENT}
-      closedByPullRequestsReferences(first: 20) {
-        nodes {
-          id
-          number
-          title
-          state
-          isDraft
-          url
-          repository { nameWithOwner }
-        }
-      }
-      linkedBranches(first: 10) {
-        nodes {
-          ref { name }
-        }
-      }
-      participants(first: 30) {
-        totalCount
-        nodes { login avatarUrl }
-      }
-      timelineItems(first: 100, itemTypes: [${COMMON_TIMELINE_TYPES}]) {
-        nodes {
-          ${COMMON_TIMELINE_FIELDS}
-        }
-      }
-    }
-  }
-}`;
 
 const UPDATE_SUBSCRIPTION_MUTATION = `mutation($id:ID!, $state:SubscriptionState!) {
   updateSubscription(input:{ subscribableId:$id, state:$state }) {
@@ -804,6 +344,90 @@ function parseDiffByFile(rawDiff) {
   return map;
 }
 
+const FILES_HEADER_H = 38;
+const FILES_HEADER_GAP = 10;
+const FILES_TREE_DIR_H = 32;
+const FILES_TREE_FILE_H = 34;
+const FILES_TREE_GAP = 3;
+const FILES_TREE_TOP_GAP = 8;
+const FILES_TREE_INDENT_PX = 18;
+const FILES_TREE_MAX_DEPTH = 8;
+const FILES_DIFF_LINE_H = 20;
+
+function filesEntryTopGap(mode, entries, idx) {
+  if (idx === 0) return 0;
+  if (mode !== "tree") return FILES_HEADER_GAP;
+  const cur = entries[idx];
+  const prev = entries[idx - 1];
+  if (cur.depth === 0 && (cur.kind === "dir" || prev.depth > 0)) return FILES_TREE_TOP_GAP;
+  return FILES_TREE_GAP;
+}
+
+function filesEntryHeight(mode, entries, idx) {
+  const topGap = filesEntryTopGap(mode, entries, idx);
+  if (mode !== "tree") return FILES_HEADER_H + topGap;
+  return (entries[idx].kind === "dir" ? FILES_TREE_DIR_H : FILES_TREE_FILE_H) + topGap;
+}
+
+function filesIndentPx(mode, depth) {
+  if (mode !== "tree") return 0;
+  return Math.min(Math.max(0, Number(depth) || 0), FILES_TREE_MAX_DEPTH) * FILES_TREE_INDENT_PX;
+}
+
+function renderTreeGuides(depth, gh) {
+  const n = Math.min(Math.max(0, Number(depth) || 0), FILES_TREE_MAX_DEPTH);
+  if (n === 0) return [];
+  const cols = [];
+  for (let d = 0; d < n; d++) {
+    cols.push(
+      div().w(FILES_TREE_INDENT_PX).h_full().flex_none().pl(7)
+        .child(div().w(1).h_full().bg(gh.borderSubtle))
+    );
+  }
+  return cols;
+}
+
+function estimateWrappedLines(text, availPx, charPx) {
+  const maxChars = Math.max(8, Math.floor(availPx / charPx));
+  const str = String(text || "");
+  if (!str || str.length <= maxChars) return 1;
+  let lines = 1, col = 0;
+  for (const word of str.split(/\s+/)) {
+    if (!word) continue;
+    const w = word.length;
+    if (col === 0) {
+      if (w > maxChars) {
+        lines += Math.floor((w - 1) / maxChars);
+        col = ((w - 1) % maxChars) + 1;
+      } else {
+        col = w;
+      }
+    } else if (col + 1 + w <= maxChars) {
+      col += 1 + w;
+    } else {
+      lines++;
+      if (w > maxChars) {
+        lines += Math.floor((w - 1) / maxChars);
+        col = ((w - 1) % maxChars) + 1;
+      } else {
+        col = w;
+      }
+    }
+  }
+  return Math.max(1, lines);
+}
+
+function wrapDiffLine(raw, maxCols) {
+  const s = raw || " ";
+  const capped = s.length > 2000 ? `${s.slice(0, 2000)}…` : s;
+  if (capped.length <= maxCols) return [capped];
+  const out = [];
+  for (let i = 0; i < capped.length; i += maxCols) {
+    out.push(capped.slice(i, i + maxCols));
+  }
+  return out;
+}
+
 function normalizeRestPrFile(item) {
   const status = String(item?.status || "modified").toLowerCase();
   const changeType = status === "added" ? "ADDED"
@@ -845,12 +469,72 @@ const AGENT_EFFORTS = {
   codex: ["low", "medium", "high", "xhigh"],
 };
 const CLAUDE_ALIAS_MODELS = [
-  { id: "fable", label: "Fable", note: "latest" },
-  { id: "opus", label: "Opus", note: "latest" },
-  { id: "sonnet", label: "Sonnet", note: "latest" },
-  { id: "haiku", label: "Haiku", note: "latest" },
+  { id: "opus", canonicalId: "claude-opus-5-6", label: "Opus 5.6", note: "opus" },
+  { id: "fable", canonicalId: "claude-fable-5-2", label: "Fable 5.2", note: "fable" },
+  { id: "sonnet", canonicalId: "claude-sonnet-5-6", label: "Sonnet 5.6", note: "sonnet" },
+  { id: "haiku", canonicalId: "claude-haiku-5-5", label: "Haiku 5.5", note: "haiku" },
+];
+const AGY_DEFAULT_MODELS = [
+  {
+    id: "Gemini Neon",
+    label: "Gemini Neon",
+    defaultVariantId: "gemini-4-neon-high",
+    variants: { low: "gemini-4-neon-low", medium: "gemini-4-neon-medium", high: "gemini-4-neon-high", xhigh: "gemini-4-neon-xhigh" },
+    efforts: ["low", "medium", "high", "xhigh"],
+  },
+  {
+    id: "Gemini Carbon",
+    label: "Gemini Carbon",
+    defaultVariantId: "gemini-4-carbon-medium",
+    variants: { low: "gemini-4-carbon-low", medium: "gemini-4-carbon-medium", high: "gemini-4-carbon-high" },
+    efforts: ["low", "medium", "high"],
+  },
+  {
+    id: "Gemini Helium",
+    label: "Gemini Helium",
+    defaultVariantId: "gemini-helium-high",
+    variants: { low: "gemini-helium-low", medium: "gemini-helium-medium", high: "gemini-helium-high", xhigh: "gemini-helium-xhigh" },
+    efforts: ["low", "medium", "high", "xhigh"],
+  },
+  {
+    id: "Gemini Hydrogen",
+    label: "Gemini Hydrogen",
+    defaultVariantId: "gemini-4-hydrogen-high",
+    variants: { low: "gemini-4-hydrogen-low", medium: "gemini-4-hydrogen-medium", high: "gemini-4-hydrogen-high", xhigh: "gemini-4-hydrogen-xhigh" },
+    efforts: ["low", "medium", "high", "xhigh"],
+  },
+  { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", note: "neon", variants: null, efforts: null },
+  { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)", note: "carbon", variants: null, efforts: null },
+  {
+    id: "Claude Opus 5.5",
+    label: "Claude Opus 5.5",
+    defaultVariantId: "claude-opus-5-5-high",
+    variants: { low: "claude-opus-5-5-low", medium: "claude-opus-5-5-medium", high: "claude-opus-5-5-high" },
+    efforts: ["low", "medium", "high"],
+  },
+  {
+    id: "Claude Sonnet 5.5",
+    label: "Claude Sonnet 5.5",
+    defaultVariantId: "claude-sonnet-5-5-high",
+    variants: { low: "claude-sonnet-5-5-low", medium: "claude-sonnet-5-5-medium", high: "claude-sonnet-5-5-high" },
+    efforts: ["low", "medium", "high"],
+  },
 ];
 const agentSupportsModel = (key) => ["claude", "antigravity", "grok", "codex"].includes(key);
+
+function formatClaudeModelLabel(id) {
+  const m = String(id || "").match(/^claude-(opus|fable|sonnet|haiku)-(\d+)(?:-(\d+))?(?:-(.+))?$/i);
+  if (!m) return String(id || "");
+  const fam = m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase();
+  const ver = m[3] ? `${m[2]}.${m[3]}` : m[2];
+  return m[4] ? `${fam} ${ver} (${m[4]})` : `${fam} ${ver}`;
+}
+
+function defaultModelsForAgent(agentKey) {
+  if (agentKey === "claude") return CLAUDE_ALIAS_MODELS.map((m, idx) => ({ ...m, isDefault: idx === 0 }));
+  if (agentKey === "antigravity") return AGY_DEFAULT_MODELS.map((m) => ({ ...m, variants: m.variants ? { ...m.variants } : null, efforts: m.efforts ? [...m.efforts] : null }));
+  return [];
+}
 
 function loadStoredAgentConfig() {
   const fromShared = shared("hub.ghView.agentConfig");
@@ -885,14 +569,24 @@ function saveStoredAgentConfig(cfg) {
   return clean;
 }
 
-function parseAgyModels(stdout) {
+export function parseAgyModels(stdout) {
   const groups = new Map();
   const ordered = [];
+  const stripAnsi = (s) => String(s || "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
   for (const rawLine of String(stdout || "").split("\n")) {
-    const tab = rawLine.indexOf("\t");
-    if (tab <= 0) continue;
-    const id = rawLine.slice(0, tab).trim();
-    const rawLabel = rawLine.slice(tab + 1).trim();
+    const line = stripAnsi(rawLine.split("\r").pop() || "").trim();
+    if (!line) continue;
+    let id = "", rawLabel = "";
+    const tab = line.indexOf("\t");
+    if (tab > 0) {
+      id = line.slice(0, tab).trim();
+      rawLabel = line.slice(tab + 1).trim();
+    } else {
+      const sp = line.match(/^(\S+)\s{2,}(.+)$/);
+      if (!sp) continue;
+      id = sp[1].trim();
+      rawLabel = sp[2].trim();
+    }
     if (!id || !rawLabel) continue;
     const m = rawLabel.match(/^(.*?)\s*\((none|low|medium|high|xhigh|max)\)$/i);
     if (m) {
@@ -918,7 +612,7 @@ function parseAgyModels(stdout) {
   return ordered;
 }
 
-function parseGrokModels(stdout) {
+export function parseGrokModels(stdout) {
   const items = [];
   const seen = new Set();
   for (const rawLine of String(stdout || "").split("\n")) {
@@ -935,7 +629,8 @@ function parseGrokModels(stdout) {
 async function fetchModelsForAgent(agentKey) {
   if (agentKey === "antigravity") {
     const r = await exec("agy", ["models"], { cwd: "/tmp", timeout: 15_000 }).catch(() => null);
-    return r?.code === 0 ? parseAgyModels(r.stdout) : [];
+    const parsed = r?.code === 0 ? parseAgyModels(r.stdout) : [];
+    return parsed.length ? parsed : defaultModelsForAgent("antigravity");
   }
   if (agentKey === "grok") {
     const r = await exec("grok", ["models"], { cwd: "/tmp", timeout: 15_000 }).catch(() => null);
@@ -943,30 +638,36 @@ async function fetchModelsForAgent(agentKey) {
   }
   if (agentKey === "claude") {
     const list = CLAUDE_ALIAS_MODELS.map((m) => ({ ...m }));
-    const seen = new Set(list.map((m) => m.id));
+    const seen = new Set(list.flatMap((m) => [m.id, m.canonicalId].filter(Boolean)));
+    let hasExplicitDefault = false;
     const r = await exec("sh", ["-c", 'cat "$HOME/.claude/settings.json" 2>/dev/null || true'], { cwd: "/tmp", timeout: 5_000 }).catch(() => null);
     if (r?.code === 0 && r.stdout?.trim()) {
       try {
         const cfg = JSON.parse(r.stdout);
         const defModel = typeof cfg?.model === "string" ? cfg.model.trim() : "";
         if (defModel) {
-          const hit = list.find((m) => m.id === defModel);
-          if (hit) hit.isDefault = true;
-          else if (!seen.has(defModel)) {
+          const hit = list.find((m) => m.id === defModel || m.canonicalId === defModel);
+          if (hit) {
+            hit.isDefault = true;
+            hasExplicitDefault = true;
+          } else if (!seen.has(defModel)) {
             seen.add(defModel);
-            list.push({ id: defModel, label: defModel, isDefault: true });
+            list.push({ id: defModel, label: formatClaudeModelLabel(defModel), note: defModel, isDefault: true });
+            hasExplicitDefault = true;
           }
         }
         if (cfg?.modelSettings && typeof cfg.modelSettings === "object") {
           for (const k of Object.keys(cfg.modelSettings)) {
             if (k && !seen.has(k)) {
               seen.add(k);
-              list.push({ id: k, label: k });
+              const lbl = formatClaudeModelLabel(k);
+              list.push({ id: k, label: lbl, note: lbl !== k ? k : "" });
             }
           }
         }
       } catch {}
     }
+    if (!hasExplicitDefault && list.length) list[0].isDefault = true;
     return list;
   }
   return [];
@@ -980,9 +681,8 @@ function resolveAgentSelection(agent, cfg, cachedModels = null) {
   const savedLabel = typeof rawModel === "object" && rawModel?.label ? rawModel.label : modelId;
   const savedResolvedId = typeof rawModel === "object" && rawModel?.resolvedId ? rawModel.resolvedId : "";
   const effort = String(cfg?.efforts?.[key] || "");
-  const modelEntry = modelId && Array.isArray(cachedModels)
-    ? cachedModels.find((m) => m.id === modelId)
-    : null;
+  const pool = Array.isArray(cachedModels) && cachedModels.length ? cachedModels : defaultModelsForAgent(key);
+  const modelEntry = modelId ? pool.find((m) => m.id === modelId || m.canonicalId === modelId) : null;
   const modelLabel = modelEntry?.label || savedLabel || "";
 
   let argv = baseRun;
@@ -1114,11 +814,17 @@ export default class GhView extends RichView {
     this.lightbox = null;
     this.viewId = `ghv-${Date.now()}-${ghViewSeq++}`;
     this.lastMutatedAt = shared("hub.github.mutated")?.at ?? 0;
+    const initOpenKey = ghItemOpenKey(this.p?.repoName, this.p?.kind, this.p?.number);
+    this.lastOpenReqAt = (initOpenKey && ghOpenRequests.get(initOpenKey)?.at) || 0;
+    this._cachedSnap = null;
+    this.prefetchSeq = 0;
+    this.prefetchKey = "";
     ghPickerViews.set(this.viewId, this);
     this._pendingActions = [];
     this.handle = cx.focus_handle();
     this.convScroll = ScrollHandle.new();
     this.commitsScroll = ScrollHandle.new();
+    this.filesScroll = VirtualListScrollHandle.new();
     this.width = 960;
     this.tab = "conversation"; // "conversation" | "commits" | "files"
     this.loading = false;
@@ -1183,10 +889,32 @@ export default class GhView extends RichView {
     this.fileDiffLoading = new Set();
     this.fileDiffFailed = new Set();
     this.openFiles = new Set();
+    this.expandedDirs = new Set();
+    this.filesViewMode = (() => {
+      try { return localStorage.getItem("ghViewFilesMode") === "flat" ? "flat" : "tree"; } catch { return "tree"; }
+    })();
+    this.filesFilterQuery = "";
+    this.filesFilterFocused = false;
+    this.filesFilterInput = InputState.new({ value: "", placeholder: "Filter files…" });
+    this.filesFilterInput.on("change", (_e, cx2) => {
+      const next = this.filesFilterInput.value();
+      if (next !== this.filesFilterQuery) {
+        this.filesFilterQuery = next;
+        this.invalidateFilesRows();
+        cx2.notify();
+      }
+    });
+    this.filesFilterInput.on("focus", (_e, cx2) => {
+      this.filesFilterFocused = true;
+      cx2.notify();
+    });
+    this.filesFilterInput.on("blur", (_e, cx2) => {
+      this.filesFilterFocused = false;
+      cx2.notify();
+    });
     this._filesRowsVersion = 0;
     this._filesLayoutCache = null;
-    this._filesIdxSource = null;
-    this._filesIdxByPath = null;
+    this._filesTreeCache = null;
     this.collapsedThreads = new Set();
     if (!this.initRich(cx)) return;
     cx.spawn(async (cx) => {
@@ -1208,6 +936,8 @@ export default class GhView extends RichView {
     if (this.viewId) ghPickerViews.delete(this.viewId);
     this.convScroll?.release();
     this.commitsScroll?.release();
+    this.filesScroll?.release();
+    this.filesFilterInput?.release();
     this.pickerInput?.release();
     this.subBodyInput?.release();
   }
@@ -1344,6 +1074,31 @@ export default class GhView extends RichView {
     });
   }
 
+  scheduleHoverPrefetch(kind, item, cx, delayMs = 120) {
+    if (checking() || !item?.repoName || !item?.number) return;
+    const key = ghPrefetchKey(item.repoName, kind, item.number);
+    if (!key) return;
+    const seq = ++this.prefetchSeq;
+    this.prefetchKey = key;
+    const target = {
+      kind: kind === "pr" ? "pr" : "issue",
+      repoName: item.repoName,
+      number: Number(item.number),
+      repo: item.repo || null,
+    };
+    cx.timer.after(delayMs, () => {
+      if (this.prefetchSeq !== seq || this.prefetchKey !== key) return;
+      prefetchGhItem(target);
+    });
+  }
+
+  cancelHoverPrefetch(key = "") {
+    if (!key || this.prefetchKey === key) {
+      this.prefetchSeq++;
+      this.prefetchKey = "";
+    }
+  }
+
   load(cx, opts = {}) {
     const p = this.p;
     if (!p?.repoName || !p?.number) return;
@@ -1351,6 +1106,9 @@ export default class GhView extends RichView {
       ? opts.expectMergedNums.map(Number).filter((n) => Number.isFinite(n) && n > 0)
       : null;
     const retryCount = Number(opts?.retryCount || 0);
+    const forceFetch = Boolean(opts?.force || expectMergedNums);
+    const maxAgeMs = opts?.maxAgeMs;
+    if (forceFetch) invalidateGhPrefetch(p.repoName, p.kind, p.number);
     this.loading = true;
     this.error = null;
     this.mergeConfirming = false;
@@ -1372,16 +1130,24 @@ export default class GhView extends RichView {
     const seq = (this.seq = (this.seq ?? 0) + 1);
     const [owner, repo] = p.repoName.split("/");
     const isPr = p.kind === "pr";
-    const gh = (args) => exec("gh", args, { cwd: p.repo || undefined, timeout: 30_000 });
+    const hasWarmPrefetch = !forceFetch && Boolean(getFreshPrefetch(p.repoName, p.kind, p.number, maxAgeMs));
 
     // Stale-while-revalidate: paint immediately from local SQLite cache (~25ms)
-    // while live GitHub calls hydrate avatars, CI checks, reviews, and full timeline.
-    if (!this.issue && !checking()) {
+    // unless hover-prefetch already has a fresh live bundle ready.
+    if (!this.issue && !hasWarmPrefetch && !checking()) {
       cx.spawn(async (cxCache) => {
         try {
           const cached = await ghCacheGet(p.repoName, p.number, { cwd: p.repo || undefined });
           if (this.seq !== seq || this.issue || !cached?.ok || !cached.found || !cached.item) return;
           const it = cached.item;
+          this._cachedSnap = {
+            title: String(it.title || ""),
+            state: String(it.state || "OPEN").toUpperCase(),
+            draft: Boolean(it.draft),
+            comments: Array.isArray(cached.comments) ? cached.comments.length : Number(it.comments || 0),
+            updatedAt: Date.parse(it.updatedAt || "") || 0,
+            labelsKey: (Array.isArray(it.labels) ? it.labels : []).map((l) => l?.name || "").sort().join("|"),
+          };
           const itemIsPr = isPr || it.kind === "pr";
           const cIssue = {
             number: it.number,
@@ -1471,24 +1237,11 @@ export default class GhView extends RichView {
 
     cx.spawn(async (cx) => {
       try {
-        const [tokenRes, issueRes, commentsRes, prRes, reviewsRes, reviewCommentsRes, detailsRes] = await Promise.all([
-          gh(["auth", "token"]).catch(() => null),
-          gh(["api", `repos/${owner}/${repo}/issues/${p.number}`, "-H", "Accept: application/vnd.github.full+json"]),
-          gh(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/issues/${p.number}/comments?per_page=100`, "-H", "Accept: application/vnd.github.full+json"]).catch(() => null),
-          isPr
-            ? gh(["pr", "view", String(p.number), "--repo", p.repoName, "--json",
-                "state,isDraft,headRefName,baseRefName,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,files,commits,mergedAt,mergedBy"]).catch(() => null)
-            : Promise.resolve(null),
-          isPr
-            ? gh(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${p.number}/reviews?per_page=100`, "-H", "Accept: application/vnd.github.full+json"]).catch(() => null)
-            : Promise.resolve(null),
-          isPr
-            ? gh(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${p.number}/comments?per_page=100`, "-H", "Accept: application/vnd.github.full+json"]).catch(() => null)
-            : Promise.resolve(null),
-          isPr
-            ? gh(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${repo}`, "-F", `num=${p.number}`, "-f", `query=${PR_DETAILS_QUERY}`]).catch(() => null)
-            : gh(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${repo}`, "-F", `num=${p.number}`, "-f", `query=${ISSUE_DETAILS_QUERY}`]).catch(() => null),
-        ]);
+        const { tokenRes, issueRes, commentsRes, prRes, reviewsRes, reviewCommentsRes, detailsRes } =
+          await fetchOrReuseGhItem(
+            { repoName: p.repoName, number: p.number, kind: isPr ? "pr" : "issue", repo: p.repo || null },
+            { force: forceFetch, maxAgeMs },
+          );
         if (this.seq !== seq) return;
         if (issueRes.code !== 0) throw new Error((issueRes.stderr || `gh exited ${issueRes.code}`).trim().split("\n")[0]);
 
@@ -2429,6 +2182,67 @@ export default class GhView extends RichView {
         this.timeline = groupedTimeline;
         this.collapsedThreads = collapsedThreads;
 
+        // Propagate fresh live state back to github-panel and local gh-cache when changed.
+        if (!checking() && issue && Number(issue.number) > 0) {
+          const liveState = String(pr?.state || (issue.state || "open")).toUpperCase();
+          const liveDraft = isPr ? Boolean(pr?.isDraft) : false;
+          const liveLabels = Array.isArray(issue.labels)
+            ? issue.labels.map((l) => ({ name: l?.name || "", color: l?.color || "" })).filter((l) => l.name)
+            : [];
+          const liveUpdatedAt = Date.parse(issue.updated_at || "") || 0;
+          const liveComments = Array.isArray(comments) ? comments.length : Number(issue.comments || 0);
+          const liveSnap = {
+            title: String(issue.title || ""),
+            state: liveState,
+            draft: liveDraft,
+            comments: liveComments,
+            updatedAt: liveUpdatedAt,
+            labelsKey: liveLabels.map((l) => l.name).sort().join("|"),
+          };
+          const prevSnap = this._cachedSnap;
+          const changed = !prevSnap
+            || prevSnap.title !== liveSnap.title
+            || prevSnap.state !== liveSnap.state
+            || prevSnap.draft !== liveSnap.draft
+            || prevSnap.comments !== liveSnap.comments
+            || prevSnap.labelsKey !== liveSnap.labelsKey
+            || (liveSnap.updatedAt > 0 && liveSnap.updatedAt > prevSnap.updatedAt);
+          this._cachedSnap = liveSnap;
+          if (changed) {
+            const linkedPrs = !isPr && Array.isArray(sidebar?.development)
+              ? sidebar.development.map((prRef) => ({
+                  number: Number(prRef.number),
+                  title: String(prRef.title || ""),
+                  state: String(prRef.state || "OPEN").toUpperCase(),
+                  draft: Boolean(prRef.isDraft),
+                  url: String(prRef.url || ""),
+                }))
+              : undefined;
+            const at = Date.now();
+            this.lastMutatedAt = at;
+            setShared("hub.github.mutated", {
+              at,
+              sourceViewId: this.viewId,
+              fromLiveLoad: true,
+              kind: isPr ? "pr" : "issue",
+              repoName: p.repoName,
+              repo: p.repo || null,
+              number: Number(p.number),
+              state: liveState,
+              ...(isPr ? { draft: liveDraft } : {}),
+              patch: {
+                title: liveSnap.title,
+                state: liveState,
+                ...(isPr ? { draft: liveDraft } : {}),
+                comments: liveComments,
+                labels: liveLabels,
+                updatedAt: liveUpdatedAt,
+                ...(linkedPrs ? { linkedPrs } : {}),
+              },
+            });
+          }
+        }
+
         // Prewarm inline token caches outside render() so render() never parses markdown.
         const yieldTick = () => new Promise((r) => cx.timer.after(0, () => r()));
         const ghPalette = ghTheme(theme());
@@ -3072,10 +2886,15 @@ export default class GhView extends RichView {
     if (cached && (cached.loading || (Date.now() - cached.at < AGENT_MODELS_TTL && cached.models.length > 0))) {
       return;
     }
-    ghAgentModelsCache.set(agentKey, { models: cached?.models ?? [], at: cached?.at ?? 0, loading: true });
+    const seed = cached?.models?.length ? cached.models : defaultModelsForAgent(agentKey);
+    ghAgentModelsCache.set(agentKey, { models: seed, at: cached?.at ?? 0, loading: true });
     cx.spawn(async (cx) => {
       const models = await fetchModelsForAgent(agentKey).catch(() => []);
-      ghAgentModelsCache.set(agentKey, { models, at: Date.now(), loading: false });
+      ghAgentModelsCache.set(agentKey, {
+        models: models.length ? models : seed,
+        at: Date.now(),
+        loading: false,
+      });
       cx.notify();
     });
   }
@@ -3395,8 +3214,9 @@ export default class GhView extends RichView {
     const activeAgent = list.find((a) => a.key === activeKey) ?? list[0] ?? null;
     const cfg = this.pickConfig ?? loadStoredAgentConfig();
     const cacheEntry = ghAgentModelsCache.get(activeKey);
-    const models = cacheEntry?.models ?? [];
+    const models = cacheEntry?.models?.length ? cacheEntry.models : defaultModelsForAgent(activeKey);
     const modelsLoading = Boolean(cacheEntry?.loading);
+    const defaultModel = models.find((m) => m.isDefault) ?? null;
     const supportsModels = agentSupportsModel(activeKey);
 
     const rawModel = cfg.models?.[activeKey] ?? null;
@@ -3539,7 +3359,7 @@ export default class GhView extends RichView {
                   cx2.notify();
                 })
                 .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().child("Default"))
-                .child(div().text_size(10.5).text_color(t.dim).child("CLI default"))
+                .child(div().text_size(10.5).text_color(t.dim).child(defaultModel ? (defaultModel.label || defaultModel.id) : "CLI default"))
                 .when(!curModelId, (c) => c.child(svg(ICON.check).size(12).flex_none().text_color(t.foreground))))
               // Discovered / available models
               .children(models.map((m, mi) => {
@@ -3992,10 +3812,14 @@ export default class GhView extends RichView {
         const refText = sameRepo ? `#${s.number}` : `${s.repoName}#${s.number}`;
         const tHex = s.issueType ? ghNamedHex(s.issueType.color, gh.isLight) : null;
         const busy = this.pickerBusy.has(`subrm:${s.id}`);
+        const subPfKey = ghPrefetchKey(s.repoName, "issue", s.number);
         return h_flex().id(`ghv-sub-${idx}`).w_full().px(14).py(9).gap(9).items_center()
           .border_t(1).border_color(gh.borderSubtle)
           .when(busy, (el) => el.opacity(0.5))
           .cursor_pointer().hover((s2) => s2.bg(gh.surface))
+          .on_hover((over, cx2) => over
+            ? this.scheduleHoverPrefetch("issue", { repoName: s.repoName, repo: sameRepo ? (this.p?.repo || null) : null, number: s.number }, cx2)
+            : this.cancelHoverPrefetch(subPfKey))
           .on_click(() => openGhTab("issue", {
             repoName: s.repoName,
             repo: sameRepo ? (this.p?.repo || null) : null,
@@ -4881,15 +4705,7 @@ export default class GhView extends RichView {
                         .tooltip(isCopied ? "Path copied!" : inPrFiles ? "Open in Files changed" : "Copy file path")
                         .on_click((_e, cx2) => {
                           if (inPrFiles) {
-                            this.tab = "files";
-                            this.openFiles.add(filePath);
-                            this.invalidateFilesRows();
-                            this.loadDiff(cx2);
-                            const f = (this.pr?.files ?? []).find((x) => x.path === filePath);
-                            if (f && !this.diffMap?.has(filePath) && f.hasPatch === false && (f.additions > 0 || f.deletions > 0)) {
-                              this.loadFileDiffLocal(f, cx2);
-                            }
-                            cx2.notify();
+                            this.jumpToChangedFile(filePath, cx2);
                           } else {
                             this.copyWithFeedback(copyKey, filePath, cx2);
                           }
@@ -6534,7 +6350,8 @@ export default class GhView extends RichView {
 
     const labelPill = (l, key) => {
       const hex = l.color && /^[0-9a-f]{6}$/i.test(l.color) ? `#${l.color}` : null;
-      return div().id(key).px(8).py(1.5).rounded(12).text_size(11.5).font_medium()
+      const el = key ? div().id(key) : div();
+      return el.px(8).py(1.5).rounded(12).text_size(11.5).font_medium()
         .bg(hex ? `${hex}26` : gh.raised).border_1().border_color(hex ? `${hex}66` : gh.border).text_color(hex ?? gh.fgMuted)
         .child(l.name);
     };
@@ -6866,36 +6683,216 @@ export default class GhView extends RichView {
     return "Diff too large to load via GitHub API (open in browser for full diff)";
   }
 
-  getFilesLayout() {
+  setFilesViewMode(mode, cx) {
+    const next = mode === "flat" ? "flat" : "tree";
+    if (this.filesViewMode === next) return;
+    this.filesViewMode = next;
+    try { localStorage.setItem("ghViewFilesMode", next); } catch {}
+    this.invalidateFilesRows();
+    cx.notify();
+  }
+
+  getFilesTree(files, query) {
+    const q = String(query || "").trim();
+    const cache = this._filesTreeCache;
+    if (cache && cache.files === files && cache.query === q) return cache.tree;
+    const tree = buildFileTree(files, q);
+    this._filesTreeCache = { files, query: q, tree };
+    return tree;
+  }
+
+  findFileRowIndex(layout, filePath) {
+    if (!layout || !filePath) return -1;
+    const entryIdx = layout.fileEntryIndexByPath?.get(filePath);
+    if (entryIdx === undefined) return -1;
+    let extraBefore = 0;
+    for (const span of layout.openSpans ?? []) {
+      if (span.entryIdx < entryIdx) extraBefore = span.extraAfter;
+      else break;
+    }
+    return 1 + entryIdx + extraBefore;
+  }
+
+  jumpToChangedFile(filePath, cx) {
+    this.tab = "files";
+    const q = String(this.filesFilterQuery || "").trim().toLowerCase();
+    if (q && !String(filePath || "").toLowerCase().includes(q)) {
+      this.filesFilterQuery = "";
+      try { this.filesFilterInput?.set_value(""); } catch {}
+    }
+    for (const anc of ancestorDirPaths(filePath)) this.expandedDirs.add(anc);
+    this.openFiles.add(filePath);
+    this.invalidateFilesRows();
+    this.loadDiff(cx);
+    const f = (this.pr?.files ?? []).find((x) => x.path === filePath);
+    if (f && !this.diffMap?.has(filePath) && f.hasPatch === false && (f.additions > 0 || f.deletions > 0)) {
+      this.loadFileDiffLocal(f, cx);
+    }
+    const layout = this.getFilesLayout();
+    const rowIdx = this.findFileRowIndex(layout, filePath);
+    if (rowIdx >= 0) this.filesScroll?.scroll_to_item(rowIdx, "top");
+    cx.notify();
+  }
+
+  getFilesLayout(opts = {}) {
     const files = this.pr?.files ?? [];
     const totalExpected = Number(this.pr?.changedFiles || 0);
+    const width = Math.max(360, Number(this.width) || 960);
+    const maxPageW = Number(opts.maxPageW) || 1012;
+    const wideSidebar = Boolean(opts.wideSidebar);
+    const title = String(opts.title ?? this.issue?.title ?? this.p?.title ?? "");
+    const numberStr = String(opts.number ?? this.p?.number ?? "");
+    const labels = Array.isArray(opts.labels) ? opts.labels : (this.issue?.labels ?? []);
+    const labelsKey = wideSidebar ? "" : labels.map((l) => l?.name || "").join("|");
+    const mode = this.filesViewMode === "flat" ? "flat" : "tree";
+    const filterQuery = String(this.filesFilterQuery || "").trim();
+
     const cache = this._filesLayoutCache;
     if (
       cache &&
       cache.files === files &&
       cache.version === this._filesRowsVersion &&
-      cache.totalExpected === totalExpected
+      cache.totalExpected === totalExpected &&
+      cache.width === width &&
+      cache.maxPageW === maxPageW &&
+      cache.title === title &&
+      cache.numberStr === numberStr &&
+      cache.labelsKey === labelsKey &&
+      cache.mode === mode &&
+      cache.filterQuery === filterQuery
     ) {
       return cache;
     }
 
+    const availPageW = Math.min(Math.max(360, width - 48), maxPageW);
+    const availCardW = Math.min(Math.max(360, width - 48), 1012);
+    const baseDiffInnerW = Math.max(200, availCardW - 30);
+
+    const titleLines = estimateWrappedLines(`${title} #${numberStr}`, availPageW, 14.5);
+    let labelRows = 0;
+    if (labels.length > 0 && !wideSidebar) {
+      labelRows = 1;
+      let rowW = 0;
+      for (const l of labels) {
+        const pillW = Math.ceil((String(l?.name || "").length * 7.2) + 22);
+        if (rowW > 0 && rowW + 6 + pillW > availPageW) {
+          labelRows++;
+          rowW = pillW;
+        } else {
+          rowW = rowW > 0 ? rowW + 6 + pillW : pillW;
+        }
+      }
+    }
+    const titleHeight = 20 + 16 + 13 + titleLines * 32 + (labelRows > 0 ? 8 + labelRows * 24 + (labelRows - 1) * 6 : 0);
+
     if (!files.length) {
       const emptyRow = this.diffLoading
-        ? { kind: "empty", key: "empty:loading", text: "Loading changed files…" }
+        ? { kind: "empty", key: "empty:loading", text: "Loading changed files…", height: 68 }
         : !this.diffError
-          ? { kind: "empty", key: "empty:none", text: "No changed files" }
+          ? { kind: "empty", key: "empty:none", text: "No changed files", height: 68 }
           : null;
+      const itemSizes = emptyRow ? [titleHeight, emptyRow.height, 20] : [titleHeight, 20];
       const layout = {
         files,
         version: this._filesRowsVersion,
         totalExpected,
+        width,
+        maxPageW,
+        title,
+        numberStr,
+        labelsKey,
+        mode,
+        filterQuery,
+        titleHeight,
+        entries: [],
+        fileEntryIndexByPath: new Map(),
+        allDirPaths: [],
+        folderCount: 0,
+        visibleDirCount: 0,
+        openDirCount: 0,
+        matchedCount: 0,
+        totalCount: 0,
         emptyRow,
         openSpans: [],
         filesEndRow: 1,
         statusRow: -1,
         statusText: "",
         statusKey: "",
-        totalRows: emptyRow ? 3 : 2, // title + [empty] + bottom spacer
+        statusHeight: 0,
+        totalRows: itemSizes.length,
+        itemSizes,
+      };
+      this._filesLayoutCache = layout;
+      return layout;
+    }
+
+    const tree = this.getFilesTree(files, filterQuery);
+    let entries;
+    let fileEntryIndexByPath;
+    let visibleDirCount = 0;
+    let openDirCount = 0;
+
+    if (mode === "tree") {
+      const flat = flattenFileTree(tree, this.expandedDirs, { forceExpand: Boolean(filterQuery) });
+      entries = flat.entries;
+      fileEntryIndexByPath = flat.fileEntryIndexByPath;
+      visibleDirCount = flat.visibleDirCount;
+      openDirCount = flat.openDirCount;
+    } else {
+      entries = [];
+      fileEntryIndexByPath = new Map();
+      for (const { file, fileIdx } of tree.matched) {
+        const idx = entries.length;
+        const filePath = file.path || "";
+        if (!fileEntryIndexByPath.has(filePath)) fileEntryIndexByPath.set(filePath, idx);
+        entries.push({
+          kind: "file",
+          key: `fh:${fileIdx}:${filePath}`,
+          file,
+          fileIdx,
+          name: filePath,
+          depth: 0,
+        });
+      }
+    }
+
+    if (!entries.length) {
+      const emptyRow = {
+        kind: "empty",
+        key: "empty:filtered",
+        text: `No files match “${filterQuery}”`,
+        height: 68,
+      };
+      const itemSizes = [titleHeight, emptyRow.height, 20];
+      const layout = {
+        files,
+        version: this._filesRowsVersion,
+        totalExpected,
+        width,
+        maxPageW,
+        title,
+        numberStr,
+        labelsKey,
+        mode,
+        filterQuery,
+        titleHeight,
+        entries,
+        fileEntryIndexByPath,
+        allDirPaths: tree.allDirPaths,
+        folderCount: tree.folderCount,
+        visibleDirCount: 0,
+        openDirCount: 0,
+        matchedCount: tree.matchedCount,
+        totalCount: tree.totalCount,
+        emptyRow,
+        openSpans: [],
+        filesEndRow: 1,
+        statusRow: -1,
+        statusText: "",
+        statusKey: "",
+        statusHeight: 0,
+        totalRows: itemSizes.length,
+        itemSizes,
       };
       this._filesLayoutCache = layout;
       return layout;
@@ -6903,33 +6900,33 @@ export default class GhView extends RichView {
 
     const openSpans = [];
     if (this.openFiles.size > 0) {
-      if (this._filesIdxSource !== files) {
-        const byPath = new Map();
-        for (let i = 0; i < files.length; i++) {
-          const p = files[i].path || "";
-          if (!byPath.has(p)) byPath.set(p, i);
-        }
-        this._filesIdxSource = files;
-        this._filesIdxByPath = byPath;
-      }
-      const openIndices = [];
+      const openEntryIndices = [];
       for (const path of this.openFiles) {
-        const idx = this._filesIdxByPath.get(path);
-        if (idx !== undefined) openIndices.push(idx);
+        const idx = fileEntryIndexByPath.get(path);
+        if (idx !== undefined) openEntryIndices.push(idx);
       }
-      openIndices.sort((a, b) => a - b);
+      openEntryIndices.sort((a, b) => a - b);
 
       let extraBefore = 0;
-      for (const fileIdx of openIndices) {
-        const f = files[fileIdx];
+      for (const entryIdx of openEntryIndices) {
+        const entry = entries[entryIdx];
+        const f = entry.file;
+        const fileIdx = entry.fileIdx;
         const path = f.path || "";
+        const depth = mode === "tree" ? entry.depth : 0;
+        const indentPx = filesIndentPx(mode, depth);
+        const diffInnerW = Math.max(200, availCardW - indentPx - 30);
+        const diffMaxCols = Math.max(24, Math.floor(diffInnerW / 7.6));
         const diffLines = this.diffMap?.get(path) ?? null;
         const fileLoading = (this.diffLoading && f.hasPatch === undefined) || this.fileDiffLoading.has(path);
         let bodyCount = 1;
-        let shownCount = 0;
+        let displayLines = null;
         let hasMore = false;
         let msgKind = null;
         let msgText = "";
+        let msgHeight = 0;
+        let moreText = "";
+        let moreHeight = 0;
         if (fileLoading && !diffLines) {
           msgKind = "loading";
           msgText = "Loading diff…";
@@ -6937,37 +6934,65 @@ export default class GhView extends RichView {
           msgKind = "empty";
           msgText = this.fileEmptyReason(f);
         } else if (diffLines) {
-          shownCount = Math.min(diffLines.length, 400);
+          const shownRaw = Math.min(diffLines.length, 400);
           hasMore = diffLines.length > 400;
-          if (shownCount === 0) {
+          if (shownRaw === 0) {
             msgKind = "nodiff";
             msgText = this.fileEmptyReason(f);
           } else {
-            bodyCount = shownCount + (hasMore ? 1 : 0);
+            displayLines = [];
+            for (let li = 0; li < shownRaw; li++) {
+              const raw = diffLines[li] || " ";
+              const isAdd = raw.startsWith("+") && !raw.startsWith("+++");
+              const isDel = raw.startsWith("-") && !raw.startsWith("---");
+              const isHunk = raw.startsWith("@@");
+              const lineKind = isAdd ? "add" : isDel ? "del" : isHunk ? "hunk" : "ctx";
+              const segs = wrapDiffLine(raw, diffMaxCols);
+              for (let si = 0; si < segs.length; si++) {
+                displayLines.push({ text: segs[si], lineKind, rawIdx: li, segIdx: si });
+              }
+            }
+            if (hasMore) {
+              moreText = `… ${diffLines.length - 400} more lines (open in browser for full diff)`;
+              const ml = estimateWrappedLines(moreText, diffInnerW, 7.6);
+              moreHeight = 16 + ml * 18 + 1;
+            }
+            bodyCount = displayLines.length + (hasMore ? 1 : 0);
           }
         }
-        const headerRow = 1 + fileIdx + extraBefore;
+        if (msgText) {
+          const ml = estimateWrappedLines(msgText, diffInnerW, 7.6);
+          msgHeight = 20 + ml * 18 + 1;
+        }
+        const headerRow = 1 + entryIdx + extraBefore;
         extraBefore += bodyCount;
         openSpans.push({
+          entryIdx,
+          entry,
           fileIdx,
           path,
           file: f,
+          depth,
           headerRow,
           bodyCount,
           extraAfter: extraBefore,
           diffLines,
-          shownCount,
+          displayLines,
           hasMore,
           msgKind,
           msgText,
+          msgHeight,
+          moreText,
+          moreHeight,
         });
       }
     }
 
     const totalExtra = openSpans.length ? openSpans[openSpans.length - 1].extraAfter : 0;
-    const filesEndRow = 1 + files.length + totalExtra;
+    const filesEndRow = 1 + entries.length + totalExtra;
     let statusText = "";
     let statusKey = "";
+    let statusHeight = 0;
     if (this.diffLoading && files.length > 0) {
       statusKey = "status:loading";
       statusText = totalExpected > files.length
@@ -6977,36 +7002,116 @@ export default class GhView extends RichView {
       statusKey = "status:limit";
       statusText = `Showing first ${fmtNum(files.length)} of ${fmtNum(totalExpected)} files (GitHub API limit — open in browser for the rest)`;
     }
+    if (statusText) {
+      const sl = estimateWrappedLines(statusText, baseDiffInnerW, 7.6);
+      statusHeight = 10 + 16 + sl * 18;
+    }
     const statusRow = statusText ? filesEndRow : -1;
     const totalRows = filesEndRow + (statusText ? 1 : 0) + 1; // + bottom spacer
+
+    const itemSizes = new Array(totalRows);
+    itemSizes[0] = titleHeight;
+    let spanCursor = 0;
+    let rowCursor = 1;
+    for (let entryIdx = 0; entryIdx < entries.length; entryIdx++) {
+      itemSizes[rowCursor++] = filesEntryHeight(mode, entries, entryIdx);
+      if (spanCursor < openSpans.length && openSpans[spanCursor].entryIdx === entryIdx) {
+        const span = openSpans[spanCursor++];
+        if (span.msgText) {
+          itemSizes[rowCursor++] = span.msgHeight;
+        } else {
+          const n = span.displayLines.length;
+          for (let j = 0; j < n; j++) {
+            const firstLine = j === 0;
+            const last = !span.hasMore && j === n - 1;
+            itemSizes[rowCursor++] = FILES_DIFF_LINE_H + (firstLine ? 4 : 0) + (last ? 5 : 0);
+          }
+          if (span.hasMore) {
+            itemSizes[rowCursor++] = span.moreHeight;
+          }
+        }
+      }
+    }
+    if (statusRow >= 0) itemSizes[rowCursor++] = statusHeight;
+    itemSizes[rowCursor++] = 20;
 
     const layout = {
       files,
       version: this._filesRowsVersion,
       totalExpected,
+      width,
+      maxPageW,
+      title,
+      numberStr,
+      labelsKey,
+      mode,
+      filterQuery,
+      titleHeight,
+      entries,
+      fileEntryIndexByPath,
+      allDirPaths: tree.allDirPaths,
+      folderCount: tree.folderCount,
+      visibleDirCount,
+      openDirCount,
+      matchedCount: tree.matchedCount,
+      totalCount: tree.totalCount,
       emptyRow: null,
       openSpans,
       filesEndRow,
       statusRow,
       statusText,
       statusKey,
+      statusHeight,
       totalRows,
+      itemSizes,
     };
     this._filesLayoutCache = layout;
     return layout;
   }
 
+  resolveFilesEntryRow(layout, entryIdx, open) {
+    const entry = layout.entries[entryIdx];
+    const topGap = filesEntryTopGap(layout.mode, layout.entries, entryIdx);
+    const height = filesEntryHeight(layout.mode, layout.entries, entryIdx);
+    if (entry.kind === "dir") {
+      return {
+        kind: "dir-row",
+        key: entry.key,
+        path: entry.path,
+        name: entry.name,
+        leafName: entry.leafName,
+        depth: entry.depth,
+        open: entry.open,
+        fileCount: entry.fileCount,
+        additions: entry.additions,
+        deletions: entry.deletions,
+        topGap,
+        height,
+      };
+    }
+    return {
+      kind: "file-header",
+      key: entry.key,
+      file: entry.file,
+      name: entry.name,
+      depth: layout.mode === "tree" ? entry.depth : 0,
+      treeMode: layout.mode === "tree",
+      open,
+      first: entryIdx === 0,
+      topGap,
+      height,
+    };
+  }
+
   resolveFilesRow(layout, rowIndex) {
-    if (rowIndex === 0) return { kind: "title", key: "title" };
-    if (rowIndex === layout.totalRows - 1) return { kind: "spacer", key: "bottom-pad" };
+    if (rowIndex === 0) return { kind: "title", key: "title", height: layout.titleHeight };
+    if (rowIndex === layout.totalRows - 1) return { kind: "spacer", key: "bottom-pad", height: 20 };
     if (layout.emptyRow) return layout.emptyRow;
-    if (rowIndex === layout.statusRow) return { kind: "status", key: layout.statusKey, text: layout.statusText };
+    if (rowIndex === layout.statusRow) return { kind: "status", key: layout.statusKey, text: layout.statusText, height: layout.statusHeight };
 
     const spans = layout.openSpans;
     if (!spans.length) {
-      const fileIdx = rowIndex - 1;
-      const f = layout.files[fileIdx];
-      return { kind: "file-header", key: `fh:${fileIdx}:${f.path || ""}`, file: f, open: false, first: fileIdx === 0 };
+      return this.resolveFilesEntryRow(layout, rowIndex - 1, false);
     }
 
     // Binary search for last open span with span.headerRow <= rowIndex
@@ -7017,39 +7122,54 @@ export default class GhView extends RichView {
       else hi = mid - 1;
     }
     if (hit < 0) {
-      const fileIdx = rowIndex - 1;
-      const f = layout.files[fileIdx];
-      return { kind: "file-header", key: `fh:${fileIdx}:${f.path || ""}`, file: f, open: false, first: fileIdx === 0 };
+      return this.resolveFilesEntryRow(layout, rowIndex - 1, false);
     }
     const span = spans[hit];
     if (rowIndex === span.headerRow) {
-      return { kind: "file-header", key: `fh:${span.fileIdx}:${span.path}`, file: span.file, open: true, first: span.fileIdx === 0 };
+      return this.resolveFilesEntryRow(layout, span.entryIdx, true);
     }
     if (rowIndex <= span.headerRow + span.bodyCount) {
       const offset = rowIndex - span.headerRow - 1;
       if (span.msgText) {
-        return { kind: "file-msg", key: `fm:${span.fileIdx}:${span.msgKind}`, text: span.msgText, last: true, compact: false };
+        return {
+          kind: "file-msg",
+          key: `fm:${span.fileIdx}:${span.msgKind}`,
+          text: span.msgText,
+          depth: span.depth,
+          treeMode: layout.mode === "tree",
+          last: true,
+          compact: false,
+          height: span.msgHeight,
+        };
       }
-      if (offset < span.shownCount) {
+      if (offset < span.displayLines.length) {
+        const seg = span.displayLines[offset];
+        const firstLine = offset === 0;
+        const last = !span.hasMore && offset === span.displayLines.length - 1;
         return {
           kind: "diff-line",
-          key: `dl:${span.fileIdx}:${offset}`,
-          line: span.diffLines[offset],
-          firstLine: offset === 0,
-          last: !span.hasMore && offset === span.shownCount - 1,
+          key: seg.segIdx === 0 ? `dl:${span.fileIdx}:${seg.rawIdx}` : `dl:${span.fileIdx}:${seg.rawIdx}:${seg.segIdx}`,
+          text: seg.text,
+          lineKind: seg.lineKind,
+          depth: span.depth,
+          treeMode: layout.mode === "tree",
+          firstLine,
+          last,
+          height: FILES_DIFF_LINE_H + (firstLine ? 4 : 0) + (last ? 5 : 0),
         };
       }
       return {
         kind: "file-msg",
         key: `fm:${span.fileIdx}:more`,
-        text: `… ${span.diffLines.length - 400} more lines (open in browser for full diff)`,
+        text: span.moreText,
+        depth: span.depth,
+        treeMode: layout.mode === "tree",
         last: true,
         compact: true,
+        height: span.moreHeight,
       };
     }
-    const fileIdx = rowIndex - 1 - span.extraAfter;
-    const f = layout.files[fileIdx];
-    return { kind: "file-header", key: `fh:${fileIdx}:${f.path || ""}`, file: f, open: false, first: fileIdx === 0 };
+    return this.resolveFilesEntryRow(layout, rowIndex - 1 - span.extraAfter, false);
   }
 
   filesRowKey(layout, rowIndex) {
@@ -7059,8 +7179,7 @@ export default class GhView extends RichView {
     if (rowIndex === layout.statusRow) return layout.statusKey;
     const spans = layout.openSpans;
     if (!spans.length) {
-      const fileIdx = rowIndex - 1;
-      return `fh:${fileIdx}:${layout.files[fileIdx]?.path || ""}`;
+      return layout.entries[rowIndex - 1]?.key || `fe:${rowIndex - 1}`;
     }
     let lo = 0, hi = spans.length - 1, hit = -1;
     while (lo <= hi) {
@@ -7069,23 +7188,39 @@ export default class GhView extends RichView {
       else hi = mid - 1;
     }
     if (hit < 0) {
-      const fileIdx = rowIndex - 1;
-      return `fh:${fileIdx}:${layout.files[fileIdx]?.path || ""}`;
+      return layout.entries[rowIndex - 1]?.key || `fe:${rowIndex - 1}`;
     }
     const span = spans[hit];
-    if (rowIndex === span.headerRow) return `fh:${span.fileIdx}:${span.path}`;
+    if (rowIndex === span.headerRow) return span.entry.key;
     if (rowIndex <= span.headerRow + span.bodyCount) {
       const offset = rowIndex - span.headerRow - 1;
       if (span.msgText) return `fm:${span.fileIdx}:${span.msgKind}`;
-      if (offset < span.shownCount) return `dl:${span.fileIdx}:${offset}`;
+      if (offset < span.displayLines.length) {
+        const seg = span.displayLines[offset];
+        return seg.segIdx === 0 ? `dl:${span.fileIdx}:${seg.rawIdx}` : `dl:${span.fileIdx}:${seg.rawIdx}:${seg.segIdx}`;
+      }
       return `fm:${span.fileIdx}:more`;
     }
-    const fileIdx = rowIndex - 1 - span.extraAfter;
-    return `fh:${fileIdx}:${layout.files[fileIdx]?.path || ""}`;
+    const entryIdx = rowIndex - 1 - span.extraAfter;
+    return layout.entries[entryIdx]?.key || `fe:${entryIdx}`;
   }
 
   onFilesRowClick(key, cx) {
-    if (!key || !key.startsWith("fh:")) return;
+    if (!key) return;
+    if (key.startsWith("fd:")) {
+      const dirPath = key.slice(3);
+      if (!dirPath || String(this.filesFilterQuery || "").trim()) return;
+      if (this.expandedDirs.has(dirPath)) {
+        this.expandedDirs.delete(dirPath);
+      } else {
+        for (const anc of ancestorDirPaths(dirPath)) this.expandedDirs.add(anc);
+        this.expandedDirs.add(dirPath);
+      }
+      this.invalidateFilesRows();
+      cx.notify();
+      return;
+    }
+    if (!key.startsWith("fh:")) return;
     const files = this.pr?.files ?? [];
     const sep = key.indexOf(":", 3);
     let f = null;
@@ -7114,25 +7249,45 @@ export default class GhView extends RichView {
 
   renderFilesRow(row, gh, mono, maxPageW, title, p, labels, wideSidebar, labelPill) {
     if (row.kind === "title") {
-      return div().w_full().flex().justify_center().px(24).pt(20).pb(16).child(
+      return div().w_full().h(row.height).overflow_hidden().flex().justify_center().px(24).pt(20).pb(16).child(
         v_flex().w_full().max_w(maxPageW).gap(8).pb(12).border_b(1).border_color(gh.borderMuted)
           .child(h_flex().w_full().gap(8).flex_wrap().items_baseline()
             .child(div().text_size(24).font_semibold().line_height(1.25).text_color(gh.fgStrong).child(title))
             .child(div().text_size(24).text_color(gh.fgMuted).child(`#${p.number ?? ""}`)))
-          .when(labels.length > 0 && !wideSidebar, (x) => x.child(h_flex().gap(6).flex_wrap().children(labels.map((l, i) => labelPill(l, `ghvl-${i}`)))))
+          .when(labels.length > 0 && !wideSidebar, (x) => x.child(h_flex().gap(6).flex_wrap().children(labels.map((l) => labelPill(l, null)))))
       );
     }
     if (row.kind === "spacer") {
-      return div().w_full().h(20);
+      return div().w_full().h(row.height);
     }
     if (row.kind === "empty") {
-      return div().w_full().flex().justify_center().px(24).child(
-        div().w_full().max_w(1012).p(24).text_color(gh.fgMuted).child(row.text)
+      return div().w_full().h(row.height).flex().justify_center().px(24).child(
+        div().w_full().max_w(1012).h_full().p(24).text_color(gh.fgMuted).child(row.text)
       );
     }
     if (row.kind === "status") {
-      return div().w_full().flex().justify_center().px(24).pt(10).child(
-        div().w_full().max_w(1012).px(14).py(8).text_size(12).text_color(gh.fgMuted).child(row.text)
+      return div().w_full().h(row.height).flex().justify_center().px(24).pt(10).child(
+        div().w_full().max_w(1012).h_full().px(14).py(8).text_size(12).text_color(gh.fgMuted).child(row.text)
+      );
+    }
+    if (row.kind === "dir-row") {
+      const guides = renderTreeGuides(row.depth, gh);
+      const iconPath = folderIcon(row.leafName, row.open, gh.isLight);
+      return div().w_full().h(row.height).flex().justify_center().px(24).child(
+        h_flex().w_full().max_w(1012).h_full()
+          .when(guides.length > 0, (el) => el.children(guides))
+          .child(
+            div().flex_1().min_w(0).h_full().when(row.topGap > 0, (el) => el.pt(row.topGap)).child(
+              h_flex().w_full().h(FILES_TREE_DIR_H).px(8).gap(7).items_center().rounded(6)
+                .cursor_pointer().hover((s) => s.bg(gh.hover))
+                .child(svg(row.open ? "mods/files/chevron-down.svg" : "mods/files/chevron-right.svg").size(12).flex_none().text_color(gh.fgMuted))
+                .child(image(iconPath).size(16).flex_none())
+                .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(12.5).font_medium().text_color(gh.fgStrong).child(row.name))
+                .child(div().flex_none().px(6).py(1).rounded(10).bg(gh.counterBg).text_size(11).text_color(gh.fgMuted).child(String(row.fileCount)))
+                .when(row.additions > 0, (el) => el.child(div().flex_none().text_size(11.5).font_medium().text_color(gh.addFg).child(`+${fmtNum(row.additions)}`)))
+                .when(row.deletions > 0, (el) => el.child(div().flex_none().text_size(11.5).font_medium().text_color(gh.delFg).child(`−${fmtNum(row.deletions)}`)))
+            )
+          )
       );
     }
     if (row.kind === "file-header") {
@@ -7140,15 +7295,48 @@ export default class GhView extends RichView {
       const badge = f.changeType === "ADDED" ? ["A", gh.addFg]
         : f.changeType === "DELETED" ? ["D", gh.delFg]
         : f.changeType === "RENAMED" ? ["R", gh.link]
+        : f.changeType === "COPIED" ? ["C", gh.link]
         : ["M", gh.warnFg];
-      return div().w_full().flex().justify_center().px(24).when(!row.first, (el) => el.pt(10)).child(
-        h_flex().w_full().max_w(1012).px(14).py(9).gap(8).items_center().bg(gh.surface)
+      const baseName = row.treeMode ? row.name : (f.path?.split("/").pop() || f.path || "");
+      const iconPath = fileIcon(baseName, gh.isLight, f.path || "");
+      if (row.treeMode) {
+        const guides = renderTreeGuides(row.depth, gh);
+        const renameFrom = f.previousPath ? formatRenameFrom(f) : "";
+        return div().w_full().h(row.height).flex().justify_center().px(24).child(
+          h_flex().w_full().max_w(1012).h_full()
+            .when(guides.length > 0, (el) => el.children(guides))
+            .child(
+              div().flex_1().min_w(0).h_full().when(row.topGap > 0, (el) => el.pt(row.topGap)).child(
+                h_flex().w_full().h(FILES_TREE_FILE_H).px(10).gap(7).items_center().bg(gh.surface)
+                  .border_1().border_color(gh.borderMuted)
+                  .when(!row.open, (el) => el.rounded(6))
+                  .when(row.open, (el) => el.rounded_t(6))
+                  .cursor_pointer().hover((s) => s.bg(gh.hover))
+                  .child(div().flex_none().w(12).text_size(11).text_color(gh.fgMuted).child(row.open ? "▾" : "▸"))
+                  .child(div().w(14).flex_none().text_size(11).font_semibold().text_color(badge[1]).child(badge[0]))
+                  .child(image(iconPath).size(15).flex_none())
+                  .child(
+                    h_flex().flex_1().min_w(0).gap(6).items_center().overflow_hidden()
+                      .child(div().min_w(0).truncate().font_family(mono).text_size(12.5).text_color(gh.fgStrong).child(row.name))
+                      .when(Boolean(renameFrom), (el) => el.child(
+                        div().min_w(0).truncate().font_family(mono).text_size(11.5).text_color(gh.fgMuted).child(`← ${renameFrom}`)
+                      ))
+                  )
+                  .when(f.additions > 0, (el) => el.child(div().flex_none().text_size(12).font_semibold().text_color(gh.addFg).child(`+${f.additions}`)))
+                  .when(f.deletions > 0, (el) => el.child(div().flex_none().text_size(12).font_semibold().text_color(gh.delFg).child(`−${f.deletions}`)))
+              )
+            )
+        );
+      }
+      return div().w_full().h(row.height).flex().justify_center().px(24).when(row.topGap > 0, (el) => el.pt(row.topGap)).child(
+        h_flex().w_full().max_w(1012).h(FILES_HEADER_H).px(14).gap(8).items_center().bg(gh.surface)
           .border_1().border_color(gh.border)
           .when(!row.open, (el) => el.rounded(6))
           .when(row.open, (el) => el.rounded_t(6))
           .cursor_pointer().hover((s) => s.bg(gh.hover))
           .child(div().flex_none().w(12).text_size(11).text_color(gh.fgMuted).child(row.open ? "▾" : "▸"))
           .child(div().w(16).flex_none().text_size(11).font_semibold().text_color(badge[1]).child(badge[0]))
+          .child(image(iconPath).size(15).flex_none())
           .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(12.5).text_color(gh.fgStrong)
             .child(f.previousPath ? `${f.previousPath} → ${f.path}` : f.path))
           .when(f.additions > 0, (el) => el.child(div().flex_none().text_size(12).font_semibold().text_color(gh.addFg).child(`+${f.additions}`)))
@@ -7156,36 +7344,133 @@ export default class GhView extends RichView {
       );
     }
     if (row.kind === "file-msg") {
-      return div().w_full().flex().justify_center().px(24).child(
-        div().w_full().max_w(1012).bg(gh.canvas).border_l(1).border_r(1).border_color(gh.border)
-          .when(row.last, (el) => el.border_b(1).rounded_b(6))
-          .px(14).py(row.compact ? 8 : 10).font_family(mono).text_size(12).text_color(gh.fgMuted)
-          .child(row.text)
+      const guides = row.treeMode ? renderTreeGuides(row.depth, gh) : [];
+      const cardBorder = row.treeMode ? gh.borderMuted : gh.border;
+      return div().w_full().h(row.height).flex().justify_center().px(24).child(
+        h_flex().w_full().max_w(1012).h_full()
+          .when(guides.length > 0, (el) => el.children(guides))
+          .child(
+            div().flex_1().min_w(0).h_full().bg(gh.canvas).border_l(1).border_r(1).border_color(cardBorder)
+              .when(row.last, (el) => el.border_b(1).rounded_b(6))
+              .px(14).py(row.compact ? 8 : 10).font_family(mono).text_size(12).text_color(gh.fgMuted)
+              .child(row.text)
+          )
       );
     }
     // kind === "diff-line"
-    const raw = row.line || " ";
-    const text = raw.length > 2000 ? `${raw.slice(0, 2000)}…` : raw;
-    const isAdd = raw.startsWith("+") && !raw.startsWith("+++");
-    const isDel = raw.startsWith("-") && !raw.startsWith("---");
-    const isHunk = raw.startsWith("@@");
-    return div().w_full().flex().justify_center().px(24).child(
-      div().w_full().max_w(1012).bg(gh.canvas).border_l(1).border_r(1).border_color(gh.border)
-        .when(row.firstLine, (el) => el.pt(4))
-        .when(row.last, (el) => el.pb(4).border_b(1).rounded_b(6))
+    const guides = row.treeMode ? renderTreeGuides(row.depth, gh) : [];
+    const cardBorder = row.treeMode ? gh.borderMuted : gh.border;
+    return div().w_full().h(row.height).flex().justify_center().px(24).child(
+      h_flex().w_full().max_w(1012).h_full()
+        .when(guides.length > 0, (el) => el.children(guides))
         .child(
-          div().w_full().px(14).py(1.5).font_family(mono).text_size(12)
-            .when(isAdd, (x) => x.bg(gh.addBg).text_color(gh.fgStrong))
-            .when(isDel, (x) => x.bg(gh.delBg).text_color(gh.fgStrong))
-            .when(isHunk, (x) => x.bg(gh.branchBg).text_color(gh.branchFg))
-            .when(!isAdd && !isDel && !isHunk, (x) => x.text_color(gh.fgMuted))
-            .child(text)
+          div().flex_1().min_w(0).h_full().bg(gh.canvas).border_l(1).border_r(1).border_color(cardBorder)
+            .when(row.firstLine, (el) => el.pt(4))
+            .when(row.last, (el) => el.pb(4).border_b(1).rounded_b(6))
+            .child(
+              div().w_full().h(FILES_DIFF_LINE_H).px(14).flex().items_center().overflow_hidden().whitespace_nowrap()
+                .font_family(mono).text_size(12)
+                .when(row.lineKind === "add", (x) => x.bg(gh.addBg).text_color(gh.fgStrong))
+                .when(row.lineKind === "del", (x) => x.bg(gh.delBg).text_color(gh.fgStrong))
+                .when(row.lineKind === "hunk", (x) => x.bg(gh.branchBg).text_color(gh.branchFg))
+                .when(row.lineKind === "ctx", (x) => x.text_color(gh.fgMuted))
+                .child(row.text)
+            )
         )
     );
   }
 
+  renderFilesToolbar(layout, gh) {
+    const isTree = layout.mode === "tree";
+    const hasFilter = Boolean(layout.filterQuery);
+    const totalFiles = layout.totalCount;
+    const summaryText = hasFilter
+      ? `${fmtNum(layout.matchedCount)} of ${fmtNum(totalFiles)} ${totalFiles === 1 ? "file" : "files"}`
+      : isTree && layout.folderCount > 0
+        ? `${fmtNum(totalFiles)} ${totalFiles === 1 ? "file" : "files"} · ${fmtNum(layout.folderCount)} ${layout.folderCount === 1 ? "folder" : "folders"}`
+        : `${fmtNum(totalFiles)} ${totalFiles === 1 ? "file" : "files"}`;
+    const allCollapsed = layout.visibleDirCount > 0 && layout.openDirCount === 0;
+
+    return div().flex_none().w_full().flex().justify_center().px(24).py(8)
+      .bg(gh.canvas).border_b(1).border_color(gh.borderSubtle)
+      .child(
+        h_flex().w_full().max_w(1012).gap(8).items_center()
+          .child(
+            h_flex().id("ghv-files-filter-box").w(240).min_w(130).h(28).px(8).gap(6).items_center().rounded(6)
+              .bg(gh.surface).border_1().border_color(this.filesFilterFocused ? gh.accent : gh.border)
+              .on_mouse_down("left", (_e, cx2) => { try { this.filesFilterInput?.focus(); } catch {} cx2.stop_propagation(); })
+              .child(svg("mods/workspace-chrome/search.svg").size(12).flex_none().text_color(this.filesFilterFocused ? gh.accent : gh.fgMuted))
+              .child(Input.new(this.filesFilterInput).flex_1().min_w(0).h_full().text_size(12).text_color(gh.fg))
+              .when(Boolean(this.filesFilterQuery), (el) => el.child(
+                div().id("ghv-files-filter-clear").flex_none().px(3).rounded(4).text_size(12).text_color(gh.fgMuted)
+                  .cursor_pointer().hover((s) => s.bg(gh.hover).text_color(gh.fgStrong))
+                  .tooltip("Clear filter")
+                  .on_mouse_down("left", (_e, cx2) => {
+                    cx2.stop_propagation();
+                    this.filesFilterQuery = "";
+                    try { this.filesFilterInput?.set_value(""); } catch {}
+                    this.invalidateFilesRows();
+                    cx2.notify();
+                  })
+                  .child("×")
+              ))
+          )
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(gh.fgMuted).child(summaryText))
+          .when(this.openFiles.size > 0, (el) => el.child(
+            div().id("ghv-files-close-diffs").flex_none().h(26).px(8).rounded(6)
+              .flex().items_center().bg(gh.surface).border_1().border_color(gh.border)
+              .text_size(11.5).font_medium().text_color(gh.fg)
+              .cursor_pointer().hover((s) => s.bg(gh.hover))
+              .tooltip("Collapse all expanded diffs")
+              .on_click((_e, cx2) => {
+                this.openFiles.clear();
+                this.invalidateFilesRows();
+                cx2.notify();
+              })
+              .child(`Collapse diffs (${this.openFiles.size})`)
+          ))
+          .when(isTree && layout.folderCount > 0 && !hasFilter, (el) => el.child(
+            div().id("ghv-files-toggle-folders").flex_none().h(26).px(8).rounded(6)
+              .flex().items_center().gap(5).bg(gh.surface).border_1().border_color(gh.border)
+              .text_size(11.5).font_medium().text_color(gh.fg)
+              .cursor_pointer().hover((s) => s.bg(gh.hover))
+              .tooltip(allCollapsed ? "Expand all folders" : "Collapse all folders")
+              .on_click((_e, cx2) => {
+                if (allCollapsed) this.expandedDirs = new Set(layout.allDirPaths);
+                else this.expandedDirs.clear();
+                this.invalidateFilesRows();
+                cx2.notify();
+              })
+              .child(svg("assets/icons/collapse-all.svg").size(12).text_color(gh.fgMuted))
+              .child(allCollapsed ? "Expand all" : "Collapse all")
+          ))
+          .child(
+            h_flex().flex_none().h(26).rounded(6).overflow_hidden().border_1().border_color(gh.border).bg(gh.surface)
+              .child(
+                div().id("ghv-files-mode-tree").h_full().px(9).flex().items_center()
+                  .text_size(11.5).font_medium().cursor_pointer()
+                  .bg(isTree ? gh.raised : gh.surface)
+                  .text_color(isTree ? gh.fgStrong : gh.fgMuted)
+                  .when(!isTree, (s) => s.hover((h) => h.bg(gh.hover).text_color(gh.fg)))
+                  .on_click((_e, cx2) => this.setFilesViewMode("tree", cx2))
+                  .child("Tree")
+              )
+              .child(div().w(1).h_full().bg(gh.borderMuted))
+              .child(
+                div().id("ghv-files-mode-flat").h_full().px(9).flex().items_center()
+                  .text_size(11.5).font_medium().cursor_pointer()
+                  .bg(!isTree ? gh.raised : gh.surface)
+                  .text_color(!isTree ? gh.fgStrong : gh.fgMuted)
+                  .when(isTree, (s) => s.hover((h) => h.bg(gh.hover).text_color(gh.fg)))
+                  .on_click((_e, cx2) => this.setFilesViewMode("flat", cx2))
+                  .child("Flat")
+              )
+          )
+      );
+  }
+
   renderFilesBody(gh, mono, maxPageW, title, p, labels, wideSidebar, labelPill, cx) {
-    const layout = this.getFilesLayout();
+    const layout = this.getFilesLayout({ maxPageW, title, number: p?.number, labels, wideSidebar });
     return v_flex().id("gh-view-scroll-files").size_full().min_h(0)
       .when(Boolean(this.diffError), (el) => el.child(
         div().flex_none().w_full().flex().justify_center().px(24).pt(16).child(
@@ -7199,20 +7484,91 @@ export default class GhView extends RichView {
               .child("Retry"))
         )
       ))
+      .when(layout.totalCount > 0, (el) => el.child(this.renderFilesToolbar(layout, gh)))
       .child(
         v_flex().relative().flex_1().min_h(0).w_full()
           .child(
-            list(
+            v_virtual_list(
               "gh-view-files-list",
               layout.totalRows,
+              layout.itemSizes,
               (i) => this.filesRowKey(layout, i),
-              (i) => this.renderFilesRow(this.resolveFilesRow(layout, i), gh, mono, maxPageW, title, p, labels, wideSidebar, labelPill),
+              (range) => {
+                const out = [];
+                const end = Math.min(layout.totalRows, range.end);
+                for (let i = range.start; i < end; i++) {
+                  out.push(this.renderFilesRow(this.resolveFilesRow(layout, i), gh, mono, maxPageW, title, p, labels, wideSidebar, labelPill));
+                }
+                return out;
+              },
             )
+              .track_scroll(this.filesScroll)
               .size_full()
               .on_item_click((key, cx2) => this.onFilesRowClick(key, cx2))
           )
-          .child(Scrollbar.vertical("gh-view-files-list").absolute().inset_0())
+          .child(Scrollbar.vertical("gh-view-files-list").viewport_from_layout().absolute().inset_0())
       );
+  }
+
+  togglePin(isPr, cx) {
+    const slug = String(this.p?.repoName || "").toLowerCase();
+    const num = Number(this.p?.number);
+    if (!slug || !Number.isFinite(num) || num <= 0) return;
+    const kind = isPr ? "pr" : "issue";
+    const raw = shared("hub.github.pinned");
+    const all = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const list = Array.isArray(all[slug]) ? all[slug] : [];
+    const idx = list.findIndex((x) => x && x.kind === kind && Number(x.number) === num);
+    let nextList;
+    if (idx >= 0) {
+      nextList = list.filter((_, i) => i !== idx);
+    } else {
+      const state = this.pr?.state || (this.issue?.state || "open").toUpperCase();
+      const labels = (this.issue?.labels ?? []).slice(0, 10).map((l) => ({ name: l.name, color: l.color ?? "" }));
+      const base = {
+        kind,
+        number: num,
+        title: String(this.issue?.title ?? this.p?.title ?? ""),
+        url: String(this.issue?.html_url ?? this.p?.url ?? ""),
+        state: String(state).toUpperCase(),
+        author: String(this.issue?.user?.login ?? ""),
+        assignees: (this.issue?.assignees ?? []).map((u) => u?.login).filter(Boolean),
+        labels,
+        updatedAt: Date.parse(this.issue?.updated_at || "") || Date.now(),
+        pinnedAt: Date.now(),
+      };
+      const snap = isPr
+        ? {
+            ...base,
+            draft: Boolean(this.pr?.isDraft),
+            branch: String(this.pr?.headRefName ?? ""),
+            base: String(this.pr?.baseRefName ?? ""),
+            additions: Number(this.pr?.additions) || 0,
+            deletions: Number(this.pr?.deletions) || 0,
+            review: String(this.pr?.reviewDecision ?? ""),
+            ci: "none",
+            checks: null,
+            failed: [],
+            stack: this.prStack ? { number: this.prStack.number, size: this.prStack.size, position: this.prStack.position } : null,
+          }
+        : {
+            ...base,
+            comments: Number(this.issue?.comments) || 0,
+            linkedPrs: (this.sidebar?.devPrs ?? []).slice(0, 5).map((pr) => ({
+              number: Number(pr.number),
+              title: String(pr.title || ""),
+              state: String(pr.state || "OPEN").toUpperCase(),
+              draft: Boolean(pr.isDraft),
+              url: String(pr.url || ""),
+            })),
+          };
+      nextList = [...list, snap];
+    }
+    const nextAll = { ...all };
+    if (nextList.length) nextAll[slug] = nextList;
+    else delete nextAll[slug];
+    setShared("hub.github.pinned", nextAll);
+    cx.notify();
   }
 
   render(cx) {
@@ -7222,12 +7578,20 @@ export default class GhView extends RichView {
     if (this.p?.role === "stack-menu") return this.renderStackMenuPopup();
     if (this.p?.role === "sidebar-picker") return this.renderSidebarPickerPopup(cx);
     shared("hub.ghView.sidebarTick");
+    shared("hub.ghView.openTick");
     this.drainSidebarActions(cx);
+    const openKey = ghItemOpenKey(this.p?.repoName, this.p?.kind, this.p?.number);
+    const openReq = openKey ? ghOpenRequests.get(openKey) : null;
+    if (openReq && typeof openReq.at === "number" && openReq.at > this.lastOpenReqAt) {
+      this.lastOpenReqAt = openReq.at;
+      cx.timer.after(0, (cx2) => this.load(cx2, { maxAgeMs: REOPEN_FRESH_MS }));
+    }
     const mut = shared("hub.github.mutated");
     if (mut && typeof mut.at === "number" && mut.at > this.lastMutatedAt) {
       this.lastMutatedAt = mut.at;
       if (
         mut.sourceViewId !== this.viewId &&
+        !mut.fromLiveLoad &&
         mut.kind === "pr" &&
         this.p?.kind === "pr" &&
         String(mut.repoName || "").toLowerCase() === String(this.p?.repoName || "").toLowerCase()
@@ -7314,14 +7678,23 @@ export default class GhView extends RichView {
       return n + 1;
     }, 0);
 
-    const headerBtn = (id, label, onClick, iconPath = null) =>
+    const headerBtn = (id, label, onClick, iconPath = null, active = false) =>
       h_flex().id(id).flex_none().px(10).h(28).gap(6).items_center().rounded(6)
-        .bg(gh.raised).border_1().border_color(gh.border)
+        .bg(gh.raised).border_1().border_color(active ? gh.link : gh.border)
         .cursor_pointer().hover((s) => s.bg(gh.hover))
-        .text_size(12).font_medium().text_color(gh.fg)
+        .text_size(12).font_medium().text_color(active ? gh.link : gh.fg)
         .on_click((_e, cx2) => onClick(cx2))
-        .when(Boolean(iconPath), (el) => el.child(svg(iconPath).size(13).text_color(gh.fgMuted)))
+        .when(Boolean(iconPath), (el) => el.child(svg(iconPath).size(13).text_color(active ? gh.link : gh.fgMuted)))
         .when(Boolean(label), (el) => el.child(label));
+
+    const pinnedMap = shared("hub.github.pinned");
+    const repoPinned = p.repoName && pinnedMap && typeof pinnedMap === "object"
+      ? pinnedMap[String(p.repoName).toLowerCase()]
+      : null;
+    const isPinnedItem = Boolean(
+      Array.isArray(repoPinned) &&
+      repoPinned.some((x) => x && x.kind === (isPr ? "pr" : "issue") && Number(x.number) === Number(p.number))
+    );
 
     const navTab = (id, iconPath, label, count) => {
       const on = this.tab === id;
@@ -7342,7 +7715,8 @@ export default class GhView extends RichView {
 
     const labelPill = (l, key) => {
       const hex = l.color && /^[0-9a-f]{6}$/i.test(l.color) ? `#${l.color}` : null;
-      return div().id(key).px(8).py(1.5).rounded(12).text_size(11.5).font_medium()
+      const el = key ? div().id(key) : div();
+      return el.px(8).py(1.5).rounded(12).text_size(11.5).font_medium()
         .bg(hex ? `${hex}26` : gh.raised).border_1().border_color(hex ? `${hex}66` : gh.border).text_color(hex ?? gh.fgMuted)
         .child(l.name);
     };
@@ -7403,6 +7777,13 @@ export default class GhView extends RichView {
           } else if ((this.showMergeMenu || this.mergeConfirming) && !this.merging) {
             this.showMergeMenu = false;
             this.mergeConfirming = false;
+            cx.stop_propagation();
+            cx.notify();
+          } else if (this.tab === "files" && (this.filesFilterQuery || this.filesFilterFocused)) {
+            this.filesFilterQuery = "";
+            this.filesFilterFocused = false;
+            try { this.filesFilterInput?.set_value(""); this.filesFilterInput?.blur(); } catch {}
+            this.invalidateFilesRows();
             cx.stop_propagation();
             cx.notify();
           }
@@ -7468,6 +7849,10 @@ export default class GhView extends RichView {
                 .child(div().child(`opened ${ago(this.issue.created_at)} · ${convCount} comment${convCount === 1 ? "" : "s"}`)))))
           // Right controls
           .child(h_flex().flex_none().gap(6).items_center()
+            .when(Boolean(p.repoName && p.number), (el) => el.child(
+              headerBtn("ghv-pin", isPinnedItem ? "Pinned" : "Pin", (cx2) => this.togglePin(isPr, cx2), "mods/workspace-chrome/pin.svg", isPinnedItem)
+                .tooltip(isPinnedItem ? `Unpin ${isPr ? "PR" : "issue"}` : `Pin ${isPr ? "PR" : "issue"} in GitHub panel`)
+            ))
             .when(this.isDotsRepo(), (el) => el.child(
               headerBtn("ghv-rebuild", "Pull & Rebuild", () => rebuildNixos(this.p?.repo), "mods/workspace-chrome/terminal.svg")
             ))
@@ -7477,7 +7862,7 @@ export default class GhView extends RichView {
             .when(Boolean(this.issue?.html_url || p.url), (el) => el.child(
               headerBtn("ghv-web", "Open in Browser", () => openUrl(this.issue?.html_url || p.url), ICON.external)
             ))
-            .child(headerBtn("ghv-reload", this.loading && this.issue ? "↻ …" : "↻", (cx2) => this.load(cx2)))))
+            .child(headerBtn("ghv-reload", this.loading && this.issue ? "↻ …" : "↻", (cx2) => this.load(cx2, { force: true })))))
         // Row 2: GitHub Navigation Tabs + Repo + Diff stat
         .child(h_flex().w_full().px(18).gap(6).items_center().bg(gh.surface).border_t(1).border_color(gh.borderSubtle)
           .when(isPr && Boolean(this.pr), (el) => el
@@ -7518,8 +7903,12 @@ export default class GhView extends RichView {
                   const par = this.parentIssue;
                   const sameRepo = String(par.repoName || "").toLowerCase() === String(p.repoName || "").toLowerCase();
                   const closed = par.state === "CLOSED";
+                  const parPfKey = ghPrefetchKey(par.repoName, "issue", par.number);
                   return el.child(h_flex().id("ghv-parent-crumb").gap(6).items_center().text_size(12).text_color(gh.fgMuted)
                     .cursor_pointer().hover((s) => s.text_color(gh.link))
+                    .on_hover((over, cx2) => over
+                      ? this.scheduleHoverPrefetch("issue", { repoName: par.repoName, repo: sameRepo ? (this.p?.repo || null) : null, number: par.number }, cx2)
+                      : this.cancelHoverPrefetch(parPfKey))
                     .on_click(() => openGhTab("issue", {
                       repoName: par.repoName,
                       repo: sameRepo ? (this.p?.repo || null) : null,

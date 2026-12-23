@@ -63,6 +63,7 @@ PR_OPEN_FIELDS = """
   reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } } } }
   labels(first: 15) { nodes { name color } }
   comments { totalCount }
+  closingIssuesReferences(first: 10) { nodes { number } }
   commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 50) {
     checkRunCountsByState { state count }
     statusContextCountsByState { state count }
@@ -86,6 +87,7 @@ PR_HISTORY_FIELDS = """
   reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } } } }
   labels(first: 15) { nodes { name color } }
   comments { totalCount }
+  closingIssuesReferences(first: 10) { nodes { number } }
 """
 
 ISSUE_FIELDS = """
@@ -98,6 +100,9 @@ ISSUE_FIELDS = """
   assignees(first: 10) { nodes { login } }
   labels(first: 15) { nodes { name color } }
   comments { totalCount }
+  closedByPullRequestsReferences(first: 10) {
+    nodes { number title state isDraft url }
+  }
 """
 
 GQL_META = """
@@ -381,6 +386,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
           checks_json          TEXT NOT NULL DEFAULT '{}',
           failed_json          TEXT NOT NULL DEFAULT '[]',
           stack_json           TEXT,
+          linked_prs_json      TEXT NOT NULL DEFAULT '[]',
           parent_number        INTEGER,
           sub_total            INTEGER NOT NULL DEFAULT 0,
           sub_completed        INTEGER NOT NULL DEFAULT 0,
@@ -439,6 +445,9 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()}
+    if "linked_prs_json" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN linked_prs_json TEXT NOT NULL DEFAULT '[]'")
     conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
         (SCHEMA_VERSION,),
@@ -563,6 +572,11 @@ def normalize_pr(node: dict[str, Any], preserve_ci: bool = False) -> dict[str, A
         contexts = ((commits_nodes[0] or {}).get("commit") or {}).get("statusCheckRollup") or {}
         contexts = contexts.get("contexts")
     ci, checks, failed = summarize_checks(contexts)
+    closing_issues = [
+        int(x["number"])
+        for x in ((node.get("closingIssuesReferences") or {}).get("nodes") or [])
+        if x and x.get("number")
+    ]
     created_at = node.get("createdAt") or ""
     updated_at = node.get("updatedAt") or ""
     return {
@@ -590,6 +604,7 @@ def normalize_pr(node: dict[str, Any], preserve_ci: bool = False) -> dict[str, A
         "checks_json": json.dumps(checks),
         "failed_json": json.dumps(failed),
         "stack_json": json.dumps(stack) if stack else None,
+        "linked_prs_json": "[]",
         "parent_number": None,
         "sub_total": 0,
         "sub_completed": 0,
@@ -600,6 +615,7 @@ def normalize_pr(node: dict[str, Any], preserve_ci: bool = False) -> dict[str, A
         "closed_at": node.get("closedAt"),
         "merged_at": node.get("mergedAt"),
         "_preserve_ci": preserve_ci and contexts is None,
+        "_closing_issues": closing_issues,
     }
 
 
@@ -613,6 +629,17 @@ def normalize_issue(node: dict[str, Any]) -> dict[str, Any]:
         u["login"]
         for u in ((node.get("assignees") or {}).get("nodes") or [])
         if u and u.get("login")
+    ]
+    linked_prs = [
+        {
+            "number": int(p["number"]),
+            "title": p.get("title") or "",
+            "state": str(p.get("state") or "OPEN").upper(),
+            "draft": bool(p.get("isDraft")),
+            "url": p.get("url") or "",
+        }
+        for p in ((node.get("closedByPullRequestsReferences") or {}).get("nodes") or [])
+        if p and p.get("number")
     ]
     parent = node.get("parent") or {}
     sub = node.get("subIssuesSummary") or {}
@@ -643,6 +670,7 @@ def normalize_issue(node: dict[str, Any]) -> dict[str, Any]:
         "checks_json": "{}",
         "failed_json": "[]",
         "stack_json": None,
+        "linked_prs_json": json.dumps(linked_prs),
         "parent_number": int(parent["number"]) if parent.get("number") else None,
         "sub_total": int(sub.get("total") or 0),
         "sub_completed": int(sub.get("completed") or 0),
@@ -653,6 +681,7 @@ def normalize_issue(node: dict[str, Any]) -> dict[str, Any]:
         "closed_at": node.get("closedAt"),
         "merged_at": None,
         "_preserve_ci": False,
+        "_closing_issues": [],
     }
 
 
@@ -677,14 +706,14 @@ def upsert_items(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> None:
               assignees_json, review_requests_json, labels_json, labels_text,
               milestone, branch, base, additions, deletions, comments_count,
               review_decision, ci, checks_json, failed_json, stack_json,
-              parent_number, sub_total, sub_completed,
+              linked_prs_json, parent_number, sub_total, sub_completed,
               created_at, created_ms, updated_at, updated_ms, closed_at, merged_at
             ) VALUES (
               :number, :kind, :state, :draft, :locked, :title, :body, :url, :author,
               :assignees_json, :review_requests_json, :labels_json, :labels_text,
               :milestone, :branch, :base, :additions, :deletions, :comments_count,
               :review_decision, :ci, :checks_json, :failed_json, :stack_json,
-              :parent_number, :sub_total, :sub_completed,
+              :linked_prs_json, :parent_number, :sub_total, :sub_completed,
               :created_at, :created_ms, :updated_at, :updated_ms, :closed_at, :merged_at
             )
             ON CONFLICT(number) DO UPDATE SET
@@ -700,6 +729,7 @@ def upsert_items(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> None:
               review_decision=excluded.review_decision,
               ci=excluded.ci, checks_json=excluded.checks_json,
               failed_json=excluded.failed_json, stack_json=excluded.stack_json,
+              linked_prs_json=excluded.linked_prs_json,
               parent_number=excluded.parent_number,
               sub_total=excluded.sub_total, sub_completed=excluded.sub_completed,
               created_at=excluded.created_at, created_ms=excluded.created_ms,
@@ -715,6 +745,9 @@ def upsert_items(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> None:
         )
         conn.execute("DELETE FROM refs WHERE from_number = ?", (num,))
         ref_rows = extract_refs(num, f"{r['title']}\n{r['body']}")
+        for to_num in r.get("_closing_issues") or []:
+            if to_num > 0 and to_num != num:
+                ref_rows.append((num, int(to_num), "closes"))
         if r.get("parent_number"):
             ref_rows.append((num, int(r["parent_number"]), "parent"))
         if ref_rows:
@@ -1177,6 +1210,89 @@ def fts_escape_token(term: str, prefix: bool = True) -> str:
     return f'"{escaped}"'
 
 
+def _pr_rank(pr: dict[str, Any]) -> tuple[int, int]:
+    st = str(pr.get("state") or "OPEN").upper()
+    if st == "OPEN" and not pr.get("draft"):
+        tier = 0
+    elif st == "OPEN":
+        tier = 1
+    elif st == "MERGED":
+        tier = 2
+    else:
+        tier = 3
+    return (tier, -int(pr.get("number") or 0))
+
+
+def linked_prs_for_issues(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> dict[int, list[dict[str, Any]]]:
+    issue_rows = [r for r in rows if r["kind"] == "issue"]
+    if not issue_rows:
+        return {}
+    by_issue: dict[int, dict[int, dict[str, Any]]] = {}
+    referenced_pr_nums: set[int] = set()
+    for r in issue_rows:
+        inum = int(r["number"])
+        slot = by_issue.setdefault(inum, {})
+        raw = r["linked_prs_json"] if "linked_prs_json" in r.keys() else "[]"
+        for pr in json.loads(raw or "[]"):
+            pnum = int(pr.get("number") or 0)
+            if pnum <= 0:
+                continue
+            slot[pnum] = {
+                "number": pnum,
+                "title": str(pr.get("title") or ""),
+                "state": str(pr.get("state") or "OPEN").upper(),
+                "draft": bool(pr.get("draft")),
+                "url": str(pr.get("url") or ""),
+            }
+            referenced_pr_nums.add(pnum)
+
+    issue_nums = [int(r["number"]) for r in issue_rows]
+    ph = ",".join("?" for _ in issue_nums)
+    for ref in conn.execute(
+        f"""
+        SELECT r.to_number AS issue_num, p.number, p.title, p.state, p.draft, p.url
+        FROM refs r
+        JOIN items p ON p.number = r.from_number
+        WHERE r.to_number IN ({ph}) AND p.kind = 'pr' AND r.kind = 'closes'
+        """,
+        issue_nums,
+    ):
+        inum = int(ref["issue_num"])
+        pnum = int(ref["number"])
+        by_issue.setdefault(inum, {})[pnum] = {
+            "number": pnum,
+            "title": ref["title"] or "",
+            "state": str(ref["state"] or "OPEN").upper(),
+            "draft": bool(ref["draft"]),
+            "url": ref["url"] or "",
+        }
+
+    # Refresh state/draft of PRs from linked_prs_json if they exist in local items table
+    if referenced_pr_nums:
+        ph_pr = ",".join("?" for _ in referenced_pr_nums)
+        live_prs = {
+            int(p["number"]): p
+            for p in conn.execute(
+                f"SELECT number, title, state, draft, url FROM items WHERE kind = 'pr' AND number IN ({ph_pr})",
+                list(referenced_pr_nums),
+            )
+        }
+        for slot in by_issue.values():
+            for pnum, info in slot.items():
+                live = live_prs.get(pnum)
+                if live:
+                    info["title"] = live["title"] or info["title"]
+                    info["state"] = str(live["state"] or info["state"]).upper()
+                    info["draft"] = bool(live["draft"])
+                    info["url"] = live["url"] or info["url"]
+
+    out: dict[int, list[dict[str, Any]]] = {}
+    for inum, slot in by_issue.items():
+        if slot:
+            out[inum] = sorted(slot.values(), key=_pr_rank)
+    return out
+
+
 def row_to_panel_item(
     row: sqlite3.Row,
     slug: str,
@@ -1184,6 +1300,7 @@ def row_to_panel_item(
     space_name: str = "",
     repo_path: str = "",
     snippet: str = "",
+    linked_prs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     kind = row["kind"]
     base_obj: dict[str, Any] = {
@@ -1229,6 +1346,8 @@ def row_to_panel_item(
                 "total": int(row["sub_total"]),
                 "completed": int(row["sub_completed"]),
             }
+        if linked_prs:
+            base_obj["linkedPrs"] = linked_prs
     return base_obj
 
 
@@ -1392,7 +1511,7 @@ def execute_query(
         elif key == "linked":
             if low == "pr":
                 add_cond(
-                    "EXISTS (SELECT 1 FROM refs r JOIN items o ON o.number = r.from_number WHERE r.to_number = i.number AND o.kind = 'pr')"
+                    "(i.linked_prs_json != '[]' OR EXISTS (SELECT 1 FROM refs r JOIN items o ON o.number = r.from_number WHERE r.to_number = i.number AND o.kind = 'pr'))"
                 )
             elif low == "issue":
                 add_cond(
@@ -1518,6 +1637,7 @@ def execute_query(
                     if num not in snippets and sr["snip"]:
                         snippets[num] = "💬 " + str(sr["snip"]).replace("\n", " ").strip()
 
+    linked_by_issue = linked_prs_for_issues(conn, rows)
     items = [
         row_to_panel_item(
             r,
@@ -1526,6 +1646,7 @@ def execute_query(
             space_name=space_name,
             repo_path=repo_path,
             snippet=snippets.get(int(r["number"]), ""),
+            linked_prs=linked_by_issue.get(int(r["number"])),
         )
         for r in rows
     ]
@@ -2059,7 +2180,56 @@ def _percentile(vals: list[float], p: float) -> float | None:
     return s[idx]
 
 
-def collect_git_insights(cwd: str | None, days: int, now_s: int) -> dict[str, Any]:
+_NOREPLY_RE = re.compile(r"^(?:\d+\+)?([^@]+)@users\.noreply\.github\.com$", re.IGNORECASE)
+
+
+def _norm_ident(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (value or "").lower())
+
+
+def _resolve_git_author(
+    name: str,
+    email: str,
+    known_logins: dict[str, str],
+    known_norm: dict[str, str],
+) -> tuple[str, str]:
+    """Return (lower_key, display_name) matching a known GitHub login when possible."""
+    raw_email = (email or "").strip()
+    raw_name = (name or "").strip()
+
+    m = _NOREPLY_RE.match(raw_email)
+    if m:
+        login_low = m.group(1).lower()
+        return login_low, known_logins.get(login_low, m.group(1))
+
+    name_low = raw_name.lower()
+    if name_low and name_low in known_logins:
+        return name_low, known_logins[name_low]
+
+    email_local = raw_email.split("@", 1)[0].lower() if "@" in raw_email else ""
+    if email_local and email_local in known_logins:
+        return email_local, known_logins[email_local]
+
+    for candidate in (name_low, email_local):
+        nk = _norm_ident(candidate)
+        if nk and nk in known_norm:
+            matched_low = known_norm[nk]
+            return matched_low, known_logins.get(matched_low, matched_low)
+
+    if name_low:
+        return name_low, raw_name
+    if email_local:
+        return email_local, email_local
+    return "", ""
+
+
+def collect_git_insights(
+    cwd: str | None,
+    days: int,
+    now_s: int,
+    known_logins: dict[str, str] | None = None,
+    filter_author: str = "",
+) -> dict[str, Any]:
     empty = {
         "available": False,
         "commits": 0,
@@ -2069,14 +2239,24 @@ def collect_git_insights(cwd: str | None, days: int, now_s: int) -> dict[str, An
         "activeDays": 0,
         "byWeekday": [0, 0, 0, 0, 0, 0, 0],
         "dailyCommits": {},
+        "authorDailyCommits": {},
+        "authorNames": {},
         "authors": {},
         "topAreas": [],
     }
     if not cwd or not Path(cwd).exists():
         return empty
 
+    logins_map = known_logins or {}
+    norm_map: dict[str, str] = {}
+    for low in logins_map:
+        nk = _norm_ident(low)
+        if nk and nk not in norm_map:
+            norm_map[nk] = low
+
     start_s = now_s - days * 86400 if days > 0 else 0
     prev_start_s = now_s - days * 2 * 86400 if days > 0 else 0
+    flt = (filter_author or "").strip().lower()
 
     # Fast header-only git log for commit counts, weekday histogram, daily timeline, and authors
     cmd_log = [
@@ -2086,7 +2266,7 @@ def collect_git_insights(cwd: str | None, days: int, now_s: int) -> dict[str, An
         cwd,
         "log",
         "--no-merges",
-        "--format=%ct|%an",
+        "--format=%ct|%an|%ae",
     ]
     if days > 0:
         cmd_log.append(f"--since={prev_start_s}")
@@ -2105,15 +2285,21 @@ def collect_git_insights(cwd: str | None, days: int, now_s: int) -> dict[str, An
     active_days: set[str] = set()
     by_weekday = [0, 0, 0, 0, 0, 0, 0]
     daily_commits: Counter[str] = Counter()
+    author_daily_commits: dict[str, Counter[str]] = defaultdict(Counter)
+    author_names: dict[str, str] = {}
     authors: Counter[str] = Counter()
 
     for line in res.stdout.splitlines():
-        parts = line.split("|", 1)
+        parts = line.split("|", 2)
         try:
             ts = int(parts[0])
         except ValueError:
             continue
-        author = parts[1].strip() if len(parts) > 1 else ""
+        raw_name = parts[1].strip() if len(parts) > 1 else ""
+        raw_email = parts[2].strip() if len(parts) > 2 else ""
+        author_low, author_disp = _resolve_git_author(raw_name, raw_email, logins_map, norm_map)
+        if flt and author_low != flt:
+            continue
         if days == 0 or ts >= start_s:
             commits += 1
             dt = datetime.fromtimestamp(ts, tz=timezone.utc)
@@ -2121,8 +2307,11 @@ def collect_git_insights(cwd: str | None, days: int, now_s: int) -> dict[str, An
             active_days.add(day_key)
             daily_commits[day_key] += 1
             by_weekday[dt.weekday()] += 1
-            if author:
-                authors[author.lower()] += 1
+            if author_low:
+                authors[author_low] += 1
+                author_daily_commits[author_low][day_key] += 1
+                if author_low not in author_names:
+                    author_names[author_low] = author_disp
         elif ts >= prev_start_s:
             commits_prev += 1
 
@@ -2198,6 +2387,8 @@ def collect_git_insights(cwd: str | None, days: int, now_s: int) -> dict[str, An
         "activeDays": len(active_days),
         "byWeekday": by_weekday,
         "dailyCommits": dict(daily_commits),
+        "authorDailyCommits": {k: dict(v) for k, v in author_daily_commits.items()},
+        "authorNames": author_names,
         "authors": dict(authors),
         "topAreas": top_areas,
     }
@@ -2237,6 +2428,16 @@ def cmd_insights(args: argparse.Namespace) -> int:
     total_indexed = len(items)
     comments_indexed = len(comments)
 
+    known_logins: dict[str, str] = {}
+    for r in items:
+        au = (r["author"] or "").strip()
+        if au and au.lower() not in known_logins:
+            known_logins[au.lower()] = au
+    for cm in comments:
+        au = (cm["author"] or "").strip()
+        if au and au.lower() not in known_logins:
+            known_logins[au.lower()] = au
+
     if filter_author or filter_label:
         filtered_items = []
         for r in items:
@@ -2259,10 +2460,17 @@ def cmd_insights(args: argparse.Namespace) -> int:
             and (not filter_author or (c["author"] or "").lower() == filter_author)
         ]
 
-    git_info = collect_git_insights(args.cwd, days, now_t)
+    git_info = collect_git_insights(
+        args.cwd,
+        days,
+        now_t,
+        known_logins=known_logins,
+        filter_author=filter_author,
+    )
 
     # Counters
     prs_merged = prs_merged_prev = prs_opened = prs_opened_prev = prs_closed = 0
+    prs_drafted = prs_drafted_prev = 0
     prs_open_now = prs_draft_now = prs_ci_fail_now = prs_approved_now = prs_review_req_now = 0
     issues_opened = issues_opened_prev = issues_closed = issues_closed_prev = issues_open_now = 0
     total_add = total_del = 0
@@ -2300,6 +2508,7 @@ def cmd_insights(args: argparse.Namespace) -> int:
                 "label": lbl,
                 "startMs": b_start,
                 "prsMerged": 0,
+                "prsDrafted": 0,
                 "prsOpened": 0,
                 "issuesClosed": 0,
                 "issuesOpened": 0,
@@ -2325,6 +2534,7 @@ def cmd_insights(args: argparse.Namespace) -> int:
         lambda: {
             "author": "",
             "prsMerged": 0,
+            "prsDrafted": 0,
             "prsOpen": 0,
             "issuesOpened": 0,
             "issuesClosed": 0,
@@ -2332,6 +2542,11 @@ def cmd_insights(args: argparse.Namespace) -> int:
             "additions": 0,
             "deletions": 0,
             "commits": 0,
+            "daily": {
+                "commits": [0] * bucket_count,
+                "prsDrafted": [0] * bucket_count,
+                "prsMerged": [0] * bucket_count,
+            },
         }
     )
     label_stats: dict[str, dict[str, Any]] = {}
@@ -2462,8 +2677,20 @@ def cmd_insights(args: argparse.Namespace) -> int:
                 bi = bucket_idx(created_ms)
                 if bi is not None:
                     timeline[bi]["prsOpened"] += 1
+                if r["draft"]:
+                    prs_drafted += 1
+                    if bi is not None:
+                        timeline[bi]["prsDrafted"] += 1
+                    if author:
+                        c = contrib[author.lower()]
+                        c["author"] = c["author"] or author
+                        c["prsDrafted"] += 1
+                        if bi is not None:
+                            c["daily"]["prsDrafted"][bi] += 1
             elif in_prev_created:
                 prs_opened_prev += 1
+                if r["draft"]:
+                    prs_drafted_prev += 1
 
             if state == "MERGED":
                 if in_merged:
@@ -2485,6 +2712,8 @@ def cmd_insights(args: argparse.Namespace) -> int:
                         c["prsMerged"] += 1
                         c["additions"] += add
                         c["deletions"] += dele
+                        if bi is not None:
+                            c["daily"]["prsMerged"][bi] += 1
                     recent_merged.append(
                         {
                             "kind": "pr",
@@ -2576,19 +2805,28 @@ def cmd_insights(args: argparse.Namespace) -> int:
                 c["author"] = c["author"] or au
                 c["comments"] += 1
 
-    # Merge git commit counts by matching author login when possible
+    # Merge git commit counts & daily commit series per contributor
     for g_author, g_cnt in git_info["authors"].items():
-        if g_author in contrib:
-            contrib[g_author]["commits"] += int(g_cnt)
+        if filter_author and g_author != filter_author:
+            continue
+        c = contrib[g_author]
+        c["author"] = c["author"] or git_info["authorNames"].get(g_author, g_author)
+        c["commits"] += int(g_cnt)
+        active_authors.add(g_author)
+        for day_str, d_cnt in git_info["authorDailyCommits"].get(g_author, {}).items():
+            dms = parse_iso_ms(day_str + "T12:00:00Z")
+            bi = bucket_idx(dms)
+            if bi is not None:
+                c["daily"]["commits"][bi] += int(d_cnt)
 
     contributors = sorted(
         [
             c
             for c in contrib.values()
-            if c["author"] and (c["prsMerged"] or c["prsOpen"] or c["issuesOpened"] or c["comments"])
+            if c["author"] and (c["commits"] or c["prsMerged"] or c["prsDrafted"] or c["prsOpen"] or c["issuesOpened"] or c["comments"])
         ],
         key=lambda c: (
-            c["prsMerged"] * 4 + c["issuesClosed"] * 2 + c["issuesOpened"] + c["comments"] * 0.25,
+            c["prsMerged"] * 4 + c["prsDrafted"] * 1.5 + c["commits"] * 0.5 + c["issuesClosed"] * 2 + c["issuesOpened"] + c["comments"] * 0.25,
             c["additions"],
         ),
         reverse=True,
@@ -2612,12 +2850,14 @@ def cmd_insights(args: argparse.Namespace) -> int:
 
     stuck_items.sort(key=lambda x: x["updatedAt"])
 
+    span_total_days = max(1, bucket_count * bucket_days)
+
     print(
         json.dumps(
             {
                 "ok": True,
                 "repo": slug,
-                "period": {"days": days, "startMs": start_ms, "endMs": end_ms},
+                "period": {"days": days, "startMs": start_ms, "endMs": end_ms, "bucketDays": bucket_days},
                 "filters": {"author": filter_author, "label": filter_label},
                 "cache": {
                     "totalIndexed": total_indexed,
@@ -2633,6 +2873,8 @@ def cmd_insights(args: argparse.Namespace) -> int:
                 "summary": {
                     "prsMerged": prs_merged,
                     "prsMergedPrev": prs_merged_prev,
+                    "prsDrafted": prs_drafted,
+                    "prsDraftedPrev": prs_drafted_prev,
                     "prsOpened": prs_opened,
                     "prsOpenedPrev": prs_opened_prev,
                     "prsClosed": prs_closed,
@@ -2650,6 +2892,7 @@ def cmd_insights(args: argparse.Namespace) -> int:
                     "additions": total_add,
                     "deletions": total_del,
                     "avgPrSize": int(round((total_add + total_del) / prs_merged)) if prs_merged else 0,
+                    "commitsPerDay": round(git_info["commits"] / span_total_days, 2) if git_info["available"] else 0,
                     "commentsInPeriod": comments_in_period,
                     "medianMergeHours": round(med_merge, 1) if med_merge is not None else None,
                     "p90MergeHours": round(p90_merge, 1) if p90_merge is not None else None,
