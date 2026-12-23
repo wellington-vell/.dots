@@ -5,8 +5,8 @@
 // authenticated private-repo images (with side-by-side lightbox), inline animated-WebP video
 // playback via ffmpeg, CI checks, review threads, and PR diff inspection.
 
-import { div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
+import { div, image, svg, list } from "gpui-kit";
+import { v_flex, h_flex, ScrollHandle, Scrollbar, InputState, Input } from "gpui-base";
 import { spaces, panes, exec, run, knownAgents, theme, settings, props, openOverlay, closeOverlay, shared, setShared, checking } from "herdr";
 import { parseRichBody, } from "./lib/rich/media.js";
 import { prewarmBlocks, estimateBlocksHeight } from "./lib/rich/markdown.js";
@@ -777,16 +777,24 @@ function parseDiffHunkSnippet(diffHunk, startLine, endLine, side = "RIGHT") {
   }));
 }
 
+function unquoteGitPath(p) {
+  if (!p || p.length < 2 || !p.startsWith('"') || !p.endsWith('"')) return p;
+  return p.slice(1, -1).replace(/\\(["\\tnr])/g, (_, ch) => (
+    ch === "t" ? "\t" : ch === "n" ? "\n" : ch === "r" ? "\r" : ch
+  ));
+}
+
 function parseDiffByFile(rawDiff) {
   const map = new Map();
   if (!rawDiff) return map;
   let cur = null, lines = [];
   const flush = () => { if (cur) map.set(cur, lines); };
   for (const line of rawDiff.split("\n")) {
-    const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+    const m = line.match(/^diff --git ("a\/(?:[^"\\]|\\.)+"|a\/.+?) ("b\/(?:[^"\\]|\\.)+"|b\/.+)$/);
     if (m) {
       flush();
-      cur = m[2];
+      const bPath = unquoteGitPath(m[2]);
+      cur = bPath.startsWith("b/") ? bPath.slice(2) : bPath;
       lines = [];
       continue;
     }
@@ -794,6 +802,27 @@ function parseDiffByFile(rawDiff) {
   }
   flush();
   return map;
+}
+
+function normalizeRestPrFile(item) {
+  const status = String(item?.status || "modified").toLowerCase();
+  const changeType = status === "added" ? "ADDED"
+    : status === "removed" ? "DELETED"
+    : status === "renamed" ? "RENAMED"
+    : status === "copied" ? "COPIED"
+    : "MODIFIED";
+  const additions = Number(item?.additions) || 0;
+  const deletions = Number(item?.deletions) || 0;
+  return {
+    path: String(item?.filename || ""),
+    previousPath: item?.previous_filename ? String(item.previous_filename) : null,
+    additions,
+    deletions,
+    changes: Number(item?.changes) || (additions + deletions),
+    changeType,
+    status,
+    hasPatch: typeof item?.patch === "string" && item.patch.length > 0,
+  };
 }
 
 const runnableAgents = (list) => list.filter((a) => a?.installed && a?.run?.length && a.key !== "opencode");
@@ -1090,7 +1119,6 @@ export default class GhView extends RichView {
     this.handle = cx.focus_handle();
     this.convScroll = ScrollHandle.new();
     this.commitsScroll = ScrollHandle.new();
-    this.filesScroll = ScrollHandle.new();
     this.width = 960;
     this.tab = "conversation"; // "conversation" | "commits" | "files"
     this.loading = false;
@@ -1148,8 +1176,17 @@ export default class GhView extends RichView {
     this.timeline = [];
     this.showChecks = false;
     this.diffLoading = false;
+    this.diffLoaded = false;
     this.diffMap = null;
+    this.diffError = null;
+    this.restPrFiles = null;
+    this.fileDiffLoading = new Set();
+    this.fileDiffFailed = new Set();
     this.openFiles = new Set();
+    this._filesRowsVersion = 0;
+    this._filesLayoutCache = null;
+    this._filesIdxSource = null;
+    this._filesIdxByPath = null;
     this.collapsedThreads = new Set();
     if (!this.initRich(cx)) return;
     cx.spawn(async (cx) => {
@@ -1171,7 +1208,6 @@ export default class GhView extends RichView {
     if (this.viewId) ghPickerViews.delete(this.viewId);
     this.convScroll?.release();
     this.commitsScroll?.release();
-    this.filesScroll?.release();
     this.pickerInput?.release();
     this.subBodyInput?.release();
   }
@@ -1325,6 +1361,14 @@ export default class GhView extends RichView {
     this.conflictFilesLoading = false;
     this.showAllConflictFiles = false;
     this.mergeError = null;
+    this.diffLoading = false;
+    this.diffLoaded = false;
+    this.diffMap = null;
+    this.diffError = null;
+    this.restPrFiles = null;
+    this.fileDiffLoading.clear();
+    this.fileDiffFailed.clear();
+    this.invalidateFilesRows();
     const seq = (this.seq = (this.seq ?? 0) + 1);
     const [owner, repo] = p.repoName.split("/");
     const isPr = p.kind === "pr";
@@ -2361,7 +2405,10 @@ export default class GhView extends RichView {
         }
 
         this.issue = issue;
-        this.pr = pr;
+        this.pr = pr && this.restPrFiles?.length
+          ? { ...pr, files: this.restPrFiles }
+          : pr;
+        this.invalidateFilesRows();
         this.prMeta = prMeta;
         this.prStack = prStack;
         this.mentions = mentions;
@@ -2449,6 +2496,10 @@ export default class GhView extends RichView {
 
         this.loading = false;
         cx.notify();
+
+        if (isPr && this.tab === "files" && !this.diffLoaded && !this.diffLoading) {
+          this.loadDiff(cx);
+        }
 
         // If GitHub's read replicas haven't caught up with a just-completed merge yet, retry quietly once or twice.
         if (needsMergedRetry && retryCount < 2) {
@@ -3554,19 +3605,135 @@ export default class GhView extends RichView {
           .child(this.p?.actionLabel || "Launch")));
   }
 
-  loadDiff(cx) {
-    if (this.diffMap || this.diffLoading || !this.p?.repoName || !this.p?.number) return;
+  invalidateFilesRows() {
+    this._filesRowsVersion = (this._filesRowsVersion ?? 0) + 1;
+    this._filesLayoutCache = null;
+  }
+
+  loadDiff(cx, opts = {}) {
+    if (!this.p?.repoName || !this.p?.number) return;
+    if (opts.force) {
+      this.diffLoaded = false;
+      this.diffError = null;
+    }
+    if (this.diffLoaded || this.diffLoading) return;
+    const [owner, repo] = String(this.p.repoName).split("/");
+    if (!owner || !repo) return;
     this.diffLoading = true;
+    this.diffError = null;
+    this.invalidateFilesRows();
     cx.notify();
     const seq = this.seq;
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("gh", ["pr", "diff", String(this.p.number), "--repo", this.p.repoName], { cwd: this.p.repo || undefined, timeout: 30_000 });
+        if (!this.diffMap) this.diffMap = new Map();
+        const allFiles = [];
+        const seenPaths = new Set();
+        let pageError = null;
+        for (let page = 1; page <= 30; page++) {
+          const r = await exec("gh", [
+            "api",
+            `repos/${owner}/${repo}/pulls/${this.p.number}/files?per_page=100&page=${page}`,
+          ], { cwd: this.p.repo || undefined, timeout: 30_000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+          if (this.seq !== seq) return;
+          if (!r || r.code !== 0) {
+            let answer = null;
+            try { answer = JSON.parse(r?.stdout || "null"); } catch {}
+            const said = answer?.errors?.[0]?.message || answer?.message;
+            pageError = String(said || r?.stderr || "Couldn't load pull request diff").trim().split("\n")[0].slice(0, 200);
+            break;
+          }
+          let items = null;
+          try { items = JSON.parse(r.stdout || "null"); } catch {}
+          if (!Array.isArray(items)) {
+            pageError = "Unexpected response from GitHub files API";
+            break;
+          }
+          const needLocal = [];
+          for (const item of items) {
+            const nf = normalizeRestPrFile(item);
+            if (!nf.path || seenPaths.has(nf.path)) continue;
+            seenPaths.add(nf.path);
+            allFiles.push(nf);
+            if (nf.hasPatch) {
+              this.diffMap.set(nf.path, String(item.patch).split("\n"));
+            } else if (this.openFiles.has(nf.path) && (nf.additions > 0 || nf.deletions > 0)) {
+              needLocal.push(nf);
+            }
+          }
+          if (allFiles.length) {
+            this.restPrFiles = allFiles.slice();
+            if (this.pr) this.pr = { ...this.pr, files: this.restPrFiles };
+          }
+          this.invalidateFilesRows();
+          cx.notify();
+          for (const nf of needLocal) this.loadFileDiffLocal(nf, cx);
+          if (items.length < 100) break;
+        }
         if (this.seq !== seq) return;
-        if (r.code === 0) this.diffMap = parseDiffByFile(r.stdout || "");
+        if (pageError) {
+          this.diffError = pageError;
+          if (!allFiles.length) {
+            const fb = await exec("gh", ["pr", "diff", String(this.p.number), "--repo", this.p.repoName], {
+              cwd: this.p.repo || undefined,
+              timeout: 30_000,
+            }).catch(() => null);
+            if (this.seq !== seq) return;
+            if (fb?.code === 0) {
+              this.diffMap = parseDiffByFile(fb.stdout || "");
+              this.diffError = null;
+              this.diffLoaded = true;
+            }
+          }
+        } else {
+          this.diffLoaded = true;
+        }
       } finally {
         if (this.seq === seq) {
           this.diffLoading = false;
+          this.invalidateFilesRows();
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  loadFileDiffLocal(file, cx) {
+    const repoDir = this.p?.repo;
+    const path = file?.path;
+    if (!repoDir || !path || this.diffMap?.has(path) || this.fileDiffLoading.has(path) || this.fileDiffFailed.has(path)) return;
+    const left = this.prMeta?.baseRefTipOid || (this.pr?.baseRefName ? `origin/${this.pr.baseRefName}` : "");
+    const right = this.prMeta?.headRefOid || (this.pr?.headRefName ? `origin/${this.pr.headRefName}` : "");
+    if (!left || !right) return;
+    this.fileDiffLoading.add(path);
+    this.invalidateFilesRows();
+    cx.notify();
+    const seq = this.seq;
+    const paths = file.previousPath && file.previousPath !== path ? [file.previousPath, path] : [path];
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("git", [
+          "-C", repoDir,
+          "-c", "core.quotePath=false",
+          "diff", "--no-color",
+          `${left}...${right}`,
+          "--",
+          ...paths,
+        ], { timeout: 10_000 }).catch(() => null);
+        if (this.seq !== seq) return;
+        const parsed = r?.code === 0 ? parseDiffByFile(String(r.stdout || "").replace(/\n$/, "")) : null;
+        const lines = parsed?.get(path) ?? null;
+        const firstHunk = lines ? lines.findIndex((l) => l.startsWith("@@")) : -1;
+        if (lines && firstHunk >= 0) {
+          if (!this.diffMap) this.diffMap = new Map();
+          this.diffMap.set(path, lines.slice(firstHunk));
+        } else {
+          this.fileDiffFailed.add(path);
+        }
+      } finally {
+        if (this.seq === seq) {
+          this.fileDiffLoading.delete(path);
+          this.invalidateFilesRows();
           cx.notify();
         }
       }
@@ -4716,7 +4883,12 @@ export default class GhView extends RichView {
                           if (inPrFiles) {
                             this.tab = "files";
                             this.openFiles.add(filePath);
+                            this.invalidateFilesRows();
                             this.loadDiff(cx2);
+                            const f = (this.pr?.files ?? []).find((x) => x.path === filePath);
+                            if (f && !this.diffMap?.has(filePath) && f.hasPatch === false && (f.additions > 0 || f.deletions > 0)) {
+                              this.loadFileDiffLocal(f, cx2);
+                            }
                             cx2.notify();
                           } else {
                             this.copyWithFeedback(copyKey, filePath, cx2);
@@ -6679,48 +6851,368 @@ export default class GhView extends RichView {
         )));
   }
 
-  renderFilesTab(gh, cx) {
-    const files = this.pr?.files ?? [];
-    if (!files.length) return div().p(24).text_color(gh.fgMuted).child("No changed files");
+  fileEmptyReason(f) {
+    if (f.changeType === "RENAMED" && !f.additions && !f.deletions) {
+      return f.previousPath ? `File renamed without changes (from ${f.previousPath})` : "File renamed without changes";
+    }
+    if (this.diffError && f.hasPatch === undefined && !this.diffMap?.has(f.path)) {
+      return `Couldn't load diff: ${this.diffError}`;
+    }
+    if (!f.additions && !f.deletions) {
+      if (f.changeType === "ADDED") return "Empty file added";
+      if (f.changeType === "DELETED") return "Empty file deleted";
+      return "No text diff available (binary or mode-only change)";
+    }
+    return "Diff too large to load via GitHub API (open in browser for full diff)";
+  }
 
-    return v_flex().flex_none().w_full().max_w(1012).gap(10).children(files.map((f, idx) => {
-      const open = this.openFiles.has(f.path);
-      const fileKey = `file:${f.path}`;
-      const diffLines = this.diffMap?.get(f.path) ?? null;
+  getFilesLayout() {
+    const files = this.pr?.files ?? [];
+    const totalExpected = Number(this.pr?.changedFiles || 0);
+    const cache = this._filesLayoutCache;
+    if (
+      cache &&
+      cache.files === files &&
+      cache.version === this._filesRowsVersion &&
+      cache.totalExpected === totalExpected
+    ) {
+      return cache;
+    }
+
+    if (!files.length) {
+      const emptyRow = this.diffLoading
+        ? { kind: "empty", key: "empty:loading", text: "Loading changed files…" }
+        : !this.diffError
+          ? { kind: "empty", key: "empty:none", text: "No changed files" }
+          : null;
+      const layout = {
+        files,
+        version: this._filesRowsVersion,
+        totalExpected,
+        emptyRow,
+        openSpans: [],
+        filesEndRow: 1,
+        statusRow: -1,
+        statusText: "",
+        statusKey: "",
+        totalRows: emptyRow ? 3 : 2, // title + [empty] + bottom spacer
+      };
+      this._filesLayoutCache = layout;
+      return layout;
+    }
+
+    const openSpans = [];
+    if (this.openFiles.size > 0) {
+      if (this._filesIdxSource !== files) {
+        const byPath = new Map();
+        for (let i = 0; i < files.length; i++) {
+          const p = files[i].path || "";
+          if (!byPath.has(p)) byPath.set(p, i);
+        }
+        this._filesIdxSource = files;
+        this._filesIdxByPath = byPath;
+      }
+      const openIndices = [];
+      for (const path of this.openFiles) {
+        const idx = this._filesIdxByPath.get(path);
+        if (idx !== undefined) openIndices.push(idx);
+      }
+      openIndices.sort((a, b) => a - b);
+
+      let extraBefore = 0;
+      for (const fileIdx of openIndices) {
+        const f = files[fileIdx];
+        const path = f.path || "";
+        const diffLines = this.diffMap?.get(path) ?? null;
+        const fileLoading = (this.diffLoading && f.hasPatch === undefined) || this.fileDiffLoading.has(path);
+        let bodyCount = 1;
+        let shownCount = 0;
+        let hasMore = false;
+        let msgKind = null;
+        let msgText = "";
+        if (fileLoading && !diffLines) {
+          msgKind = "loading";
+          msgText = "Loading diff…";
+        } else if (!fileLoading && !diffLines) {
+          msgKind = "empty";
+          msgText = this.fileEmptyReason(f);
+        } else if (diffLines) {
+          shownCount = Math.min(diffLines.length, 400);
+          hasMore = diffLines.length > 400;
+          if (shownCount === 0) {
+            msgKind = "nodiff";
+            msgText = this.fileEmptyReason(f);
+          } else {
+            bodyCount = shownCount + (hasMore ? 1 : 0);
+          }
+        }
+        const headerRow = 1 + fileIdx + extraBefore;
+        extraBefore += bodyCount;
+        openSpans.push({
+          fileIdx,
+          path,
+          file: f,
+          headerRow,
+          bodyCount,
+          extraAfter: extraBefore,
+          diffLines,
+          shownCount,
+          hasMore,
+          msgKind,
+          msgText,
+        });
+      }
+    }
+
+    const totalExtra = openSpans.length ? openSpans[openSpans.length - 1].extraAfter : 0;
+    const filesEndRow = 1 + files.length + totalExtra;
+    let statusText = "";
+    let statusKey = "";
+    if (this.diffLoading && files.length > 0) {
+      statusKey = "status:loading";
+      statusText = totalExpected > files.length
+        ? `Loading more files… (${fmtNum(files.length)} / ${fmtNum(totalExpected)})`
+        : `Loading diffs… (${fmtNum(files.length)} files)`;
+    } else if (!this.diffLoading && this.diffLoaded && files.length >= 3000 && totalExpected > files.length) {
+      statusKey = "status:limit";
+      statusText = `Showing first ${fmtNum(files.length)} of ${fmtNum(totalExpected)} files (GitHub API limit — open in browser for the rest)`;
+    }
+    const statusRow = statusText ? filesEndRow : -1;
+    const totalRows = filesEndRow + (statusText ? 1 : 0) + 1; // + bottom spacer
+
+    const layout = {
+      files,
+      version: this._filesRowsVersion,
+      totalExpected,
+      emptyRow: null,
+      openSpans,
+      filesEndRow,
+      statusRow,
+      statusText,
+      statusKey,
+      totalRows,
+    };
+    this._filesLayoutCache = layout;
+    return layout;
+  }
+
+  resolveFilesRow(layout, rowIndex) {
+    if (rowIndex === 0) return { kind: "title", key: "title" };
+    if (rowIndex === layout.totalRows - 1) return { kind: "spacer", key: "bottom-pad" };
+    if (layout.emptyRow) return layout.emptyRow;
+    if (rowIndex === layout.statusRow) return { kind: "status", key: layout.statusKey, text: layout.statusText };
+
+    const spans = layout.openSpans;
+    if (!spans.length) {
+      const fileIdx = rowIndex - 1;
+      const f = layout.files[fileIdx];
+      return { kind: "file-header", key: `fh:${fileIdx}:${f.path || ""}`, file: f, open: false, first: fileIdx === 0 };
+    }
+
+    // Binary search for last open span with span.headerRow <= rowIndex
+    let lo = 0, hi = spans.length - 1, hit = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (spans[mid].headerRow <= rowIndex) { hit = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    if (hit < 0) {
+      const fileIdx = rowIndex - 1;
+      const f = layout.files[fileIdx];
+      return { kind: "file-header", key: `fh:${fileIdx}:${f.path || ""}`, file: f, open: false, first: fileIdx === 0 };
+    }
+    const span = spans[hit];
+    if (rowIndex === span.headerRow) {
+      return { kind: "file-header", key: `fh:${span.fileIdx}:${span.path}`, file: span.file, open: true, first: span.fileIdx === 0 };
+    }
+    if (rowIndex <= span.headerRow + span.bodyCount) {
+      const offset = rowIndex - span.headerRow - 1;
+      if (span.msgText) {
+        return { kind: "file-msg", key: `fm:${span.fileIdx}:${span.msgKind}`, text: span.msgText, last: true, compact: false };
+      }
+      if (offset < span.shownCount) {
+        return {
+          kind: "diff-line",
+          key: `dl:${span.fileIdx}:${offset}`,
+          line: span.diffLines[offset],
+          firstLine: offset === 0,
+          last: !span.hasMore && offset === span.shownCount - 1,
+        };
+      }
+      return {
+        kind: "file-msg",
+        key: `fm:${span.fileIdx}:more`,
+        text: `… ${span.diffLines.length - 400} more lines (open in browser for full diff)`,
+        last: true,
+        compact: true,
+      };
+    }
+    const fileIdx = rowIndex - 1 - span.extraAfter;
+    const f = layout.files[fileIdx];
+    return { kind: "file-header", key: `fh:${fileIdx}:${f.path || ""}`, file: f, open: false, first: fileIdx === 0 };
+  }
+
+  filesRowKey(layout, rowIndex) {
+    if (rowIndex === 0) return "title";
+    if (rowIndex === layout.totalRows - 1) return "bottom-pad";
+    if (layout.emptyRow) return layout.emptyRow.key;
+    if (rowIndex === layout.statusRow) return layout.statusKey;
+    const spans = layout.openSpans;
+    if (!spans.length) {
+      const fileIdx = rowIndex - 1;
+      return `fh:${fileIdx}:${layout.files[fileIdx]?.path || ""}`;
+    }
+    let lo = 0, hi = spans.length - 1, hit = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (spans[mid].headerRow <= rowIndex) { hit = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    if (hit < 0) {
+      const fileIdx = rowIndex - 1;
+      return `fh:${fileIdx}:${layout.files[fileIdx]?.path || ""}`;
+    }
+    const span = spans[hit];
+    if (rowIndex === span.headerRow) return `fh:${span.fileIdx}:${span.path}`;
+    if (rowIndex <= span.headerRow + span.bodyCount) {
+      const offset = rowIndex - span.headerRow - 1;
+      if (span.msgText) return `fm:${span.fileIdx}:${span.msgKind}`;
+      if (offset < span.shownCount) return `dl:${span.fileIdx}:${offset}`;
+      return `fm:${span.fileIdx}:more`;
+    }
+    const fileIdx = rowIndex - 1 - span.extraAfter;
+    return `fh:${fileIdx}:${layout.files[fileIdx]?.path || ""}`;
+  }
+
+  onFilesRowClick(key, cx) {
+    if (!key || !key.startsWith("fh:")) return;
+    const files = this.pr?.files ?? [];
+    const sep = key.indexOf(":", 3);
+    let f = null;
+    if (sep > 3) {
+      const idx = Number(key.slice(3, sep));
+      if (Number.isInteger(idx) && idx >= 0 && idx < files.length) f = files[idx];
+    }
+    if (!f) {
+      const path = sep > 3 ? key.slice(sep + 1) : key.slice(3);
+      f = files.find((x) => x.path === path) ?? null;
+    }
+    if (!f) return;
+    const path = f.path;
+    if (this.openFiles.has(path)) {
+      this.openFiles.delete(path);
+    } else {
+      this.openFiles.add(path);
+      this.loadDiff(cx);
+      if (!this.diffMap?.has(path) && f.hasPatch === false && (f.additions > 0 || f.deletions > 0)) {
+        this.loadFileDiffLocal(f, cx);
+      }
+    }
+    this.invalidateFilesRows();
+    cx.notify();
+  }
+
+  renderFilesRow(row, gh, mono, maxPageW, title, p, labels, wideSidebar, labelPill) {
+    if (row.kind === "title") {
+      return div().w_full().flex().justify_center().px(24).pt(20).pb(16).child(
+        v_flex().w_full().max_w(maxPageW).gap(8).pb(12).border_b(1).border_color(gh.borderMuted)
+          .child(h_flex().w_full().gap(8).flex_wrap().items_baseline()
+            .child(div().text_size(24).font_semibold().line_height(1.25).text_color(gh.fgStrong).child(title))
+            .child(div().text_size(24).text_color(gh.fgMuted).child(`#${p.number ?? ""}`)))
+          .when(labels.length > 0 && !wideSidebar, (x) => x.child(h_flex().gap(6).flex_wrap().children(labels.map((l, i) => labelPill(l, `ghvl-${i}`)))))
+      );
+    }
+    if (row.kind === "spacer") {
+      return div().w_full().h(20);
+    }
+    if (row.kind === "empty") {
+      return div().w_full().flex().justify_center().px(24).child(
+        div().w_full().max_w(1012).p(24).text_color(gh.fgMuted).child(row.text)
+      );
+    }
+    if (row.kind === "status") {
+      return div().w_full().flex().justify_center().px(24).pt(10).child(
+        div().w_full().max_w(1012).px(14).py(8).text_size(12).text_color(gh.fgMuted).child(row.text)
+      );
+    }
+    if (row.kind === "file-header") {
+      const f = row.file;
       const badge = f.changeType === "ADDED" ? ["A", gh.addFg]
         : f.changeType === "DELETED" ? ["D", gh.delFg]
         : f.changeType === "RENAMED" ? ["R", gh.link]
         : ["M", gh.warnFg];
-      const fileBody = this.wrapCollapsible(fileKey, open, () =>
-        v_flex().border_t(1).border_color(gh.border).bg(gh.canvas).py(4).font_family(settings().font_family ?? "JetBrains Mono").text_size(12)
-          .when(this.diffLoading && !diffLines, (d) => d.child(div().px(14).py(10).text_color(gh.fgMuted).child("Loading diff…")))
-          .when(!this.diffLoading && !diffLines, (d) => d.child(div().px(14).py(10).text_color(gh.fgMuted).child("No text diff available")))
-          .when(Boolean(diffLines), (d) => d.children(diffLines.slice(0, 400).map((line, li) => {
-            const isAdd = line.startsWith("+") && !line.startsWith("+++");
-            const isDel = line.startsWith("-") && !line.startsWith("---");
-            const isHunk = line.startsWith("@@");
-            return div().id(`dl-${idx}-${li}`).w_full().px(14).py(1.5)
-              .when(isAdd, (x) => x.bg(gh.addBg).text_color(gh.fgStrong))
-              .when(isDel, (x) => x.bg(gh.delBg).text_color(gh.fgStrong))
-              .when(isHunk, (x) => x.bg(gh.branchBg).text_color(gh.branchFg))
-              .when(!isAdd && !isDel && !isHunk, (x) => x.text_color(gh.fgMuted))
-              .child(line || " ");
-          })))
-          .when((diffLines?.length ?? 0) > 400, (d) => d.child(div().px(14).py(8).text_color(gh.fgMuted).child(`… ${diffLines.length - 400} more lines (open in browser for full diff)`))),
-        Math.min(360, (diffLines?.length || 12) * 20));
-      return v_flex().id(`prf-${idx}`).flex_none().w_full().rounded(6).border_1().border_color(gh.border).bg(gh.canvas).overflow_hidden()
-        .child(h_flex().id(`prfh-${idx}`).px(14).py(9).gap(8).items_center().bg(gh.surface).cursor_pointer().hover((s) => s.bg(gh.hover))
-          .on_click((_e, cx2) => this.toggleCollapsible(fileKey, open, (v) => {
-            if (v) { this.openFiles.add(f.path); this.loadDiff(cx2); }
-            else this.openFiles.delete(f.path);
-          }, cx2))
-          .child(div().flex_none().w(12).text_size(11).text_color(gh.fgMuted).child(open ? "▾" : "▸"))
+      return div().w_full().flex().justify_center().px(24).when(!row.first, (el) => el.pt(10)).child(
+        h_flex().w_full().max_w(1012).px(14).py(9).gap(8).items_center().bg(gh.surface)
+          .border_1().border_color(gh.border)
+          .when(!row.open, (el) => el.rounded(6))
+          .when(row.open, (el) => el.rounded_t(6))
+          .cursor_pointer().hover((s) => s.bg(gh.hover))
+          .child(div().flex_none().w(12).text_size(11).text_color(gh.fgMuted).child(row.open ? "▾" : "▸"))
           .child(div().w(16).flex_none().text_size(11).font_semibold().text_color(badge[1]).child(badge[0]))
-          .child(div().flex_1().min_w(0).truncate().font_family(settings().font_family ?? "JetBrains Mono").text_size(12.5).text_color(gh.fgStrong).child(f.path))
+          .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(12.5).text_color(gh.fgStrong)
+            .child(f.previousPath ? `${f.previousPath} → ${f.path}` : f.path))
           .when(f.additions > 0, (el) => el.child(div().flex_none().text_size(12).font_semibold().text_color(gh.addFg).child(`+${f.additions}`)))
-          .when(f.deletions > 0, (el) => el.child(div().flex_none().text_size(12).font_semibold().text_color(gh.delFg).child(`−${f.deletions}`))))
-        .when(Boolean(fileBody), (el) => el.child(fileBody));
-    }));
+          .when(f.deletions > 0, (el) => el.child(div().flex_none().text_size(12).font_semibold().text_color(gh.delFg).child(`−${f.deletions}`)))
+      );
+    }
+    if (row.kind === "file-msg") {
+      return div().w_full().flex().justify_center().px(24).child(
+        div().w_full().max_w(1012).bg(gh.canvas).border_l(1).border_r(1).border_color(gh.border)
+          .when(row.last, (el) => el.border_b(1).rounded_b(6))
+          .px(14).py(row.compact ? 8 : 10).font_family(mono).text_size(12).text_color(gh.fgMuted)
+          .child(row.text)
+      );
+    }
+    // kind === "diff-line"
+    const raw = row.line || " ";
+    const text = raw.length > 2000 ? `${raw.slice(0, 2000)}…` : raw;
+    const isAdd = raw.startsWith("+") && !raw.startsWith("+++");
+    const isDel = raw.startsWith("-") && !raw.startsWith("---");
+    const isHunk = raw.startsWith("@@");
+    return div().w_full().flex().justify_center().px(24).child(
+      div().w_full().max_w(1012).bg(gh.canvas).border_l(1).border_r(1).border_color(gh.border)
+        .when(row.firstLine, (el) => el.pt(4))
+        .when(row.last, (el) => el.pb(4).border_b(1).rounded_b(6))
+        .child(
+          div().w_full().px(14).py(1.5).font_family(mono).text_size(12)
+            .when(isAdd, (x) => x.bg(gh.addBg).text_color(gh.fgStrong))
+            .when(isDel, (x) => x.bg(gh.delBg).text_color(gh.fgStrong))
+            .when(isHunk, (x) => x.bg(gh.branchBg).text_color(gh.branchFg))
+            .when(!isAdd && !isDel && !isHunk, (x) => x.text_color(gh.fgMuted))
+            .child(text)
+        )
+    );
+  }
+
+  renderFilesBody(gh, mono, maxPageW, title, p, labels, wideSidebar, labelPill, cx) {
+    const layout = this.getFilesLayout();
+    return v_flex().id("gh-view-scroll-files").size_full().min_h(0)
+      .when(Boolean(this.diffError), (el) => el.child(
+        div().flex_none().w_full().flex().justify_center().px(24).pt(16).child(
+          h_flex().id("ghv-diff-error").w_full().max_w(1012).px(14).py(10).gap(10).items_center().rounded(6)
+            .bg(gh.delBg).border_1().border_color(gh.delFg)
+            .child(div().flex_1().min_w(0).text_size(12.5).text_color(gh.delFg).child(`Couldn't load diff: ${this.diffError}`))
+            .child(div().id("ghv-diff-retry").flex_none().px(10).py(4).rounded(5)
+              .bg(gh.surface).border_1().border_color(gh.border).text_size(12).font_medium().text_color(gh.fgStrong)
+              .cursor_pointer().hover((s) => s.bg(gh.hover))
+              .on_click((_e, cx2) => this.loadDiff(cx2, { force: true }))
+              .child("Retry"))
+        )
+      ))
+      .child(
+        v_flex().relative().flex_1().min_h(0).w_full()
+          .child(
+            list(
+              "gh-view-files-list",
+              layout.totalRows,
+              (i) => this.filesRowKey(layout, i),
+              (i) => this.renderFilesRow(this.resolveFilesRow(layout, i), gh, mono, maxPageW, title, p, labels, wideSidebar, labelPill),
+            )
+              .size_full()
+              .on_item_click((key, cx2) => this.onFilesRowClick(key, cx2))
+          )
+          .child(Scrollbar.vertical("gh-view-files-list").absolute().inset_0())
+      );
   }
 
   render(cx) {
@@ -7008,41 +7500,43 @@ export default class GhView extends RichView {
       // Main Scrollable Body
       // -----------------------------------------------------------------------
       .child(div().flex_1().min_h(0).w_full().overflow_hidden().child(
-        v_flex().id(this.tab === "files" ? "gh-view-scroll-files" : this.tab === "commits" ? "gh-view-scroll-commits" : "gh-view-scroll-conv")
-          .size_full().overflow_y_scrollbar()
-          .track_scroll(this.tab === "files" ? this.filesScroll : this.tab === "commits" ? this.commitsScroll : this.convScroll)
-          .px(24).py(20).gap(16).items_center()
-        .when(this.loading && !this.issue, (el) => el.child(div().p(24).text_color(gh.fgMuted).child("Loading from GitHub…")))
-        .when(Boolean(this.error), (el) => el.child(
-          div().p(14).w_full().max_w(maxPageW).rounded(6).bg(gh.delBg).border_1().border_color(gh.delFg)
-            .text_color(gh.delFg).child(`Couldn't load: ${this.error}`)
-        ))
-        .when(Boolean(this.issue), (el) => el
-          // Full page title + labels header (when scrolled to top)
-          .child(v_flex().flex_none().w_full().max_w(maxPageW).gap(8).pb(12).border_b(1).border_color(gh.borderMuted)
-            .when(!isPr && Boolean(this.parentIssue), (el) => {
-              const par = this.parentIssue;
-              const sameRepo = String(par.repoName || "").toLowerCase() === String(p.repoName || "").toLowerCase();
-              const closed = par.state === "CLOSED";
-              return el.child(h_flex().id("ghv-parent-crumb").gap(6).items_center().text_size(12).text_color(gh.fgMuted)
-                .cursor_pointer().hover((s) => s.text_color(gh.link))
-                .on_click(() => openGhTab("issue", {
-                  repoName: par.repoName,
-                  repo: sameRepo ? (this.p?.repo || null) : null,
-                  number: par.number,
-                  title: par.title,
-                  url: par.url,
-                }))
-                .child(svg(closed ? ICON.issueClosed : ICON.issueOpen).size(13).flex_none().text_color(closed ? gh.mergedIcon : gh.openIcon))
-                .child(div().truncate().font_medium().child(par.title))
-                .child(div().flex_none().child(`#${par.number}`)));
-            })
-            .child(h_flex().w_full().gap(8).flex_wrap().items_baseline()
-              .child(div().text_size(24).font_semibold().line_height(1.25).text_color(gh.fgStrong).child(title))
-              .child(div().text_size(24).text_color(gh.fgMuted).child(`#${p.number ?? ""}`)))
-            .when(labels.length > 0 && !wideSidebar, (x) => x.child(h_flex().gap(6).flex_wrap().children(labels.map((l, i) => labelPill(l, `ghvl-${i}`))))))
-          // Conversation tab (two-column with GitHub sidebar when wide, stacked when narrow)
-          .when(this.tab === "conversation", (conv) => {
+        this.tab === "files" && Boolean(this.issue) && !this.error
+          ? this.renderFilesBody(gh, mono, maxPageW, title, p, labels, wideSidebar, labelPill, cx)
+          : v_flex().id(this.tab === "commits" ? "gh-view-scroll-commits" : "gh-view-scroll-conv")
+              .size_full().overflow_y_scrollbar()
+              .track_scroll(this.tab === "commits" ? this.commitsScroll : this.convScroll)
+              .px(24).py(20).gap(16).items_center()
+            .when(this.loading && !this.issue, (el) => el.child(div().p(24).text_color(gh.fgMuted).child("Loading from GitHub…")))
+            .when(Boolean(this.error), (el) => el.child(
+              div().p(14).w_full().max_w(maxPageW).rounded(6).bg(gh.delBg).border_1().border_color(gh.delFg)
+                .text_color(gh.delFg).child(`Couldn't load: ${this.error}`)
+            ))
+            .when(Boolean(this.issue), (el) => el
+              // Full page title + labels header (when scrolled to top)
+              .child(v_flex().flex_none().w_full().max_w(maxPageW).gap(8).pb(12).border_b(1).border_color(gh.borderMuted)
+                .when(!isPr && Boolean(this.parentIssue), (el) => {
+                  const par = this.parentIssue;
+                  const sameRepo = String(par.repoName || "").toLowerCase() === String(p.repoName || "").toLowerCase();
+                  const closed = par.state === "CLOSED";
+                  return el.child(h_flex().id("ghv-parent-crumb").gap(6).items_center().text_size(12).text_color(gh.fgMuted)
+                    .cursor_pointer().hover((s) => s.text_color(gh.link))
+                    .on_click(() => openGhTab("issue", {
+                      repoName: par.repoName,
+                      repo: sameRepo ? (this.p?.repo || null) : null,
+                      number: par.number,
+                      title: par.title,
+                      url: par.url,
+                    }))
+                    .child(svg(closed ? ICON.issueClosed : ICON.issueOpen).size(13).flex_none().text_color(closed ? gh.mergedIcon : gh.openIcon))
+                    .child(div().truncate().font_medium().child(par.title))
+                    .child(div().flex_none().child(`#${par.number}`)));
+                })
+                .child(h_flex().w_full().gap(8).flex_wrap().items_baseline()
+                  .child(div().text_size(24).font_semibold().line_height(1.25).text_color(gh.fgStrong).child(title))
+                  .child(div().text_size(24).text_color(gh.fgMuted).child(`#${p.number ?? ""}`)))
+                .when(labels.length > 0 && !wideSidebar, (x) => x.child(h_flex().gap(6).flex_wrap().children(labels.map((l, i) => labelPill(l, `ghvl-${i}`))))))
+              // Conversation tab (two-column with GitHub sidebar when wide, stacked when narrow)
+              .when(this.tab === "conversation", (conv) => {
             const timelineCol = v_flex().min_w(0).w_full().gap(0)
               .when(wideSidebar, (el) => el.flex_1())
               .when(!wideSidebar, (el) => el.flex_none())
@@ -7222,10 +7716,8 @@ export default class GhView extends RichView {
                 .child(this.renderSidebar(isPr, gh, mono, cx, true))
             );
           })
-          // Commits tab
-          .when(this.tab === "commits", (cm) => cm.child(this.renderCommitsTab(gh, cx)))
-          // Files Changed tab
-          .when(this.tab === "files", (f) => f.child(this.renderFilesTab(gh, cx))))))
+              // Commits tab
+              .when(this.tab === "commits", (cm) => cm.child(this.renderCommitsTab(gh, cx))))))
       // Subtle transient error banner if a task checkbox API mutation fails
       .when(Boolean(this.taskError), (el) => el.child(
         h_flex().id("ghv-task-err").flex_none().w_full().px(16).py(8).gap(10).items_center()

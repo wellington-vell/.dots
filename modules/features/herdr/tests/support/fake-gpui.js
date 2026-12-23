@@ -35,6 +35,12 @@ export const v_virtual_list = (id, count, _size, key, draw) => {
   for (let i = 0; i < Math.min(count, 30); i++) key(i);
   return element("list", id).children(draw({ start: 0, end: Math.min(count, 30) }));
 };
+export const list = (id, count, key, draw) => {
+  const out = [];
+  const n = Math.min(count, 30);
+  for (let i = 0; i < n; i++) { key(i); out.push(draw(i)); }
+  return element("list", id).children(out);
+};
 
 class State {
   static new(options = {}) { const s = new this(); s.options = options; s.text = options.value ?? ""; s.on_ = {}; return s; }

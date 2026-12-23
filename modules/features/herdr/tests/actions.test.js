@@ -219,3 +219,56 @@ test("file-view: html links open in file-view and render preview with a browser 
   click(tree, "v-html-browser");
   assert.ok(ran().some((c) => c === "xdg-open /tmp/vistas-01.html"), ran().join("; "));
 });
+
+test("github-view: large Files changed tab virtualizes rows and toggles file diffs on click", async () => {
+  const files = Array.from({ length: 3000 }, (_, i) => ({
+    path: `src/file-${i}.js`,
+    previousPath: null,
+    additions: 2,
+    deletions: 1,
+    changeType: "MODIFIED",
+    hasPatch: true,
+  }));
+  const m = await pullRequest({ code: 0, stdout: "[]", stderr: "" });
+  const v = m.view;
+  v.loading = false;
+  v.error = null;
+  v.tab = "files";
+  v.pr = { ...v.pr, changedFiles: 3000, files };
+  v.diffLoaded = true;
+  v.diffMap = new Map([["src/file-0.js", ["@@ -1,2 +1,3 @@", "-old", "+new"]]]);
+  v.invalidateFilesRows();
+
+  const tree = m.render();
+  const walk = (el, out = []) => {
+    if (!el?.$) return out;
+    out.push(el.$);
+    for (const c of el.$.children) walk(c, out);
+    return out;
+  };
+  const nodes = walk(tree);
+  const listNode = nodes.find((n) => n.tag === "list" && n.args[0] === "gh-view-files-list");
+  assert.ok(listNode, "expected virtualized list gh-view-files-list");
+  assert.equal(listNode.children.length, 30, "only visible slice should be rendered");
+  assert.equal(v.getFilesLayout().totalRows, 3002); // title + 3000 files + bottom spacer
+
+  const onItemClick = listNode.calls.find(([c]) => c === "on_item_click")?.[1]?.[0];
+  assert.ok(onItemClick, "expected on_item_click handler on files list");
+  onItemClick("fh:0:src/file-0.js", m.cx);
+  assert.ok(v.openFiles.has("src/file-0.js"));
+  const openLayout = v.getFilesLayout();
+  assert.equal(openLayout.totalRows, 3005); // +3 diff lines
+  assert.equal(v.resolveFilesRow(openLayout, 1).kind, "file-header");
+  assert.equal(v.resolveFilesRow(openLayout, 2).kind, "diff-line");
+  assert.equal(v.resolveFilesRow(openLayout, 4).last, true);
+  assert.equal(v.resolveFilesRow(openLayout, 5).file.path, "src/file-1.js");
+
+  // Clicking a diff line should not collapse the file.
+  onItemClick("dl:0:0", m.cx);
+  assert.ok(v.openFiles.has("src/file-0.js"));
+
+  // Clicking the file header again collapses it.
+  onItemClick("fh:0:src/file-0.js", m.cx);
+  assert.ok(!v.openFiles.has("src/file-0.js"));
+  assert.equal(v.getFilesLayout().totalRows, 3002);
+});
