@@ -29,6 +29,7 @@
       sbx
       vlc
       youtube-music
+      blender
       libreoffice
       toolchains
       agents
