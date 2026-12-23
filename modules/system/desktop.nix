@@ -32,7 +32,6 @@
       libreoffice
       toolchains
       agents
-      video-transcribe
       playwright
       android
     ];

@@ -1,5 +1,6 @@
 {
   inputs,
+  self,
   ...
 }:
 {
@@ -112,7 +113,25 @@
 
       hjem.extraModules = [
         {
-          files.".claude/keybindings.json".source = claudeKeybindings;
+          files = {
+            ".claude/keybindings.json".source = claudeKeybindings;
+            # Agent skill: transcript of an online video, from captions or local
+            # whisper.cpp. SKILL.md invokes the script by its ~/.claude path so
+            # agents reading ~/.agents share the same copy.
+            ".agents/skills/video-transcribe/SKILL.md" = {
+              source = "${self}/harness/skills/video-transcribe/SKILL.md";
+              type = "copy";
+            };
+            ".claude/skills/video-transcribe/SKILL.md" = {
+              source = "${self}/harness/skills/video-transcribe/SKILL.md";
+              type = "copy";
+            };
+            ".claude/skills/video-transcribe/scripts/transcribe.sh" = {
+              source = "${self}/harness/skills/video-transcribe/scripts/transcribe.sh";
+              type = "copy";
+              permissions = "755";
+            };
+          };
         }
       ];
 
