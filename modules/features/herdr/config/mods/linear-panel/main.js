@@ -6,7 +6,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, panes, shared, setShared, theme, run, props, openOverlay, } from "herdr";
 import { published } from "./lib/published.js";
-import { openLinearTab } from "./lib/issue-tabs.js";
+import { openGhTab, openLinearTab } from "./lib/issue-tabs.js";
 import { renderSettingsPicker } from "./lib/settings-picker.js";
 
 const TYPE_RANK = { started: 0, unstarted: 1, triage: 2, backlog: 3 };
@@ -72,7 +72,9 @@ export default class Linear extends View {
       choices: [{ id: "everyMin", label: "Check every", options: [5, 10, 15, 30].map((m) => ({ id: m, label: `${m}m` })) }],
     });
     const data = published("hub.linear") ?? {};
-    const prs = published("hub.github")?.prs ?? [];
+    const gh = published("hub.github");
+    const prs = gh?.prs ?? [];
+    const repoPaths = new Map(Object.values(gh?.repos ?? {}).map((r) => [String(r.name || "").toLowerCase(), r.repo]));
     const allPanes = panes(), allSpaces = spaces();
     const allIssues = [...(data.issues ?? [])];
     const teamNames = [...new Set([...(data.teams ?? []), ...allIssues.map((i) => i.team).filter(Boolean)])];
@@ -106,6 +108,7 @@ export default class Linear extends View {
       const pr = link && prs.find((p) => p.branch === link.branch);
       const pri = PRIORITY[i.priority];
       const meta = i.assignee || "";
+      const linked = i.github?.find((g) => g.kind === "pr" && g.state !== "CLOSED");
       return v_flex().id(`li-${i.identifier}`).w_full().px(14).py(8).gap(4).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(() => openLinearTab(i))
         .child(h_flex().gap(8).items_center()
           .child(div().flex_none().text_size(11).text_color(t.dim).child(i.identifier))
@@ -119,7 +122,15 @@ export default class Linear extends View {
           .child(div().flex_1().min_w(0).truncate().child(`${link.space.name} › ${link.tab.name}${link.tab.status ? ` · ${link.tab.status === "blocked" ? "needs you" : link.tab.status}` : ""}`))
           .when(Boolean(pr), (el) => el.child(div().flex_none().text_color(pr.ci === "fail" ? t.blocked : pr.ci === "pass" ? t.done : t.muted)
             .child(`#${pr.number} ${pr.ci === "fail" ? "✗" : pr.ci === "pass" ? "✓" : "⋯"}`)))))
-        .when(!link && Boolean(meta), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(meta)));
+        .when(!link && Boolean(meta || linked), (el) => el.child(h_flex().gap(8).items_center().text_size(11).text_color(t.dim)
+          .child(div().flex_1().min_w(0).truncate().child(meta))
+          .when(Boolean(linked), (el) => el.child(div().id(`li-pr-${i.identifier}`).flex_none()
+            .text_color(linked.state !== "OPEN" ? t.dim : linked.ci === "fail" ? t.blocked : linked.ci === "pass" ? t.done : t.muted)
+            .hover((s) => s.text_color(t.foreground))
+            .tooltip(`${linked.repoName}#${linked.number} · ${linked.title}`)
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => { cx.stop_propagation(); openGhTab("pr", { ...linked, repo: repoPaths.get(linked.repoName.toLowerCase()) ?? null }); })
+            .child(`#${linked.number}${linked.state === "MERGED" ? " merged" : linked.ci === "fail" ? " ✗" : linked.ci === "pass" ? " ✓" : ""}`)))));
     };
 
     const section = (g) => {

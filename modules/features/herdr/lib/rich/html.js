@@ -403,6 +403,19 @@ function serializeInline(nodes) {
       if (inner) out += `<kbd>${escapeHtmlText(inner)}</kbd>`;
       continue;
     }
+    if (tag === "select") {
+      const opts = (node.children ?? [])
+        .filter((c) => c.type === "element" && c.tag === "option" && !isHiddenNode(c))
+        .map((c) => plainTextOf(c).replace(/\s+/g, " ").trim())
+        .filter(Boolean);
+      if (opts.length) out += ` <code>${escapeHtmlText(opts.join(" | "))}</code> `;
+      continue;
+    }
+    if (tag === "button") {
+      const label = plainTextOf(node).replace(/\s+/g, " ").trim();
+      if (label) out += ` <code>${escapeHtmlText(label)}</code> `;
+      continue;
+    }
     if (tag === "a") {
       const href = String(node.attrs?.href || "").trim();
       const label = plainTextOf(node).replace(/\s+/g, " ").trim();
@@ -780,8 +793,34 @@ export function parseHtmlDocument(html) {
   // Start from <body> if present, else root children
   const body = findBody(tree);
   const blocks = convertChildren(body ? body.children : tree.children);
+  const isDynamic = detectDynamicHtml(tree);
+  const hasInlineSvg = hasTag(body || tree, "svg");
 
-  return { title, blocks, mediaList, hasGallery };
+  return { title, blocks, mediaList, hasGallery, isDynamic, hasInlineSvg };
+}
+
+const DOM_SCRIPT_RE = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|createElement|appendChild|replaceChildren|textContent|document\.write|createRoot|ReactDOM|hydrateRoot)\b/;
+
+function detectDynamicHtml(node) {
+  if (!node) return false;
+  if (node.type === "element" && node.tag === "script") {
+    if (node.attrs?.src) return true;
+    const code = (node.children ?? []).map((c) => c.text || "").join("");
+    if (DOM_SCRIPT_RE.test(code)) return true;
+  }
+  for (const c of node.children ?? []) {
+    if (detectDynamicHtml(c)) return true;
+  }
+  return false;
+}
+
+function hasTag(node, tagName) {
+  if (!node) return false;
+  if (node.type === "element" && !isHiddenNode(node) && node.tag === tagName) return true;
+  for (const c of node.children ?? []) {
+    if (hasTag(c, tagName)) return true;
+  }
+  return false;
 }
 
 function findTitle(node) {

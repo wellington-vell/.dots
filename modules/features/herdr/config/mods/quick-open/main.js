@@ -6,11 +6,13 @@ import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { exec, theme, props, closeOverlay, shared, setShared, checking } from "herdr";
 import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
-import { openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
+import { openGhTab, openGhInsightsTab, openLinearTab } from "./lib/issue-tabs.js";
+import { linearCacheSearch, linearEnabled } from "./lib/linear-cache.js";
 import { ghCacheQuery } from "./lib/gh-cache.js";
 import { location } from "./lib/workspace.js";
 
 const MAX_SHOWN = 60;
+const LINEAR_ID = /^[a-z][a-z0-9]*-\d+$/i;
 const RECENT_KEY = "hub.quickOpen.recent";
 
 function readRecent(root) {
@@ -123,28 +125,34 @@ function renderMatchedText(text, indexSet, offset, baseColor, hiColor) {
   );
 }
 
-function repoEntryForRoot(root) {
-  if (!root) return null;
-  const repos = shared("hub.github")?.repos ?? {};
-  let best = null;
-  for (const [rpath, entry] of Object.entries(repos)) {
-    if ((root === rpath || root.startsWith(`${rpath}/`)) && (!best || rpath.length > best.repo.length)) {
-      best = entry;
+function repoEntryForRoot(root, spaceId) {
+  const gh = shared("hub.github");
+  const repos = gh?.repos ?? {};
+  if (root) {
+    let best = null;
+    for (const [rpath, entry] of Object.entries(repos)) {
+      if ((root === rpath || root.startsWith(`${rpath}/`)) && (!best || rpath.length > best.repo.length)) {
+        best = entry;
+      }
     }
+    if (best) return best;
   }
-  return best;
+  const mapped = spaceId ? gh?.spaceRepos?.[spaceId] : null;
+  return mapped && repos[mapped] ? repos[mapped] : null;
 }
 
 export default class QuickOpen extends View {
   init(_props, cx) {
     const loc = location();
     this.root = loc.cwd;
+    this.space = loc.space;
     this.on = loc.on;
     this.rawQuery = "";
     this.allFiles = [];
     this.recent = readRecent(this.root);
     this.filtered = [];
     this.ghItems = [];
+    this.linearHit = null; // the Linear issue whose identifier was typed, listed above the files
     this.ghLoading = false;
     this.ghSeq = 0;
     this.ghDebounceSeq = 0;
@@ -155,7 +163,7 @@ export default class QuickOpen extends View {
     this.scroll = ScrollHandle.new();
     this.handle = cx.focus_handle();
 
-    this.input = InputState.new({ placeholder: "Go to file… (boot.nix:8) or # for GitHub issues & PRs" });
+    this.input = InputState.new({ placeholder: "Go to file… (boot.nix:8) # for issues & PRs, or ENG-123" });
     this.input.on("change", (_e, cx) => {
       this.rawQuery = this.input.value();
       this.at = 0;
@@ -163,6 +171,7 @@ export default class QuickOpen extends View {
         this.scheduleGhSearch(cx);
       } else {
         this.recompute();
+        this.lookUpLinear(cx);
       }
       this.scroll.scroll_to_item(0);
       cx.notify();
@@ -261,11 +270,26 @@ export default class QuickOpen extends View {
     return (this.rawQuery ?? "").trimStart().startsWith("#");
   }
 
+  // `ENG-123` may name a Linear issue as well as part of a file.
+  lookUpLinear(cx) {
+    const id = this.rawQuery.trim();
+    this.linearHit = null;
+    if (!LINEAR_ID.test(id) || checking() || !linearEnabled()) return;
+    cx.spawn(async (cx2) => {
+      const res = await linearCacheSearch(id, 1);
+      const hit = res.items?.[0];
+      if (this.rawQuery.trim() !== id || hit?.identifier.toUpperCase() !== id.toUpperCase()) return;
+      this.linearHit = { qoKind: "linear", issue: hit };
+      if (this.at > 0) this.at++; // the row chosen meanwhile moved down one
+      cx2.notify();
+    });
+  }
+
   scheduleGhSearch(cx) {
     const dseq = ++this.ghDebounceSeq;
     const raw = (this.rawQuery ?? "").trimStart().slice(1).trim();
-    const entry = repoEntryForRoot(this.root);
-    if (!entry?.name || checking()) {
+    const entry = repoEntryForRoot(this.root, this.space);
+    if ((!entry?.name && !linearEnabled()) || checking()) {
       this.ghItems = [];
       this.ghLoading = false;
       return;
@@ -287,17 +311,21 @@ export default class QuickOpen extends View {
 
     cx.spawn(async (cx2) => {
       try {
-        const res = await ghCacheQuery(entry.name, {
-          tab: "all",
-          q,
-          page: 1,
-          pageSize: 25,
-          repoPath: entry.repo,
-          cwd: entry.repo,
-        });
+        // Linear's issues follow GitHub's, for words only: `label:` and the like mean GitHub's.
+        const [res, linear] = await Promise.all([
+          entry?.name ? ghCacheQuery(entry.name, {
+            tab: "all",
+            q,
+            page: 1,
+            pageSize: 25,
+            repoPath: entry.repo,
+            cwd: entry.repo,
+          }) : null,
+          raw && !/^\d+$/.test(raw) && !/(?:^|\s)-?[a-z-]+:/i.test(raw) && linearEnabled() ? linearCacheSearch(raw, 10) : null,
+        ]);
         if (this.ghSeq !== seq) return;
         const list = [];
-        if (wantsInsights) {
+        if (wantsInsights && entry?.name) {
           list.push({
             qoKind: "gh-insights",
             entry,
@@ -309,6 +337,9 @@ export default class QuickOpen extends View {
             list.push({ qoKind: "gh-item", item: it });
           }
         }
+        const found = (linear?.items ?? []).map((issue) => ({ qoKind: "linear", issue }));
+        if (LINEAR_ID.test(raw)) list.unshift(...found);
+        else list.push(...found);
         this.ghItems = list;
         if (this.at >= this.ghItems.length) this.at = Math.max(0, this.ghItems.length - 1);
       } catch {
@@ -323,7 +354,7 @@ export default class QuickOpen extends View {
   }
 
   activeList() {
-    return this.isGhMode() ? this.ghItems : this.filtered;
+    return this.isGhMode() ? this.ghItems : this.linearHit ? [this.linearHit, ...this.filtered] : this.filtered;
   }
 
   move(delta, cx) {
@@ -340,6 +371,11 @@ export default class QuickOpen extends View {
     if (item.qoKind === "gh-insights") {
       this.dismiss();
       openGhInsightsTab(item.entry);
+      return;
+    }
+    if (item.qoKind === "linear") {
+      this.dismiss();
+      openLinearTab(item.issue);
       return;
     }
     if (item.qoKind === "gh-item") {
@@ -455,6 +491,18 @@ export default class QuickOpen extends View {
               .when(Boolean(it.author), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(it.author)))
               .child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(9.5).font_semibold().text_color(ic.color).child(st));
           }
+          if (item.qoKind === "linear") {
+            const li = item.issue;
+            return h_flex().id(`qo-${idx}`).h(32).flex_none().px(10).gap(8).items_center().rounded(6).cursor_pointer()
+              .when(active, (el) => el.bg(t.selected))
+              .hover((s) => s.bg(active ? t.selected : t.hover))
+              .on_click((_e, cx) => this.openItem(item, cx))
+              .child(svg("assets/icons/linear.svg").size(14).flex_none().text_color(t.accent))
+              .child(div().flex_none().text_size(11.5).text_color(t.dim).child(li.identifier))
+              .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(li.title))
+              .when(Boolean(li.assignee), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(li.assignee)))
+              .child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(9.5).font_semibold().text_color(t.muted).child(li.state));
+          }
           const nameOffset = item.dir ? item.dir.length + 1 : 0;
           return h_flex()
             .id(`qo-${idx}`)
@@ -483,7 +531,7 @@ export default class QuickOpen extends View {
         .when((!this.error || ghMode) && shown.length === 0, (el) => el.child(
           div().p(14).text_size(12).text_color(t.dim).child(
             ghMode
-              ? (!ghEntry?.name ? "No GitHub repository in this space" : this.ghLoading ? "Searching GitHub cache…" : "No matching issues or PRs")
+              ? (!ghEntry?.name && !linearEnabled() ? "No GitHub repository in this space" : this.ghLoading ? "Searching the local cache…" : "No matching issues or PRs")
               : (this.loading ? "Indexing files…" : "No matching files"),
           ),
         )))
@@ -491,7 +539,7 @@ export default class QuickOpen extends View {
       .child(h_flex().h(26).flex_none().px(12).gap(12).items_center().border_t(1).border_color(t.border).bg(t.chrome).text_size(10.5).text_color(t.dim)
         .child("↑↓ navigate")
         .child("Enter open")
-        .child(ghMode ? "#insights · #123 · label:…" : ":line · # issues/PRs")
+        .child(ghMode ? "#insights · #123 · label:…" : ":line · # issues/PRs · ENG-123")
         .child("Esc close")
         .child(div().flex_1())
         .when(ghMode && Boolean(ghEntry?.name), (el) => el.child(`${ghEntry.totalIndexed ?? 0} cached`))

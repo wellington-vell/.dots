@@ -4,10 +4,20 @@ import assert from "node:assert/strict";
 import * as herdr from "herdr";
 import { mount } from "./support/mount.js";
 import { workspace } from "./support/fixture.js";
-import { CARD_W, deckLayout, pickFront } from "../config/mods/chat-bar/deck.js";
+import { CARD_W, COLLAPSED_W, ICON_W, MODES, PRIORITIES, deckLayout, modeOf, nextMode, pickFront, priorityOf, resolveMode, sortAlerts } from "../config/mods/chat-bar/deck.js";
 import { wheelStep } from "../lib/workspace.js";
 
-const find = (n, id) => (n?.$?.calls.some(([name, a]) => name === "id" && a[0] === id) ? n : (n?.$?.children ?? []).flat(9).map((c) => find(c, id)).find(Boolean));
+const find = (n, id) => {
+  if (!n?.$) return undefined;
+  if (n.$.calls.some(([name, a]) => name === "id" && a[0] === id)) return n;
+  const slots = n.$.calls.filter(([name]) => name === "trigger" || name === "content").map(([, a]) => a[0]);
+  return [...(n.$.children ?? []), ...slots].flat(9).map((c) => find(c, id)).find(Boolean);
+};
+const findTag = (n, tag, arg0) => {
+  if (!n?.$) return undefined;
+  if (n.$.tag === tag && (arg0 === undefined || n.$.args[0] === arg0)) return n;
+  return (n.$.children ?? []).flat(9).map((c) => findTag(c, tag, arg0)).find(Boolean);
+};
 const handler = (n, name) => n.$.calls.findLast(([k]) => k === name)?.[1][0];
 const wheel = (y) => ({ delta: { x: 0, y: y * 20 }, delta_lines: { x: 0, y }, touch_phase: "moved" });
 
@@ -110,4 +120,177 @@ test("chat-bar: the focus key answers the front card, then goes to the next; a d
   v.activeList = v.activeList.filter((a) => a.address !== c.order[0]); // as if it had just come in
   c.draw();
   assert.equal(v.front, mine);
+});
+
+test("priority: sortAlerts orders by urgent, recent, current space, or done", () => {
+  const items = [
+    { address: "d-old", status: "done", space: "sp0", t: 100 },
+    { address: "b-old", status: "blocked", space: "sp1", t: 200 },
+    { address: "d-new", status: "done", space: "sp1", t: 400 },
+    { address: "q-mid", status: "done", space: "sp1", t: 300, asksQuestion: true },
+    { address: "e-cur", status: "error", space: "sp0", t: 150 },
+  ];
+  const ids = (priority) => sortAlerts(items, {
+    priority,
+    at: (a) => a.t,
+    isUrgent: (a) => a.status === "blocked" || a.status === "error" || Boolean(a.asksQuestion),
+    activeSpaceId: "sp0",
+  }).map((a) => a.address);
+
+  assert.equal(priorityOf("unknown"), PRIORITIES[0].id);
+  assert.deepEqual(ids("urgent"), ["q-mid", "b-old", "e-cur", "d-new", "d-old"]);
+  assert.deepEqual(ids("recent"), ["d-new", "q-mid", "b-old", "e-cur", "d-old"]);
+  assert.deepEqual(ids("space"), ["e-cur", "d-old", "q-mid", "b-old", "d-new"]);
+  assert.deepEqual(ids("done"), ["d-new", "d-old", "q-mid", "b-old", "e-cur"]);
+});
+
+test("chat-bar: priority dropdown reorders the deck, persists the choice, and brings the top alert forward", async () => {
+  const w = workspace({ spaceCount: 2, agentCount: 5 });
+  delete w.shared["chat-bar.closed"];
+  delete w.shared["chat-bar.priority"];
+  // Give the off-screen agents distinct statuses, spaces, and arrival times.
+  const [a0, a1, a2, a3, a4] = w.agents;
+  a1.status = "done"; a1.space = "sp1";
+  a2.status = "blocked"; a2.space = "sp1";
+  a3.status = "done"; a3.space = "sp0";
+  a4.status = "error"; a4.space = "sp0";
+  // Mount with only a1..a4 off-screen (a0 is visible on the active tab).
+  const m = await mount("chat-bar", { over: w }), v = m.view;
+  // Seed timestamps and mark done agents unseen so all four are active.
+  v.booted = true;
+  v.since = {
+    [a1.address]: { status: "done", at: 400 },
+    [a2.address]: { status: "blocked", at: 300 },
+    [a3.address]: { status: "done", at: 200 },
+    [a4.address]: { status: "error", at: 100 },
+  };
+  let tree = m.render();
+  const draw = () => (tree = m.render());
+  const order = () => v.activeList.map((a) => a.address);
+
+  // Default ("urgent"): blocked/error first, newest first -> a2, a4, a1, a3.
+  assert.deepEqual(order(), [a2.address, a4.address, a1.address, a3.address]);
+  assert.equal(v.front, a2.address);
+  assert.ok(find(tree, "chat-bar-priority"), "dropdown trigger is rendered in the deck bar");
+  assert.ok(!find(tree, "chat-bar-priority-menu"), "menu is closed initially");
+
+  // Open the priority popover.
+  handler(findTag(tree, "popover", "chat-bar-priority-pop"), "on_open_change")(true, m.cx);
+  draw();
+  assert.ok(find(tree, "chat-bar-priority-menu"), "menu opens");
+
+  // Pick "done": done alerts move to the front (newest first: a1, a3, a2, a4).
+  handler(find(tree, "chat-bar-priority-done"), "on_click")({}, m.cx);
+  draw();
+  assert.equal(v.priorityOpen, false);
+  assert.equal(herdr.shared("chat-bar.priority"), "done");
+  assert.deepEqual(order(), [a1.address, a3.address, a2.address, a4.address]);
+  assert.equal(v.front, a1.address);
+
+  // Open again and pick "space": current space (sp0: a4 error, a3 done) comes first.
+  handler(findTag(tree, "popover", "chat-bar-priority-pop"), "on_open_change")(true, m.cx);
+  draw();
+  handler(find(tree, "chat-bar-priority-space"), "on_click")({}, m.cx);
+  draw();
+  assert.equal(herdr.shared("chat-bar.priority"), "space");
+  assert.deepEqual(order(), [a4.address, a3.address, a2.address, a1.address]);
+  assert.equal(v.front, a4.address);
+
+  // Pick "recent": strictly newest first (a1, a2, a3, a4).
+  handler(findTag(tree, "popover", "chat-bar-priority-pop"), "on_open_change")(true, m.cx);
+  draw();
+  handler(find(tree, "chat-bar-priority-recent"), "on_click")({}, m.cx);
+  draw();
+  assert.equal(herdr.shared("chat-bar.priority"), "recent");
+  assert.deepEqual(order(), [a1.address, a2.address, a3.address, a4.address]);
+  assert.equal(v.front, a1.address);
+});
+
+test("modes: resolveMode binds open decks to the right panel and preserves collapsed/icon", () => {
+  assert.equal(modeOf("bogus"), "open");
+  assert.deepEqual([nextMode("open"), nextMode("collapsed"), nextMode("icon")], ["collapsed", "icon", "open"]);
+  assert.equal(resolveMode({ mode: "open", panelOpen: false }), "open");
+  assert.equal(resolveMode({ mode: "open", panelOpen: true }), "collapsed");
+  assert.equal(resolveMode({ mode: "open", panelOpen: true, panelOverride: "open" }), "open");
+  assert.equal(resolveMode({ mode: "collapsed", panelOpen: false }), "collapsed");
+  assert.equal(resolveMode({ mode: "collapsed", panelOpen: true }), "collapsed");
+  assert.equal(resolveMode({ mode: "icon", panelOpen: true }), "icon");
+  assert.equal(resolveMode({ mode: "icon", panelOpen: false }), "icon");
+});
+
+test("chat-bar: states (open, collapsed, icon), hover reveal/retract, and right-panel auto-collapse", async () => {
+  const w = workspace({ agentCount: 4, status: "blocked" });
+  delete w.shared["chat-bar.closed"];
+  delete w.shared["chat-bar.mode"];
+  w.shared["layout"] = "hub";
+  w.shared["hub.layout"] = { name: "hub", narrow: false, panels: ["inbox"], panelOpen: false, panel: "inbox", headerBelow: false };
+
+  const m = await mount("chat-bar", { over: w }), v = m.view;
+  let tree = m.render();
+  const draw = () => (tree = m.render());
+  const clipW = () => find(tree, "chat-bar-clip")?.$.calls.findLast(([k]) => k === "w")?.[1][0];
+  const hover = (over) => { handler(find(tree, "chat-bar"), "on_hover")(over, m.cx); draw(); };
+
+  // Panel closed + default mode => full open deck (380px).
+  assert.equal(clipW(), CARD_W);
+  assert.ok(!find(tree, "chat-bar-icon"));
+
+  // Opening the right panel auto-collapses an "open" deck into the half-tucked drawer (196px).
+  herdr.setShared("hub.layout", { ...herdr.shared("hub.layout"), panelOpen: true });
+  draw();
+  assert.equal(clipW(), COLLAPSED_W);
+
+  // Hovering slides it out to full width; leaving retracts after the grace timer.
+  hover(true);
+  assert.equal(clipW(), CARD_W);
+  hover(false);
+  assert.equal(clipW(), CARD_W, "grace delay keeps it open briefly");
+  await m.advance(250);
+  draw();
+  assert.equal(clipW(), COLLAPSED_W, "retracts once pointer stays away");
+
+  // Closing the right panel restores full open mode automatically.
+  herdr.setShared("hub.layout", { ...herdr.shared("hub.layout"), panelOpen: false });
+  draw();
+  assert.equal(clipW(), CARD_W);
+
+  // Clicking the mode button cycles open -> collapsed -> icon -> open, retracting immediately even while hovered.
+  hover(true);
+  handler(find(tree, `chat-bar-mode-${v.front}`), "on_click")({}, m.cx);
+  draw();
+  assert.equal(herdr.shared("chat-bar.mode"), "collapsed");
+  assert.equal(clipW(), COLLAPSED_W, "suppressHover retracts immediately on manual collapse");
+
+  // Moving pointer away and back reveals the collapsed deck again.
+  hover(false);
+  await m.advance(250);
+  hover(true);
+  assert.equal(clipW(), CARD_W);
+
+  // Cycle collapsed -> icon: renders compact icon badge (46px) without card bodies.
+  handler(find(tree, `chat-bar-mode-${v.front}`), "on_click")({}, m.cx);
+  draw();
+  assert.equal(herdr.shared("chat-bar.mode"), "icon");
+  const icon = find(tree, "chat-bar-icon");
+  assert.ok(icon, "icon badge renders in icon mode");
+  assert.equal(icon.$.calls.findLast(([k]) => k === "w")?.[1][0], ICON_W);
+  assert.ok(!find(tree, "chat-bar-clip"));
+
+  // Moving pointer out and hovering the icon smoothly reveals the full deck, then retracts back to icon.
+  hover(false);
+  await m.advance(250);
+  draw();
+  assert.ok(find(tree, "chat-bar-icon"));
+  hover(true);
+  assert.equal(clipW(), CARD_W);
+  hover(false);
+  await m.advance(250);
+  draw();
+  assert.ok(find(tree, "chat-bar-icon"));
+
+  // Clicking the icon badge pins the deck back to open.
+  handler(find(tree, "chat-bar-icon"), "on_click")({}, m.cx);
+  draw();
+  assert.equal(herdr.shared("chat-bar.mode"), "open");
+  assert.equal(clipW(), CARD_W);
 });

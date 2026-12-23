@@ -84,6 +84,7 @@
     "ctrl-shift-t": "tab-bar.terminal-focus",
     "alt-r": "chat-bar.focus",
     "alt-shift-r": "chat-bar.dismiss",
+    "ctrl-alt-r": "chat-bar.mode",
     "ctrl-alt-shift-r": "status-bar.refresh-all"
   },
   "terminal": {

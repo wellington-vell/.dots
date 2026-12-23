@@ -122,8 +122,9 @@
         '';
       };
 
-      # Local SQLite + FTS5 cache CLI for GitHub Issues & PRs (shared by Herdr
-      # mods and coding agents).
+      # Local SQLite + FTS5 cache CLIs for GitHub Issues & PRs and for Linear
+      # (shared by Herdr mods and coding agents). linear-cache loads gh-cache.py
+      # from its own folder.
       ghCache = pkgs.writeShellApplication {
         name = "gh-cache";
         runtimeInputs = [
@@ -132,7 +133,16 @@
           pkgs.git
         ];
         text = ''
-          exec python3 ${./config/tools/gh-cache.py} "$@"
+          exec python3 ${./config/tools}/gh-cache.py "$@"
+        '';
+      };
+
+      # `linear` comes from PATH (system/home/cli/linear.nix).
+      linearCache = pkgs.writeShellApplication {
+        name = "linear-cache";
+        runtimeInputs = [ pkgs.python3 ];
+        text = ''
+          exec python3 ${./config/tools}/linear-cache.py "$@"
         '';
       };
 
@@ -167,6 +177,7 @@
       environment.systemPackages = [
         herdrSync
         ghCache
+        linearCache
       ];
 
       system.checks = [

@@ -8,7 +8,8 @@ import { ghTheme } from "./theme.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
 import { published } from "./lib/published.js";
 import { openGhTab } from "./lib/issue-tabs.js";
-import { ghCacheInsights, ghCacheSync } from "./lib/gh-cache.js";
+import { copyWithFeedback } from "./lib/rich/blocks.js";
+import { ghCacheInsights, ghCacheInsightsReport, ghCacheSync } from "./lib/gh-cache.js";
 
 const ICON = {
   prOpen: "assets/octicons/git-pull-request.svg",
@@ -168,6 +169,30 @@ export class InsightsView {
       } finally {
         this.syncing = false;
         this.load(cx2);
+      }
+    });
+  }
+
+  copyReport(cx) {
+    const slug = this.p?.repoName;
+    if (!slug || this.reporting || checking()) return;
+    this.reporting = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx2) => {
+      try {
+        const report = await ghCacheInsightsReport(slug, {
+          days: this.days,
+          author: this.filterAuthor || undefined,
+          label: this.filterLabel || undefined,
+          cwd: this.p?.repo || undefined,
+        });
+        copyWithFeedback(this, "report", report, cx2);
+      } catch (e) {
+        this.error = `Couldn't write the report: ${String(e?.message ?? e).slice(0, 140)}`;
+      } finally {
+        this.reporting = false;
+        cx2.notify();
       }
     });
   }
@@ -398,41 +423,167 @@ export class InsightsView {
     // --- Section: Contributors ---
     const renderContributors = () => {
       const list = d?.contributors ?? [];
-      if (!list.length) {
-        return card("card-contrib-empty", "Contributors", "", div().py(14).text_size(12).text_color(gh.fgMuted).child("No contributor activity in this period."));
-      }
-      const maxScore = Math.max(1, ...list.map((c) => c.prsMerged * 4 + c.issuesClosed * 2 + c.issuesOpened + c.comments * 0.25));
-      const rows = v_flex().gap(10).children(list.map((c, idx) => {
-        const score = c.prsMerged * 4 + c.issuesClosed * 2 + c.issuesOpened + c.comments * 0.25;
-        const activeAuthor = this.filterAuthor && this.filterAuthor.toLowerCase() === c.author.toLowerCase();
-        return v_flex().id(`ins-c-${idx}`).p(10).gap(6).rounded(6).bg(gh.canvas).border_1().cursor_pointer()
-          .border_color(activeAuthor ? gh.accent : gh.borderSubtle)
-          .hover((st) => st.border_color(gh.accent))
-          .tooltip(activeAuthor ? `Clear @${c.author} filter` : `Filter Insights by @${c.author}`)
-          .on_click((_e, cx2) => this.toggleAuthorFilter(c.author, cx2))
-          .child(h_flex().gap(10).items_center()
-            .child(div().w(22).flex_none().text_size(11).font_semibold().text_color(gh.fgSubtle).child(`#${idx + 1}`))
-            .child(svg(ICON.person).size(13).flex_none().text_color(gh.fgMuted))
-            .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().text_color(gh.fgStrong).child(`@${c.author}`))
-            .child(h_flex().flex_none().gap(12).text_size(11.5)
-              .child(div().text_color(gh.mergedIcon).child(`${fmtNum(c.prsMerged)} merged`))
-              .when(c.prsOpen > 0, (el) => el.child(div().text_color(gh.accent).child(`${c.prsOpen} open PR`)))
-              .child(div().text_color(gh.openIcon).child(`${fmtNum(c.issuesClosed)} closed`))
-              .child(div().text_color(gh.fgMuted).child(`${fmtNum(c.issuesOpened)} opened`))
-              .when(c.comments > 0, (el) => el.child(div().text_color(gh.fgMuted).child(`${fmtNum(c.comments)} comments`)))
-              .when(c.additions > 0 || c.deletions > 0, (el) => el.child(
-                h_flex().gap(4).font_family(mono).text_size(11)
-                  .child(div().text_color(gh.addFg).child(`+${fmtCompact(c.additions)}`))
-                  .child(div().text_color(gh.delFg).child(`−${fmtCompact(c.deletions)}`)),
-              ))))
-          .child(propBar(score / maxScore, gh.accent, gh.raised, 5));
-      }));
-      return card(
-        "card-contrib",
-        `Contributors (${list.length})`,
-        isWindowed ? `Activity over the last ${this.days} days` : "All-time indexed activity",
-        rows,
+      const buckets = d?.timeline ?? [];
+      const bucketDays = Math.max(1, Number(d?.period?.bucketDays || 1));
+      const spanDays = Math.max(1, buckets.length * bucketDays);
+      const scopeSuffix = this.filterAuthor ? ` · filtered to @${this.filterAuthor}` : "";
+      const windowLabel = isWindowed ? `Last ${this.days} days` : "All indexed history";
+      const bucketUnit = bucketDays === 1 ? "day" : `${bucketDays}d`;
+
+      const fmtRate = (total) => {
+        const rate = total / spanDays;
+        return rate >= 10 ? rate.toFixed(0) : rate.toFixed(1);
+      };
+
+      const renderBarChart = (idPrefix, values, color, unitLabel, chartH = 88) => {
+        if (!buckets.length) {
+          return div().py(14).text_size(12).text_color(gh.fgMuted).child("No timeline data in this period.");
+        }
+        const maxVal = Math.max(1, ...values);
+        const labelStep = buckets.length <= 10 ? 1 : buckets.length <= 18 ? 2 : Math.ceil(buckets.length / 7);
+        return v_flex().gap(6)
+          .child(h_flex().w_full().h(chartH + 10).gap(3).items_end().pt(8)
+            .children(buckets.map((b, idx) => {
+              const v = Number(values[idx] || 0);
+              const px = v > 0 ? Math.max(4, Math.round((v / maxVal) * chartH)) : 2;
+              return v_flex().id(`${idPrefix}-bar-${idx}`).flex_1().min_w(0).h_full().justify_end().items_center()
+                .tooltip(`${b.label}: ${fmtNum(v)} ${unitLabel}`)
+                .child(div().w_full().h(px).rounded(2)
+                  .bg(v > 0 ? color : gh.borderSubtle)
+                  .hover((st) => st.opacity(0.8)));
+            })))
+          .child(h_flex().w_full().justify_between().text_size(10).text_color(gh.fgSubtle)
+            .children(buckets.filter((_, i) => i % labelStep === 0 || i === buckets.length - 1)
+              .map((b, i) => div().id(`${idPrefix}-lbl-${i}`).child(b.label))));
+      };
+
+      const deltaPill = (delta) => !delta ? null : div().px(6).py(1).rounded(10)
+        .bg(delta.tone === "add" ? gh.addBg : delta.tone === "del" ? gh.delBg : gh.counterBg)
+        .text_size(10.5).font_semibold().text_color(toneColor(delta.tone))
+        .child(delta.text);
+
+      const commitVals = buckets.map((b) => Number(b.commits || 0));
+      const draftedVals = buckets.map((b) => Number(b.prsDrafted || 0));
+      const mergedVals = buckets.map((b) => Number(b.prsMerged || 0));
+      const totalCommits = g?.available ? Number(g.commits ?? commitVals.reduce((a, v) => a + v, 0)) : 0;
+      const totalDrafted = Number(s?.prsDrafted ?? draftedVals.reduce((a, v) => a + v, 0));
+      const totalMerged = Number(s?.prsMerged ?? mergedVals.reduce((a, v) => a + v, 0));
+
+      const commitsCard = card(
+        "card-contrib-commits",
+        `Commits per Day · ${fmtNum(totalCommits)}`,
+        g?.available
+          ? `avg ${fmtRate(totalCommits)}/day · ${g.activeDays ?? 0} active days · ${windowLabel}${scopeSuffix}`
+          : `Local git checkout unavailable${scopeSuffix}`,
+        g?.available
+          ? renderBarChart("ins-cc-commits", commitVals, gh.accent, bucketDays === 1 ? "commits" : `commits (${bucketUnit})`, 92)
+          : div().py(14).text_size(12).text_color(gh.fgMuted).child("Open from a local git repository to view daily commits."),
+        g?.available && isWindowed ? deltaPill(fmtDelta(totalCommits, g.commitsPrev)) : null,
       );
+
+      const draftedCard = card(
+        "card-contrib-drafted",
+        `PRs Drafted · ${fmtNum(totalDrafted)}`,
+        `${s?.prsDraftNow ?? 0} open draft now · ${windowLabel}${scopeSuffix}`,
+        renderBarChart("ins-cc-drafted", draftedVals, gh.warnFg, "PRs drafted", 86),
+        isWindowed ? deltaPill(fmtDelta(totalDrafted, s?.prsDraftedPrev)) : null,
+      );
+
+      const mergedCard = card(
+        "card-contrib-merged",
+        `PRs Merged · ${fmtNum(totalMerged)}`,
+        `${fmtRate(totalMerged)}/day avg · ${windowLabel}${scopeSuffix}`,
+        renderBarChart("ins-cc-merged", mergedVals, gh.mergedIcon, "PRs merged", 86),
+        isWindowed ? deltaPill(fmtDelta(totalMerged, s?.prsMergedPrev)) : null,
+      );
+
+      const miniSpark = (id, title, vals, total, color, rateSuffix = "") => {
+        const arr = Array.isArray(vals) && vals.length ? vals : buckets.map(() => 0);
+        const maxV = Math.max(1, ...arr);
+        let peakVal = 0;
+        let peakLbl = "";
+        for (let i = 0; i < arr.length; i++) {
+          const v = Number(arr[i] || 0);
+          if (v > peakVal) {
+            peakVal = v;
+            peakLbl = buckets[i]?.label || "";
+          }
+        }
+        const tip = peakVal > 0
+          ? `${title}: ${fmtNum(total)}${rateSuffix} · peak ${fmtNum(peakVal)} (${peakLbl})`
+          : `${title}: 0 in this period`;
+        return v_flex().id(id).flex_1().min_w(120).p(8).gap(5).rounded(6).bg(gh.surface).border_1().border_color(gh.borderSubtle)
+          .tooltip(tip)
+          .child(h_flex().items_center().justify_between().gap(6)
+            .child(div().text_size(10.5).font_medium().text_color(gh.fgMuted).child(title))
+            .child(div().font_family(mono).text_size(10.5).font_semibold().text_color(total > 0 ? color : gh.fgSubtle).child(`${fmtNum(total)}${rateSuffix}`)))
+          .child(h_flex().w_full().h(28).gap(2).items_end()
+            .children(arr.map((rawV) => {
+              const v = Number(rawV || 0);
+              const px = v > 0 ? Math.max(3, Math.round((v / maxV) * 26)) : 2;
+              return div().flex_1().min_w(0).h(px).rounded(1).bg(v > 0 ? color : gh.borderSubtle);
+            })));
+      };
+
+      const contribCard = !list.length
+        ? card("card-contrib-empty", "Contributors", "", div().py(14).text_size(12).text_color(gh.fgMuted).child("No contributor activity in this period."))
+        : (() => {
+            const maxScore = Math.max(1, ...list.map((c) => c.prsMerged * 4 + (c.prsDrafted || 0) * 1.5 + (c.commits || 0) * 0.5 + c.issuesClosed * 2 + c.issuesOpened + c.comments * 0.25));
+            const rows = v_flex().gap(10).children(list.map((c, idx) => {
+              const score = c.prsMerged * 4 + (c.prsDrafted || 0) * 1.5 + (c.commits || 0) * 0.5 + c.issuesClosed * 2 + c.issuesOpened + c.comments * 0.25;
+              const activeAuthor = this.filterAuthor && this.filterAuthor.toLowerCase() === c.author.toLowerCase();
+              const cCommits = Number(c.commits || 0);
+              const cDrafted = Number(c.prsDrafted || 0);
+              const cMerged = Number(c.prsMerged || 0);
+              const hasDaily = buckets.length > 0 && c.daily;
+              return v_flex().id(`ins-c-${idx}`).p(10).gap(8).rounded(6).bg(gh.canvas).border_1().cursor_pointer()
+                .border_color(activeAuthor ? gh.accent : gh.borderSubtle)
+                .hover((st) => st.border_color(gh.accent))
+                .tooltip(activeAuthor ? `Clear @${c.author} filter` : `Filter Insights by @${c.author}`)
+                .on_click((_e, cx2) => this.toggleAuthorFilter(c.author, cx2))
+                .child(h_flex().gap(10).items_center().flex_wrap()
+                  .child(div().w(22).flex_none().text_size(11).font_semibold().text_color(gh.fgSubtle).child(`#${idx + 1}`))
+                  .child(svg(ICON.person).size(13).flex_none().text_color(gh.fgMuted))
+                  .child(div().flex_1().min_w(120).truncate().text_size(13).font_semibold().text_color(gh.fgStrong).child(`@${c.author}`))
+                  .child(h_flex().flex_none().gap(10).flex_wrap().text_size(11.5)
+                    .when(cCommits > 0, (el) => el.child(div().text_color(gh.accent).child(`${fmtNum(cCommits)} commits`)))
+                    .when(cDrafted > 0, (el) => el.child(div().text_color(gh.warnFg).child(`${fmtNum(cDrafted)} drafted`)))
+                    .child(div().text_color(gh.mergedIcon).child(`${fmtNum(cMerged)} merged`))
+                    .when(c.prsOpen > 0, (el) => el.child(div().text_color(gh.fgMuted).child(`${c.prsOpen} open PR`)))
+                    .child(div().text_color(gh.openIcon).child(`${fmtNum(c.issuesClosed)} closed`))
+                    .child(div().text_color(gh.fgMuted).child(`${fmtNum(c.issuesOpened)} opened`))
+                    .when(c.comments > 0, (el) => el.child(div().text_color(gh.fgMuted).child(`${fmtNum(c.comments)} comments`)))
+                    .when(c.additions > 0 || c.deletions > 0, (el) => el.child(
+                      h_flex().gap(4).font_family(mono).text_size(11)
+                        .child(div().text_color(gh.addFg).child(`+${fmtCompact(c.additions)}`))
+                        .child(div().text_color(gh.delFg).child(`−${fmtCompact(c.deletions)}`)),
+                    ))))
+                .child(propBar(score / maxScore, gh.accent, gh.raised, 4))
+                .when(hasDaily, (el) => el.child(
+                  h_flex().w_full().gap(8).flex_wrap()
+                    .child(miniSpark(`ins-c-${idx}-commits`, "Commits / day", c.daily.commits, cCommits, gh.accent, ` · ${fmtRate(cCommits)}/d`))
+                    .child(miniSpark(`ins-c-${idx}-drafted`, "PRs drafted", c.daily.prsDrafted, cDrafted, gh.warnFg))
+                    .child(miniSpark(`ins-c-${idx}-merged`, "PRs merged", c.daily.prsMerged, cMerged, gh.mergedIcon)),
+                ));
+            }));
+            return card(
+              "card-contrib",
+              `Contributors (${list.length})`,
+              `${windowLabel} · click a contributor to filter charts`,
+              rows,
+            );
+          })();
+
+      return v_flex().gap(14)
+        .child(commitsCard)
+        .child(wide
+          ? h_flex().gap(14).items_start()
+              .child(div().flex_1().min_w(0).child(draftedCard))
+              .child(div().flex_1().min_w(0).child(mergedCard))
+          : v_flex().gap(14)
+              .child(draftedCard)
+              .child(mergedCard))
+        .child(contribCard);
     };
 
     // --- Section: Velocity & Code ---
@@ -673,6 +824,12 @@ export class InsightsView {
               .text_size(12).font_medium().text_color(gh.fg)
               .on_click((_e, cx2) => this.syncNow(cx2))
               .child(this.syncing ? "Syncing…" : "Sync"))
+            .child(h_flex().id("ins-report").flex_none().px(10).h(28).gap(6).items_center().rounded(6)
+              .bg(gh.raised).border_1().border_color(gh.border).cursor_pointer().hover((st) => st.bg(gh.hover))
+              .text_size(12).font_medium().text_color(gh.fg)
+              .tooltip("Copy these insights as Markdown")
+              .on_click((_e, cx2) => this.copyReport(cx2))
+              .child(this.copiedKey === "report" ? "Copied!" : this.reporting ? "Writing…" : "Copy report"))
             // External GitHub link
             .when(Boolean(slug), (el) => el.child(
               h_flex().id("ins-ext").flex_none().px(8).h(28).items_center().rounded(6)

@@ -7,27 +7,11 @@ import { USAGE_EVERY, claudeCredsSnapshot, claudeUsage, grokUsage, antigravityUs
 import { WINDOW, sample } from "./system.js";
 import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
 import { publishTerminals, rebuildNixos, spaceCwd } from "./lib/workspace.js";
-import { publishReading } from "./lib/system-feed.js";
+import { hydrateTelemetry, publishReading, recordTelemetry, serializeTelemetry } from "./lib/system-feed.js";
 import { publish } from "./lib/published.js";
-import { ghCacheSync, ghCacheBackfill, ghCacheUpsert } from "./lib/gh-cache.js";
+import { ghCacheSnapshot, ghCacheSync, ghCacheBackfill, ghCacheUpsert } from "./lib/gh-cache.js";
+import { linearCacheSnapshot, linearCacheSync } from "./lib/linear-cache.js";
 import { runSmoothTerminalJump } from "./lib/terminal-jump.js";
-
-// Linear goes through the linear CLI (`linear api`), fetching all open issues across all teams.
-const LINEAR_TIMEOUT = 30_000;
-const LINEAR_SYNC_QUERY = `query($after: String) {
-  teams(first: 100) { nodes { name } }
-  issues(first: 100, after: $after, filter: { state: { type: { nin: ["completed", "canceled"] } } }) {
-    pageInfo { hasNextPage endCursor }
-    nodes {
-      identifier title url branchName description priority
-      team { name }
-      state { name type }
-      assignee { name displayName }
-      cycle { name number }
-      project { name }
-    }
-  }
-}`;
 
 const REVIEWS_EVERY = 5 * 60_000;
 const GH_PAGE_SIZE = 30;
@@ -56,6 +40,8 @@ export default class CcStatus extends View {
     this.roots = {};
     this.slugs = {};
     this.backfilling = new Set();
+    this.edited = new Map(); // owner/name -> items waiting for writeThrough
+    this.wrote = new Map();  // owner/name -> when writeThrough last redrew it
     this.busy = false;
     this.ghGen = 0;
     this.refreshQueued = false;
@@ -78,6 +64,11 @@ export default class CcStatus extends View {
     };
     this.settings = withDefaults({});
     this.settingsPath = `${appHome()}/hub.json`;
+    this.telemetrySavedAt = 0;
+    try {
+      const saved = JSON.parse(localStorage.getItem("telemetry.v1") || "null");
+      if (saved) hydrateTelemetry(saved);
+    } catch {}
     if (checking()) return;
     cx.spawn(async (cx) => {
       await this.readSettings();
@@ -308,6 +299,13 @@ export default class CcStatus extends View {
       const next = await sample().catch(() => null);
       this.sampling = false;
       const published = next ? { ...next, window: WINDOW } : null;
+      if (published) {
+        recordTelemetry(published, agents());
+        if (Date.now() - this.telemetrySavedAt >= 60_000) {
+          this.telemetrySavedAt = Date.now();
+          try { localStorage.setItem("telemetry.v1", JSON.stringify(serializeTelemetry())); } catch {}
+        }
+      }
       if (!same(published, this.system ?? null)) {
         this.system = published;
         publishReading(published);
@@ -337,63 +335,81 @@ export default class CcStatus extends View {
     cx.notify();
   }
 
+  // Linear's issues are kept in a local cache; what that has is shown while Linear is asked for the rest.
   linear(cx, _forced = false) {
     if (this.linearBusy) return;
     this.linearBusy = true;
     this.linearStarted = Date.now();
     cx.spawn(async (cx) => {
-      const prev = shared("hub.linear") ?? {};
-      publish("hub.linear", { ...prev, running: true, error: null });
+      let last = shared("hub.linear") ?? {};
+      const read = (res) => ({ teams: res.teams, issues: res.issues, at: res.syncedAt, notConnected: false, error: null });
+      publish("hub.linear", { ...last, running: true, error: null });
       try {
-        let teams = [];
-        const issues = [];
-        let after = null;
-        for (let page = 0; page < 20; page++) {
-          const args = ["api", "--no-input"];
-          if (after) args.push("--variables-json", JSON.stringify({ after }));
-          args.push(LINEAR_SYNC_QUERY);
-          const r = await exec("linear", args, { timeout: LINEAR_TIMEOUT });
-          if (r.code === 4) {
-            publish("hub.linear", { ...prev, running: false, notConnected: true, error: null, failedAt: Date.now() });
-            return;
-          }
-          if (r.code !== 0) {
-            const msg = (r.stderr || r.stdout || `linear exited ${r.code}`).trim().split("\n")[0];
-            throw new Error(msg);
-          }
-          const parsed = JSON.parse(r.stdout || "{}");
-          if (parsed?.errors?.length) throw new Error(String(parsed.errors[0]?.message || "Linear API error").split("\n")[0]);
-          const data = parsed?.data;
-          if (!data) throw new Error("Empty response from linear api");
-          if (page === 0) teams = (data.teams?.nodes ?? []).map((t) => t.name).filter(Boolean);
-          const conn = data.issues ?? {};
-          for (const n of conn.nodes ?? []) {
-            issues.push({
-              identifier: n.identifier ?? "",
-              title: n.title ?? "",
-              team: n.team?.name ?? "",
-              state: n.state?.name ?? "",
-              stateType: n.state?.type ?? "",
-              priority: Number(n.priority) || 0,
-              assignee: n.assignee?.name || n.assignee?.displayName || "",
-              url: n.url ?? "",
-              branchName: n.branchName ?? "",
-              description: (n.description ?? "").slice(0, 600),
-              cycle: n.cycle?.name || (n.cycle?.number != null ? `Cycle ${n.cycle.number}` : ""),
-              project: n.project?.name ?? "",
-            });
-          }
-          if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) break;
-          after = conn.pageInfo.endCursor;
+        if (!last.at) {
+          const cached = await linearCacheSnapshot();
+          if (cached.ok && !cached.notInitialized) publish("hub.linear", last = { ...read(cached), running: true });
         }
-        publish("hub.linear", { teams, issues, at: Date.now(), running: false, notConnected: false, error: null });
+        const res = await linearCacheSync();
+        if (res.notConnected) {
+          publish("hub.linear", { ...last, running: false, notConnected: true, error: null, failedAt: Date.now() });
+          return;
+        }
+        if (!res.ok) throw new Error(res.error);
+        if (res.notInitialized) throw new Error("another sync is under way");
+        publish("hub.linear", { ...read(res), running: false });
       } catch (e) {
-        publish("hub.linear", { ...prev, running: false, error: String(e?.message ?? e).slice(0, 160), failedAt: Date.now() });
+        publish("hub.linear", { ...last, running: false, error: String(e?.message ?? e).slice(0, 160), failedAt: Date.now() });
       } finally {
         this.linearBusy = false;
         cx.notify();
       }
     });
+  }
+
+  // Refreshes items edited on GitHub in the local cache, and what is drawn from it. A repository's
+  // edits go one batch at a time, so that an older answer never lands on top of a newer one.
+  writeThrough({ repoName, repo, numbers }, cx, { redraw = true } = {}) {
+    if (!repoName || checking()) return;
+    const key = repoName.toLowerCase();
+    const waiting = this.edited.get(key);
+    const batch = waiting ?? { numbers: new Set(), redraw: false };
+    for (const n of numbers) batch.numbers.add(n);
+    batch.redraw ||= redraw;
+    if (waiting) return;
+    this.edited.set(key, batch);
+    cx.spawn(async () => {
+      try {
+        while (batch.numbers.size) {
+          const nums = [...batch.numbers];
+          const draw = batch.redraw;
+          batch.numbers.clear();
+          batch.redraw = false;
+          const res = await ghCacheUpsert(repoName, nums, { cwd: repo || undefined });
+          if (!res?.ok || !draw) continue;
+          this.wrote.set(key, Date.now());
+          await this.redrawRepo(repoName);
+        }
+      } finally {
+        this.edited.delete(key);
+      }
+    });
+  }
+
+  // Publishes a repository again from the cache, without asking GitHub.
+  async redrawRepo(slug) {
+    const ofSlug = (gh) => Object.values(gh?.repos ?? {}).filter((e) => String(e?.name || "").toLowerCase() === slug.toLowerCase());
+    const [first] = ofSlug(shared("hub.github"));
+    if (!first) return;
+    const snap = await ghCacheSnapshot(slug, { pageSize: GH_PAGE_SIZE, repoPath: first.repo, cwd: first.repo });
+    if (!snap?.ok || snap.notInitialized) return;
+    const gh = shared("hub.github");
+    const names = new Map(spaces().map((s) => [s.id, s.name]));
+    const repos = { ...gh.repos };
+    for (const { repo } of ofSlug(gh)) {
+      const space = Object.entries(gh.spaceRepos ?? {}).find(([, r]) => r === repo)?.[0] ?? "";
+      repos[repo] = this.buildRepoEntry({ repo, space, spaceName: names.get(space) ?? "" }, slug, snap, { error: gh.repos[repo].error });
+    }
+    publish("hub.github", { ...gh, repos, prs: this.dedupedPrs(repos), at: Math.max(Date.now(), (gh.at ?? 0) + 1) });
   }
 
   syncRequests(cx) {
@@ -430,11 +446,13 @@ export default class CcStatus extends View {
     if (ghMut && typeof ghMut.at === "number" && ghMut.at > this.handled.githubMutated) {
       this.handled.githubMutated = ghMut.at;
       const nums = Array.isArray(ghMut.numbers) && ghMut.numbers.length ? ghMut.numbers : [ghMut.number];
-      if (ghMut.repoName && nums.length && !checking()) {
-        cx.spawn(async () => {
-          await ghCacheUpsert(ghMut.repoName, nums, { cwd: ghMut.repo }).catch(() => null);
-        });
-      }
+      // An item that was only opened has nothing the panel didn't already take from `patch`.
+      this.writeThrough({ repoName: ghMut.repoName, repo: ghMut.repo, numbers: nums }, cx, { redraw: !ghMut.fromLiveLoad });
+    }
+    const edited = shared("hub.github.edited");
+    if (edited?.length) {
+      setShared("hub.github.edited", []);
+      for (const e of edited) this.writeThrough(e, cx);
     }
     const ureq = shared("hub.usage.request") ?? 0;
     if (ureq > this.handled.usage) { this.handled.usage = ureq; this.usage(cx, true); }
@@ -462,7 +480,9 @@ export default class CcStatus extends View {
     return this.slugs[repo];
   }
 
-  // One repo target per open local space (active space first, using live pane cwds before space.folder).
+  // Collect git roots per open local space (active space first, using live pane cwds before space.folder).
+  // `spaceRepos[spaceId]` picks the active/primary root; additional distinct roots from other tabs
+  // (e.g. git worktrees in the same space) are also tracked so tab switches never drop the cached list.
   async repoTargets() {
     const allPanes = panes(), f = focused();
     const ordered = [...spaces()].filter((s) => !s.machine).sort((a, b) => Number(b.active) - Number(a.active));
@@ -473,22 +493,69 @@ export default class CcStatus extends View {
       const candidates = [];
       if (s.active && f?.pane) {
         const fp = allPanes.find((p) => p.pane === f.pane);
-        if (fp?.cwd) candidates.push(fp.cwd);
+        if (fp?.cwd && tabIds.has(fp.tab)) candidates.push(fp.cwd);
       }
       if (s.active && f?.cwd) candidates.push(f.cwd);
       for (const p of allPanes) if (tabIds.has(p.tab) && p.cwd) candidates.push(p.cwd);
       if (spaceCwd.get(s.id)) candidates.push(spaceCwd.get(s.id));
       if (s.folder) candidates.push(s.folder);
-      let repo = null;
       for (const cwd of [...new Set(candidates)]) {
-        repo = await this.repoOf(cwd);
-        if (repo) break;
+        const repo = await this.repoOf(cwd);
+        if (!repo) continue;
+        if (!spaceRepos[s.id]) spaceRepos[s.id] = repo;
+        if (!byRepo.has(repo)) byRepo.set(repo, { repo, space: s.id, spaceName: s.name });
       }
-      if (!repo) continue;
-      spaceRepos[s.id] = repo;
-      if (!byRepo.has(repo)) byRepo.set(repo, { repo, space: s.id, spaceName: s.name });
     }
     return { spaceRepos, targets: [...byRepo.values()] };
+  }
+
+  buildRepoEntry(target, slug, payload, { error = null } = {}) {
+    const remap = (items) => (Array.isArray(items) ? items : []).map((it) => (
+      it && (it.repo !== target.repo || it.space !== target.space || it.spaceName !== target.spaceName)
+        ? { ...it, repo: target.repo, space: target.space, spaceName: target.spaceName }
+        : it
+    ));
+    const prs = remap(payload.prs);
+    const issues = remap(payload.issues);
+    const backfillDone = Boolean(payload.backfillDone);
+    return {
+      repo: target.repo,
+      name: slug,
+      prs,
+      issues,
+      prTotal: Number(payload.prTotal) || prs.length,
+      issueTotal: Number(payload.issueTotal) || issues.length,
+      prPageInfo: payload.prPageInfo ?? {
+        hasNextPage: Boolean(payload.prHasMore),
+        endCursor: null,
+      },
+      issuePageInfo: payload.issuePageInfo ?? {
+        hasNextPage: Boolean(payload.issueHasMore),
+        endCursor: null,
+      },
+      pageSize: Number(payload.pageSize) || GH_PAGE_SIZE,
+      cacheBacked: payload.cacheBacked !== false,
+      totalIndexed: Number(payload.totalIndexed) || (prs.length + issues.length),
+      commentsIndexed: Number(payload.commentsIndexed) || 0,
+      backfillDone,
+      backfilling: !backfillDone || this.backfilling.has(slug),
+      cacheMeta: payload.meta ?? payload.cacheMeta ?? null,
+      syncedAt: Number(payload.syncedAt) || Date.now(),
+      error,
+    };
+  }
+
+  dedupedPrs(repos) {
+    const seenSlugs = new Set();
+    const out = [];
+    for (const entry of Object.values(repos)) {
+      if (!entry?.prs?.length) continue;
+      const key = String(entry.name || entry.repo || "").toLowerCase();
+      if (key && seenSlugs.has(key)) continue;
+      if (key) seenSlugs.add(key);
+      out.push(...entry.prs);
+    }
+    return out;
   }
 
   scheduleBackfill(slug, repoPath, cx) {
@@ -540,78 +607,154 @@ export default class CcStatus extends View {
     }
     this.busy = true;
     const gen = ++this.ghGen;
-    this.lastRun = Date.now();
+    const started = this.lastRun = Date.now();
     cx.spawn(async (cx) => {
       const prev = shared("hub.github") ?? {};
       publish("hub.github", { ...prev, running: true });
       try {
         const { spaceRepos, targets } = await this.repoTargets();
         if (gen !== this.ghGen) return;
-        const repos = {};
-        const allPrs = [];
-        const needsBackfill = [];
 
+        // Resolve GitHub slugs once and group worktrees sharing the same owner/repo.
+        const slugGroups = new Map(); // lowerSlug -> { slug, targets: [] }
+        const noSlugTargets = [];
         await Promise.all(targets.map(async (t) => {
           const slug = await this.slugOf(t.repo);
           if (!slug) {
-            repos[t.repo] = { repo: t.repo, name: null, prs: [], issues: [], prTotal: 0, issueTotal: 0, prPageInfo: null, issuePageInfo: null, pageSize: GH_PAGE_SIZE, error: "No GitHub remote found" };
+            noSlugTargets.push(t);
             return;
           }
-          const syncRes = await ghCacheSync(slug, {
+          const key = slug.toLowerCase();
+          let grp = slugGroups.get(key);
+          if (!grp) slugGroups.set(key, grp = { slug, targets: [] });
+          grp.targets.push(t);
+        }));
+        if (gen !== this.ghGen) return;
+
+        // Cache-first hydration: publish cached SQLite data right away (no network, no sync lock)
+        // so the list stays visible immediately on startup, reload, or worktree/space switch while updating.
+        const prevRepos = prev.repos ?? {};
+        const prevBySlug = new Map();
+        for (const entry of Object.values(prevRepos)) {
+          const k = String(entry?.name || "").toLowerCase();
+          if (k && !prevBySlug.has(k) && (entry.cacheBacked || entry.prs?.length || entry.issues?.length)) {
+            prevBySlug.set(k, entry);
+          }
+        }
+
+        const cachedRepos = {};
+        let hydratedAny = false;
+        let maxHydratedAt = 0;
+
+        await Promise.all([...slugGroups.entries()].map(async ([key, grp]) => {
+          const hasAllInPrev = grp.targets.every((t) => {
+            const p = prevRepos[t.repo];
+            return p && !p.error && (p.cacheBacked || p.prs?.length || p.issues?.length);
+          });
+          if (hasAllInPrev) {
+            for (const t of grp.targets) cachedRepos[t.repo] = prevRepos[t.repo];
+            return;
+          }
+          const inMem = prevBySlug.get(key);
+          if (inMem) {
+            for (const t of grp.targets) {
+              cachedRepos[t.repo] = prevRepos[t.repo] && !prevRepos[t.repo].error
+                ? prevRepos[t.repo]
+                : this.buildRepoEntry(t, grp.slug, inMem, { error: null });
+            }
+            hydratedAny = true;
+            maxHydratedAt = Math.max(maxHydratedAt, Number(inMem.syncedAt) || 0);
+            return;
+          }
+          const primary = grp.targets[0];
+          const snap = await ghCacheSnapshot(grp.slug, {
+            pageSize: GH_PAGE_SIZE,
+            space: primary.space,
+            spaceName: primary.spaceName,
+            repoPath: primary.repo,
+            cwd: primary.repo,
+          }).catch(() => null);
+          if (snap?.ok && !snap.notInitialized) {
+            for (const t of grp.targets) {
+              cachedRepos[t.repo] = this.buildRepoEntry(t, grp.slug, snap, { error: null });
+            }
+            hydratedAny = true;
+            maxHydratedAt = Math.max(maxHydratedAt, Number(snap.syncedAt) || 0);
+          }
+        }));
+        if (gen !== this.ghGen) return;
+
+        const spaceMapChanged = Object.entries(spaceRepos).some(([sid, r]) => prev.spaceRepos?.[sid] !== r);
+        if (hydratedAny || spaceMapChanged) {
+          const earlyRepos = { ...prevRepos, ...cachedRepos };
+          const earlySpaceRepos = { ...(prev.spaceRepos ?? {}), ...spaceRepos };
+          const earlyAt = hydratedAny ? Math.max(Date.now(), (prev.at ?? 0) + 1, maxHydratedAt) : (prev.at ?? 0);
+          publish("hub.github", {
+            ...prev,
+            repos: earlyRepos,
+            spaceRepos: earlySpaceRepos,
+            prs: this.dedupedPrs(earlyRepos),
+            at: earlyAt,
+            running: true,
+          });
+        }
+
+        const repos = {};
+        for (const t of noSlugTargets) {
+          repos[t.repo] = { repo: t.repo, name: null, prs: [], issues: [], prTotal: 0, issueTotal: 0, prPageInfo: null, issuePageInfo: null, pageSize: GH_PAGE_SIZE, error: "No GitHub remote found" };
+        }
+        const needsBackfill = [];
+
+        const syncPromise = Promise.all([...slugGroups.values()].map(async (grp) => {
+          const primary = grp.targets[0];
+          const syncRes = await ghCacheSync(grp.slug, {
             mode: "incremental",
             pageSize: GH_PAGE_SIZE,
-            space: t.space,
-            spaceName: t.spaceName,
-            repoPath: t.repo,
-            cwd: t.repo,
+            space: primary.space,
+            spaceName: primary.spaceName,
+            repoPath: primary.repo,
+            cwd: primary.repo,
           });
 
           if (!syncRes?.ok) {
             const err = String(syncRes?.error || "gh-cache sync failed").slice(0, 140);
-            repos[t.repo] = { repo: t.repo, name: slug, prs: [], issues: [], prTotal: 0, issueTotal: 0, prPageInfo: null, issuePageInfo: null, pageSize: GH_PAGE_SIZE, error: err };
+            for (const t of grp.targets) {
+              const fallback = cachedRepos[t.repo] ?? prevRepos[t.repo];
+              repos[t.repo] = fallback && (fallback.cacheBacked || fallback.prs?.length || fallback.issues?.length)
+                ? { ...fallback, error: err }
+                : { repo: t.repo, name: grp.slug, prs: [], issues: [], prTotal: 0, issueTotal: 0, prPageInfo: null, issuePageInfo: null, pageSize: GH_PAGE_SIZE, error: err };
+            }
             return;
           }
 
-          const prs = Array.isArray(syncRes.prs) ? syncRes.prs : [];
-          const issues = Array.isArray(syncRes.issues) ? syncRes.issues : [];
-          const backfillDone = Boolean(syncRes.backfillDone);
-          if (!backfillDone) needsBackfill.push({ slug, repo: t.repo });
-
-          repos[t.repo] = {
-            repo: t.repo,
-            name: slug,
-            prs,
-            issues,
-            prTotal: Number(syncRes.prTotal) || prs.length,
-            issueTotal: Number(syncRes.issueTotal) || issues.length,
-            prPageInfo: {
-              hasNextPage: Boolean(syncRes.prHasMore),
-              endCursor: null,
-            },
-            issuePageInfo: {
-              hasNextPage: Boolean(syncRes.issueHasMore),
-              endCursor: null,
-            },
-            pageSize: Number(syncRes.pageSize) || GH_PAGE_SIZE,
-            cacheBacked: true,
-            totalIndexed: Number(syncRes.totalIndexed) || (prs.length + issues.length),
-            commentsIndexed: Number(syncRes.commentsIndexed) || 0,
-            backfillDone,
-            backfilling: !backfillDone || this.backfilling.has(slug),
-            cacheMeta: syncRes.meta ?? null,
-            syncedAt: Number(syncRes.syncedAt) || Date.now(),
-            error: null,
-          };
-          allPrs.push(...prs);
+          if (!syncRes.backfillDone) needsBackfill.push({ slug: grp.slug, repo: primary.repo });
+          for (const t of grp.targets) {
+            repos[t.repo] = this.buildRepoEntry(t, grp.slug, syncRes, { error: null });
+          }
         }));
 
         let reviews = prev.reviews ?? [];
-        if (forceReviews || Date.now() - this.reviewsAt >= REVIEWS_EVERY) {
-          const scope = this.settings.github.reviews === "all" ? "--review-requested=@me" : "user-review-requested:@me";
-          const r = await exec("gh", ["search", "prs", scope, "--state=open", "--json", "number,title,url,repository,author", "--limit", "20"], { timeout: 20_000 });
-          if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0] || "gh search failed");
+        let reviewsError = null;
+        const reviewsPromise = (forceReviews || Date.now() - this.reviewsAt >= REVIEWS_EVERY)
+          ? (async () => {
+              try {
+                const scope = this.settings.github.reviews === "all" ? "--review-requested=@me" : "user-review-requested:@me";
+                const r = await exec("gh", ["search", "prs", scope, "--state=open", "--json", "number,title,url,repository,author", "--limit", "20"], { timeout: 20_000 });
+                if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0] || "gh search failed");
+                return JSON.parse(r.stdout || "[]");
+              } catch (e) {
+                reviewsError = String(e?.message ?? e).slice(0, 120);
+                return null;
+              }
+            })()
+          : Promise.resolve(undefined);
+
+        const [, rawReviews] = await Promise.all([syncPromise, reviewsPromise]);
+        if (gen !== this.ghGen) return;
+
+        if (Array.isArray(rawReviews)) {
           const repoBySlug = new Map(Object.values(repos).filter((x) => x.name).map((x) => [x.name.toLowerCase(), x.repo]));
-          reviews = JSON.parse(r.stdout || "[]").map((x) => {
+          reviews = rawReviews.map((x) => {
             const slug = x.repository?.nameWithOwner ?? "";
             return {
               number: x.number,
@@ -638,10 +781,13 @@ export default class CcStatus extends View {
           this.reviewsLoaded = true;
           this.reviewsAt = Date.now();
         }
-        if (gen !== this.ghGen) return;
-        const next = { repos, spaceRepos, prs: allPrs, reviews, at: Date.now(), running: false, error: null };
+        const nextAt = Math.max(Date.now(), (shared("hub.github")?.at ?? 0) + 1);
+        const next = { repos, spaceRepos, prs: this.dedupedPrs(repos), reviews, at: nextAt, running: false, error: reviewsError };
         publish("hub.github", next);
-        this.error = null;
+        // An edit may have reached the cache after this sync read it.
+        for (const [slug, at] of this.wrote) if (at >= started) await this.redrawRepo(slug);
+        this.wrote.clear();
+        this.error = reviewsError;
         for (const item of needsBackfill) {
           this.scheduleBackfill(item.slug, item.repo, cx);
         }

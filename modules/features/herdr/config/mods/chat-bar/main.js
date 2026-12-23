@@ -4,15 +4,16 @@
 // Click header to jump to the agent, click option pills to answer, or reply inline without leaving your tab.
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { CARD_W, deckLayout, pickFront } from "./deck.js";
-import { cleanAgentTitle, relatedTerminals, wheelStep } from "./lib/workspace.js";
+import { v_flex, h_flex, InputState, Input, Popover, ScrollHandle } from "gpui-base";
+import { CARD_W, COLLAPSED_W, ICON_W, MODES, PRIORITIES, deckLayout, modeOf, nextMode, pickFront, priorityOf, resolveMode, sortAlerts } from "./deck.js";
+import { cleanAgentTitle, layoutNow, relatedTerminals, wheelStep } from "./lib/workspace.js";
 import { agents, spaces, panes, focused, shared, setShared, theme, run, hc, settings, nextCommand, checking, placement } from "herdr";
 import { parseScreen, parseDoneScreen, nextScreen, paragraphs, codey } from "./screen.js";
 
 const API_VERSION = 1;
 const MAX_OPEN = 8;
 const LIST_H = 560; // the expanded list scrolls past this
+const HOVER_RETRACT_MS = 220;
 const MOVE = { response: 260, damping: 0.86 };
 const GROW = { duration: 180, easing: "ease-out" };
 
@@ -207,6 +208,13 @@ export default class ChatBar extends View {
     this.activeList = [];
     this.front = null;         // address of the card in front of the deck
     this.expanded = false;
+    this.priorityOpen = false;
+    this.hovered = false;
+    this.hoverKeep = false;
+    this.hoverSeq = 0;
+    this.suppressHover = false;
+    this.lastPanelOpen = null;
+    this.panelOverride = null;
     this.heights = {};         // address -> its card's height, once drawn
     this.wheel = {};
     this.scroll = ScrollHandle.new(); // the expanded list's position
@@ -230,6 +238,10 @@ export default class ChatBar extends View {
         const c = String(await nextCommand());
         if (c === "focus") {
           this.focusCard(cx);
+        } else if (c === "mode") {
+          this.cycleMode(cx);
+        } else if (c === "mode-open" || c === "mode-collapsed" || c === "mode-icon") {
+          this.setMode(c.slice(5), cx);
         } else if (c === "dismiss") {
           const target = (this.focusedSlot >= 0 && this.activeList.find((a) => a.address === this.owner[this.focusedSlot]))
             || this.activeList.find((a) => a.address === this.front);
@@ -332,6 +344,64 @@ export default class ChatBar extends View {
     this.front = a.address;
     if (this.focusedSlot >= 0) this.answer(a, cx);
     cx.notify();
+  }
+
+  setPriority(id, cx) {
+    const next = priorityOf(id);
+    const prev = priorityOf(shared("chat-bar.priority"));
+    this.priorityOpen = false;
+    if (next !== prev) {
+      this.front = null;
+      if (this.focusedSlot >= 0) this.focusedSlot = -1;
+      if (this.expanded) this.scroll.scroll_to_item(0);
+      setShared("chat-bar.priority", next);
+    }
+    cx.notify();
+  }
+
+  setHovered(over, cx) {
+    if (over === this.hovered) return;
+    this.hovered = over;
+    const seq = ++this.hoverSeq;
+    if (over) {
+      this.hoverKeep = true;
+      cx.notify();
+    } else {
+      this.suppressHover = false;
+      if (this.dry) {
+        this.hoverKeep = false;
+        cx.notify();
+        return;
+      }
+      cx.timer.after(HOVER_RETRACT_MS, (cx) => {
+        if (this.hoverSeq !== seq || this.hovered) return;
+        this.hoverKeep = false;
+        cx.notify();
+      });
+      cx.notify();
+    }
+  }
+
+  setMode(id, cx) {
+    const next = modeOf(id);
+    const panelOpen = Boolean(layoutNow().panelOpen);
+    this.panelOverride = panelOpen ? next : null;
+    this.suppressHover = next !== "open";
+    this.hoverKeep = false;
+    this.hoverSeq++;
+    if (next !== "open") {
+      this.expanded = false;
+      this.priorityOpen = false;
+      if (this.focusedSlot >= 0) this.focusedSlot = -1;
+    }
+    if (modeOf(shared("chat-bar.mode")) !== next) setShared("chat-bar.mode", next);
+    cx.notify();
+  }
+
+  cycleMode(cx) {
+    const panelOpen = Boolean(layoutNow().panelOpen);
+    const cur = resolveMode({ mode: shared("chat-bar.mode"), panelOpen, panelOverride: this.panelOverride });
+    this.setMode(nextMode(cur), cx);
   }
 
   close() {
@@ -577,7 +647,9 @@ export default class ChatBar extends View {
     const allPanes = panes();
 
     // Agents currently visible on screen never show floating alerts.
-    const shownTab = allSpaces.find((s) => s.active)?.tabs?.find((tb) => tb.active)?.id;
+    const activeSpace = allSpaces.find((s) => s.active);
+    const activeSpaceId = activeSpace?.id ?? null;
+    const shownTab = activeSpace?.tabs?.find((tb) => tb.active)?.id;
     const onScreen = new Set(allPanes.filter((p) => p.tab === shownTab && p.terminal).map((p) => p.terminal));
     const focusedT = focused()?.terminal;
     const isVisible = (addr) => onScreen.has(addr) || addr === focusedT;
@@ -610,20 +682,16 @@ export default class ChatBar extends View {
     }
 
     const at = (a) => this.since[a.address]?.at ?? now;
-    const active = all
-      .filter((a) => {
-        if (isVisible(a.address)) return false;
-        if (closed[a.address] === a.status) return false;
-        if (a.status === "blocked" || a.status === "error") return true;
-        if (a.status === "done" && !this.seenDone.has(a.address)) return true;
-        return false;
-      })
-      .sort((x, y) => {
-        const px = x.status === "blocked" || x.status === "error" ? 0 : 1;
-        const py = y.status === "blocked" || y.status === "error" ? 0 : 1;
-        return px !== py ? px - py : at(y) - at(x);
-      })
-      .slice(0, MAX_OPEN);
+    const priority = priorityOf(shared("chat-bar.priority"));
+    const isUrgent = (a) => a.status === "blocked" || a.status === "error" || (a.status === "done" && Boolean(this.screens[a.address]?.asksQuestion));
+    const filtered = all.filter((a) => {
+      if (isVisible(a.address)) return false;
+      if (closed[a.address] === a.status) return false;
+      if (a.status === "blocked" || a.status === "error") return true;
+      if (a.status === "done" && !this.seenDone.has(a.address)) return true;
+      return false;
+    });
+    const active = sortAlerts(filtered, { priority, at, isUrgent, activeSpaceId }).slice(0, MAX_OPEN);
     if (this.preview) active.unshift(this.preview);
     if (active.length > MAX_OPEN) active.length = MAX_OPEN;
 
@@ -653,41 +721,127 @@ export default class ChatBar extends View {
       if (a.address !== "__preview__" && !this.screens[a.address]) this.read(a.address, a.status, cx);
     }
 
-    if (active.length < 2) this.expanded = false;
+    if (active.length < 2) {
+      this.expanded = false;
+      this.priorityOpen = false;
+    }
+    const panelOpen = Boolean(layoutNow().panelOpen);
+    if (this.lastPanelOpen !== null && this.lastPanelOpen !== panelOpen) {
+      this.panelOverride = null;
+      this.suppressHover = false;
+    }
+    this.lastPanelOpen = panelOpen;
+
     if (!active.length) return div();
 
     const spot = placement();
+    const savedMode = modeOf(shared("chat-bar.mode"));
+    const resting = resolveMode({ mode: savedMode, panelOpen, panelOverride: this.panelOverride });
+    const autoCollapsed = panelOpen && !this.panelOverride && savedMode === "open" && resting === "collapsed";
+    const pointerOver = Boolean(spot?.hovered || this.hovered);
+    if (!pointerOver && this.suppressHover) this.suppressHover = false;
+
+    const frontSlot = this.front != null ? this.owner.indexOf(this.front) : -1;
+    const hasDraft = frontSlot >= 0 && Boolean(this.inputs[frontSlot]?.value().trim());
+    const pinnedOpen = Boolean(this.focusedSlot >= 0 || hasDraft || this.priorityOpen || this.expanded || this.preview);
+    const hoverRevealed = !this.suppressHover && (pointerOver || this.hoverKeep);
+    const shownMode = resting === "open" || pinnedOpen || hoverRevealed ? "open" : resting;
+
     this.front = pickFront({
       order,
       before: before.map((a) => a.address),
       front: this.front,
-      answering: this.owner[this.focusedSlot] ?? (this.inputs[this.owner.indexOf(this.front)]?.value().trim() ? this.front : null),
+      answering: this.owner[this.focusedSlot] ?? (hasDraft ? this.front : null),
       arrived: active.some((a) => !before.some((b) => b.address === a.address && b.status === a.status)),
-      held: Boolean(spot?.hovered),
+      held: pointerOver || this.priorityOpen,
     });
     // The deck grows away from the edge it sits on.
     const below = spot?.edge === "top" || Boolean(spot?.vertical && spot.align === "start");
 
+    if (shownMode === "icon") {
+      return v_flex()
+        .id("chat-bar")
+        .on_hover((over, cx) => this.setHovered(over, cx))
+        .child(this.iconBadge(t, active, isUrgent));
+    }
+
     const ctx = buildContext(allSpaces, allPanes, relatedTerminals(), all);
+    const modeMeta = { resting, shownMode, autoCollapsed };
+    const collapsed = shownMode === "collapsed";
+    const clipW = collapsed ? COLLAPSED_W : CARD_W;
 
     // The controls sit on that edge: they stay put while cards of other heights come to the front.
-    const bar = active.length > 1 ? this.deckBar(t, active) : null;
+    const bar = active.length > 1 ? this.deckBar(t, active, priority, below) : null;
+    const content = v_flex()
+      .id("chat-bar-clip")
+      .w(clipW)
+      .flex_none()
+      .overflow_hidden()
+      .spring("width", MOVE)
+      .gap(6)
+      .when(Boolean(bar) && below, (el) => el.child(bar))
+      .child(this.deck(t, active, ctx, below, modeMeta))
+      .when(Boolean(bar) && !below, (el) => el.child(bar));
+
     return v_flex()
       .id("chat-bar")
-      .gap(6)
-      .px(4)
+      .pl(4)
+      .pr(collapsed ? 0 : 4)
       .pb(4)
-      .when(Boolean(bar) && !this.expanded, (el) => el.on_scroll_wheel((e, cx) => {
+      .on_hover((over, cx) => this.setHovered(over, cx))
+      .when(Boolean(bar) && !this.expanded && !this.priorityOpen, (el) => el.on_scroll_wheel((e, cx) => {
         cx.stop_propagation();
         const step = wheelStep(this.wheel, e, 40), at = active.findIndex((a) => a.address === this.front);
         if (step) this.show(active[(at + step + active.length) % active.length], cx);
       }))
-      .when(Boolean(bar) && below, (el) => el.child(bar))
-      .child(this.deck(t, active, ctx, below))
-      .when(Boolean(bar) && !below, (el) => el.child(bar));
+      .child(content);
   }
 
-  deck(t, active, ctx, below) {
+  iconBadge(t, active, isUrgent) {
+    const urgentCount = active.filter(isUrgent).length;
+    const tone = urgentCount > 0 ? t.blocked : t.done;
+    const count = active.length;
+    const tip = `${count} ${count === 1 ? "alerta" : "alertas"} · passe o mouse para abrir · clique para fixar aberto`;
+    return v_flex()
+      .id("chat-bar-icon")
+      .w(ICON_W)
+      .py(5)
+      .px(4)
+      .gap(2)
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .rounded(7)
+      .bg(t.popover ?? t.raised)
+      .border_1()
+      .border_color(tone)
+      .cursor_pointer()
+      .hover((el) => el.bg(t.hover))
+      .tooltip(tip)
+      .on_click((_e, cx) => this.setMode("open", cx))
+      .child(
+        div()
+          .relative()
+          .size(14)
+          .flex()
+          .items_center()
+          .justify_center()
+          .child(svg("mods/chat-bar/bell.svg").size(13).text_color(t.foreground))
+          .when(urgentCount > 0, (el) => el.child(
+            div().absolute().top(0).right(0).size(5).rounded(2.5).bg(t.blocked),
+          )),
+      )
+      .child(
+        div()
+          .text_size(9.5)
+          .line_height(1)
+          .font_semibold()
+          .text_color(tone)
+          .child(String(count)),
+      );
+  }
+
+  deck(t, active, ctx, below, modeMeta) {
     const { expanded, front, heights } = this;
     const { spots, height } = deckLayout({ order: active.map((a) => a.address), front, heights, expanded, below });
     const scrolls = expanded && height > LIST_H;
@@ -704,21 +858,116 @@ export default class ChatBar extends View {
           .spring("left", MOVE).spring("top", MOVE).spring("width", MOVE).transition("height", GROW).transition("opacity", GROW)
           .overflow_hidden().rounded(10).bg(shown ? t.popover ?? t.raised : t.raised).border_1()
           .border_color(focused ? t.accent : shown ? color : color + "80")
-          .when(shown, (el) => el.child(this.card(t, a, ctx)))
+          .when(shown, (el) => el.child(this.card(t, a, ctx, modeMeta)))
           .when(!shown && s.opacity > 0, (el) => el.cursor_pointer().on_click((_e, cx) => this.show(a, cx)));
       }))
       .child(div().w(CARD_W).h(height).flex_none()); // what there is to scroll: the cards themselves float
   }
 
-  deckBar(t, active) {
+  priorityDropdown(t, priority, below) {
+    const mode = PRIORITIES.find((p) => p.id === priority) ?? PRIORITIES[0];
+    const open = this.priorityOpen;
+    const trigger = h_flex()
+      .id("chat-bar-priority")
+      .h(20)
+      .px(6)
+      .gap(4)
+      .items_center()
+      .rounded(5)
+      .border_1()
+      .border_color(open ? t.input : t.border)
+      .bg(open ? t.selected : t.raised)
+      .text_color(open ? t.foreground : t.muted)
+      .cursor_pointer()
+      .hover((el) => el.bg(t.hover).text_color(t.foreground))
+      .tooltip(`Prioridade: ${mode.label}`)
+      .child(mode.short)
+      .child(svg("mods/workspace-chrome/chevron-down.svg").size(10).flex_none().text_color(t.dim));
+
+    const menu = open
+      ? v_flex()
+        .id("chat-bar-priority-menu")
+        .w(212)
+        .p(4)
+        .gap(1)
+        .rounded(8)
+        .bg(t.popover ?? t.raised)
+        .border_1()
+        .border_color(t.border)
+        .shadow_lg()
+        .text_size(11.5)
+        .child(
+          div()
+            .px(8)
+            .pt(3)
+            .pb(4)
+            .text_size(10)
+            .font_semibold()
+            .text_color(t.dim)
+            .child("PRIORIDADE DOS ALERTAS"),
+        )
+        .children(PRIORITIES.map((opt) => {
+          const selected = opt.id === priority;
+          return h_flex()
+            .id(`chat-bar-priority-${opt.id}`)
+            .w_full()
+            .px(8)
+            .py(5)
+            .gap(8)
+            .rounded(6)
+            .items_center()
+            .cursor_pointer()
+            .when(selected, (el) => el.bg(t.selected))
+            .text_color(selected ? t.foreground : t.muted)
+            .hover((el) => el.bg(t.hover).text_color(t.foreground))
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.setPriority(opt.id, cx);
+            })
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(1)
+                .child(div().font_medium().text_color(t.foreground).child(opt.label))
+                .child(div().text_size(10.5).text_color(t.dim).child(opt.hint)),
+            )
+            .child(
+              div()
+                .w(12)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(12).text_color(t.accent))),
+            );
+        }))
+      : div();
+
+    return Popover.new("chat-bar-priority-pop")
+      .anchor(below ? "top_right" : "bottom_right")
+      .open(open)
+      .on_open_change((next, cx) => {
+        if (next !== this.priorityOpen) {
+          this.priorityOpen = next;
+          cx.notify();
+        }
+      })
+      .trigger(trigger)
+      .content(menu);
+  }
+
+  deckBar(t, active, priority, below) {
     const at = active.findIndex((a) => a.address === this.front);
-    return h_flex().id("chat-bar-bar").w(CARD_W).h(22).flex_none().px(6).gap(8).items_center().text_size(11).text_color(t.muted)
+    return h_flex().id("chat-bar-bar").w(CARD_W).h(22).flex_none().px(6).gap(6).items_center().text_size(11).text_color(t.muted)
       .when(!this.expanded, (el) => el.child(h_flex().gap(1).items_center().children(active.map((a, i) =>
         h_flex().id(`chat-bar-dot-${a.address}`).h(18).px(2).items_center().cursor_pointer()
           .on_click((_e, cx) => this.show(a, cx))
           .child(div().id(`chat-bar-pip-${a.address}`).w(i === at ? 16 : 6).h(6).rounded(3).transition("width", GROW)
             .bg(statusStyle(t, a.status, this.screens[a.address]).color).opacity(i === at ? 1 : 0.5))))))
-      .child(div().flex_1().child(this.expanded ? `${active.length} alertas` : `${at + 1} de ${active.length}`))
+      .child(div().flex_1().min_w(0).truncate().child(this.expanded ? `${active.length} alertas` : `${at + 1} de ${active.length}`))
+      .child(this.priorityDropdown(t, priority, below))
       .child(h_flex().id("chat-bar-expand").h(20).px(6).gap(4).items_center().rounded(5).cursor_pointer()
         .hover((el) => el.bg(t.hover).text_color(t.foreground))
         .tooltip(this.expanded ? "Empilhar os alertas" : "Mostrar todos os alertas")
@@ -727,7 +976,7 @@ export default class ChatBar extends View {
         .child(this.expanded ? "Recolher" : "Expandir"));
   }
 
-  card(t, a, ctx) {
+  card(t, a, ctx, modeMeta = { resting: "open", shownMode: "open", autoCollapsed: false }) {
     const addr = a.address;
     const screen = this.screens[addr];
     const { color: sc, label: statusText } = statusStyle(t, a.status, screen);
@@ -990,7 +1239,7 @@ export default class ChatBar extends View {
           .child(
             h_flex()
               .flex_none()
-              .gap(5)
+              .gap(4)
               .items_center()
               .pt(1)
               .child(
@@ -1005,6 +1254,28 @@ export default class ChatBar extends View {
                   .text_color(sc)
                   .child(statusText),
               )
+              .child((() => {
+                const curM = MODES.find((m) => m.id === modeMeta.resting) ?? MODES[0];
+                const nextM = MODES.find((m) => m.id === nextMode(modeMeta.resting)) ?? MODES[0];
+                const modeTip = modeMeta.autoCollapsed
+                  ? `Modo: ${curM.label} (painel aberto) · clique para ${nextM.label}`
+                  : `Modo: ${curM.label} · clique para ${nextM.label}`;
+                return div()
+                  .id(`chat-bar-mode-${addr}`)
+                  .size(18)
+                  .flex_none()
+                  .rounded(4)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .cursor_pointer()
+                  .text_color(modeMeta.resting === "open" ? t.dim : t.accent)
+                  .hover((el) => el.bg(t.hover).text_color(t.foreground))
+                  .tooltip(modeTip)
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                  .on_click((_e, cx) => { cx.stop_propagation(); this.cycleMode(cx); })
+                  .child(svg(`mods/chat-bar/mode-${modeMeta.resting}.svg`).size(12));
+              })())
               .child(
                 div()
                   .id(`chat-bar-x-${addr}`)

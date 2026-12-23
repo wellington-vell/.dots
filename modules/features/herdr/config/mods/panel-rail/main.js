@@ -10,7 +10,7 @@ import { GIT_READ, location, publishChanges, shortcuts, layoutNow, refreshDue, w
 const PANELS = [
   { id: "inbox", label: "Inbox", action: "tab-bar.inbox", icon: "mods/panel-rail/inbox.svg" },
   { id: "github", label: "GitHub (Issues & PRs)", action: "tab-bar.github", icon: "mods/panel-rail/github.svg" },
-  { id: "linear", label: "Linear", action: "tab-bar.linear", icon: "mods/panel-rail/linear.svg" },
+  { id: "linear", label: "Linear", action: "tab-bar.linear", icon: "assets/icons/linear.svg" },
   { id: "files", label: "Files", action: "tab-bar.files", icon: "mods/files/file.svg" },
   { id: "search", label: "Search", action: "tab-bar.search-open", icon: "mods/workspace-chrome/search.svg" },
   { id: "changes", label: "Changes", action: "tab-bar.changes", icon: "mods/changes/changes.svg" },
@@ -37,11 +37,31 @@ function countPorcelain(stdout) {
 }
 
 // Keep in step with inbox-panel's sections.
-function inboxCount() {
-  const dismissed = shared("hub.inbox.dismissed") ?? {}, gh = published("hub.github");
+function inboxCount(gh) {
+  const dismissed = shared("hub.inbox.dismissed") ?? {};
   return agents().filter((a) => a.status === "blocked" || (a.status === "done" && dismissed[a.address] !== (a.since ?? a.seq))).length +
     (gh?.prs ?? []).filter((p) => p.ci === "fail").length +
     (gh?.reviews ?? []).length;
+}
+
+function githubCounts(gh, { cwd, space }) {
+  const repos = gh?.repos ?? {};
+  let entry = null;
+  if (cwd) {
+    for (const [root, candidate] of Object.entries(repos)) {
+      if ((cwd === root || cwd.startsWith(`${root}/`)) && (!entry || root.length > entry.repo.length)) {
+        entry = candidate;
+      }
+    }
+  }
+  if (!entry) {
+    const mapped = space ? gh?.spaceRepos?.[space] : null;
+    entry = mapped && repos[mapped] ? repos[mapped] : null;
+  }
+  if (!entry) return { prs: 0, issues: 0, total: 0 };
+  const prs = Number(entry.prTotal ?? entry.prs?.length ?? 0) || 0;
+  const issues = Number(entry.issueTotal ?? entry.issues?.length ?? 0) || 0;
+  return { prs, issues, total: prs + issues };
 }
 
 export default class Rail extends View {
@@ -112,14 +132,19 @@ export default class Rail extends View {
   }
 
   render(cx) {
-    const here = locKey();
+    const loc = location();
+    const here = JSON.stringify({ cwd: loc.cwd, on: loc.on });
     if (!checking()) {
       if (here !== this.context?.key) this.refreshChanges(cx);
       else this.refreshIfDue(cx);
     }
     const t = theme();
     const { panelOpen, panel } = layoutNow();
-    const count = inboxCount();
+    const gh = published("hub.github");
+    const lin = published("hub.linear");
+    const count = inboxCount(gh);
+    const ghCount = githubCounts(gh, loc);
+    const linearCount = (lin?.issues ?? []).length;
     const ch = shared("hub.changes");
     const changesCount = ch?.key === here ? (ch.count ?? 0) : 0;
     const st = shared("hub.settings") ?? {};
@@ -128,7 +153,11 @@ export default class Rail extends View {
     const closeTip = closeKey ? `Close panel (${closeKey})` : "Close panel";
     const button = ({ id, label, action, icon }) => {
       const on = panelOpen && panel === id;
-      const badge = id === "inbox" ? count : id === "changes" ? changesCount : 0;
+      const badge = id === "inbox" ? count
+        : id === "github" ? ghCount.total
+        : id === "linear" ? linearCount
+        : id === "changes" ? changesCount
+        : 0;
       const counted = badge > 0;
       const badgeText = badge > 99 ? "99+" : String(badge);
       const badgeColor = id === "inbox" ? t.blocked : t.accent;
@@ -136,6 +165,8 @@ export default class Rail extends View {
       const title = shortcut ? `${label} (${shortcut})` : label;
       const name = !counted ? title
         : id === "inbox" ? `${title} · ${badge} waiting`
+        : id === "github" ? `${title} · ${ghCount.prs} PR${ghCount.prs === 1 ? "" : "s"}, ${ghCount.issues} issue${ghCount.issues === 1 ? "" : "s"}`
+        : id === "linear" ? `${title} · ${badge} ${badge === 1 ? "issue" : "issues"}`
         : `${title} · ${badge} modified`;
       return v_flex().id(`rail-${id}`).w(30).py(7).gap(3).flex_none().items_center().rounded(6)
         .bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted).hover(s => s.bg(t.hover))

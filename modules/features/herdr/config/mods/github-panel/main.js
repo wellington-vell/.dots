@@ -10,6 +10,7 @@ import { published } from "./lib/published.js";
 import { openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
 import { renderSettingsPicker } from "./lib/settings-picker.js";
 import { ghCacheQuery } from "./lib/gh-cache.js";
+import { prefetchGhItem, ghPrefetchKey } from "./lib/gh-prefetch.js";
 import {
   TRANSIENT_ERROR,
   GH_META_QUERY,
@@ -61,7 +62,83 @@ function mapPrNode(p, space, entry) {
   };
 }
 
+function linkedPrRank(pr) {
+  const st = String(pr?.state || "OPEN").toUpperCase();
+  const tier = st === "OPEN" && !pr?.draft ? 0 : st === "OPEN" ? 1 : st === "MERGED" ? 2 : 3;
+  return tier * 1e9 - (Number(pr?.number) || 0);
+}
+
+function normalizeLinkedPrs(nodes) {
+  const seen = new Map();
+  for (const p of nodes ?? []) {
+    const num = Number(p?.number);
+    if (!Number.isFinite(num) || num <= 0) continue;
+    seen.set(num, {
+      number: num,
+      title: String(p.title || ""),
+      state: String(p.state || "OPEN").toUpperCase(),
+      draft: Boolean(p.isDraft ?? p.draft),
+      url: String(p.url || ""),
+    });
+  }
+  return [...seen.values()].sort((a, b) => linkedPrRank(a) - linkedPrRank(b));
+}
+
+function activeLinkedPrs(item) {
+  const list = Array.isArray(item?.linkedPrs) ? item.linkedPrs : [];
+  return list
+    .filter((pr) => {
+      const st = String(pr?.state || "OPEN").toUpperCase();
+      return st === "OPEN" || st === "MERGED";
+    })
+    .sort((a, b) => linkedPrRank(a) - linkedPrRank(b));
+}
+
+function pinSnapshot(item, kind) {
+  const k = kind ?? item.kind ?? "issue";
+  const base = {
+    kind: k,
+    number: Number(item.number),
+    title: String(item.title || ""),
+    url: String(item.url || ""),
+    state: String(item.state || "OPEN").toUpperCase(),
+    author: String(item.author || ""),
+    assignees: Array.isArray(item.assignees) ? item.assignees : [],
+    labels: Array.isArray(item.labels) ? item.labels.slice(0, 10) : [],
+    updatedAt: Number(item.updatedAt) || 0,
+    pinnedAt: Date.now(),
+  };
+  if (k === "pr") {
+    return {
+      ...base,
+      draft: Boolean(item.draft),
+      branch: String(item.branch || ""),
+      base: String(item.base || ""),
+      additions: Number(item.additions) || 0,
+      deletions: Number(item.deletions) || 0,
+      review: String(item.review || ""),
+      ci: String(item.ci || "none"),
+      checks: item.checks ?? null,
+      failed: Array.isArray(item.failed) ? item.failed : [],
+      stack: item.stack ?? null,
+    };
+  }
+  return {
+    ...base,
+    comments: Number(item.comments) || 0,
+    linkedPrs: Array.isArray(item.linkedPrs) ? item.linkedPrs.slice(0, 5) : [],
+  };
+}
+
+function pinnedForRepo(pinnedAll, slug, kind) {
+  if (!slug || !pinnedAll || typeof pinnedAll !== "object") return [];
+  const list = pinnedAll[String(slug).toLowerCase()];
+  if (!Array.isArray(list)) return [];
+  return list.filter((p) => p && p.kind === kind && Number.isFinite(Number(p.number)));
+}
+
 function mapIssueNode(i, space, entry) {
+  const linkedPrs = normalizeLinkedPrs(i.closedByPullRequestsReferences?.nodes);
   return {
     kind: "issue",
     space: space?.id ?? "", spaceName: space?.name ?? "", repo: entry.repo, repoName: entry.name,
@@ -72,6 +149,7 @@ function mapIssueNode(i, space, entry) {
     labels: (i.labels?.nodes ?? []).map((l) => ({ name: l.name, color: l.color ?? "" })),
     comments: Number(i.comments?.totalCount) || 0,
     updatedAt: i.updatedAt ? Date.parse(i.updatedAt) : 0,
+    ...(linkedPrs.length ? { linkedPrs } : {}),
   };
 }
 
@@ -84,15 +162,16 @@ function ago(ms) {
 function activeCwd(space) {
   const f = focused();
   const all = panes();
-  const pane = f?.pane ? all.find((p) => p.pane === f.pane) : null;
   const tabIds = new Set((space?.tabs ?? []).map((t) => t.id));
+  const pane = f?.pane ? all.find((p) => p.pane === f.pane) : null;
+  const paneInSpace = pane && (!space?.id || tabIds.has(pane.tab)) ? pane : null;
   const spacePaneCwd = all.find((p) => tabIds.has(p.tab) && p.cwd)?.cwd;
-  const liveCwd = pane?.cwd || f?.cwd || spacePaneCwd;
+  const liveCwd = paneInSpace?.cwd || (paneInSpace ? f?.cwd : null) || spacePaneCwd || f?.cwd;
   if (space?.id && liveCwd) spaceCwd.set(space.id, liveCwd);
   return liveCwd || (space?.id ? spaceCwd.get(space.id) : null) || space?.folder || null;
 }
 
-function repoForSpace(gh, space) {
+function resolveRepoForSpace(gh, space) {
   const repos = gh?.repos ?? {};
   const cwd = activeCwd(space);
   if (cwd) {
@@ -102,10 +181,11 @@ function repoForSpace(gh, space) {
         best = entry;
       }
     }
-    return best;
+    if (best) return { entry: best, cwd, matchedByCwd: true };
   }
   const mapped = space?.id ? gh?.spaceRepos?.[space.id] : null;
-  return mapped && repos[mapped] ? repos[mapped] : null;
+  const fallback = mapped && repos[mapped] ? repos[mapped] : null;
+  return { entry: fallback, cwd, matchedByCwd: false };
 }
 
 const openUrl = (url) => url && exec("xdg-open", [url]);
@@ -121,6 +201,7 @@ export default class GitHub extends View {
     this.tab = savedTab === "issues" ? "issues" : "prs";
     this.claude = ["claude"];
     this.lastAsked = 0;
+    this.lastAskedCwd = null;
     this.scroll = ScrollHandle.new();
     // Per-repo pagination & search cache keyed by entry.repo
     this.cache = new Map();
@@ -150,6 +231,8 @@ export default class GitHub extends View {
     this._lastRepo = null;
     this._lastSug = { tok: null, kind: "none", items: [] };
     this._scheduledEnsureKey = "";
+    this.prefetchSeq = 0;
+    this.prefetchKey = "";
 
     this.input = InputState.new({
       value: "",
@@ -477,21 +560,27 @@ export default class GitHub extends View {
     if (prev.syncAt !== syncAt) {
       prev.syncAt = syncAt;
       prev.pageSize = pageSize;
-      prev.pr.pages[0] = prList;
-      prev.pr.cursors[1] = entry.prPageInfo?.endCursor ?? null;
-      prev.pr.total = prTotal;
-      if (prev.page.prs === 1) {
-        prev.pr.pages.length = 1;
-        prev.pr.cursors.length = 2;
-        prev.pr.hasMore = Boolean(entry.prPageInfo?.hasNextPage);
+      const keepPr = Boolean(entry.error && prList.length === 0 && prev.pr.pages[0]?.length > 0);
+      if (!keepPr) {
+        prev.pr.pages[0] = prList;
+        prev.pr.cursors[1] = entry.prPageInfo?.endCursor ?? null;
+        prev.pr.total = prTotal;
+        if (prev.page.prs === 1) {
+          prev.pr.pages.length = 1;
+          prev.pr.cursors.length = 2;
+          prev.pr.hasMore = Boolean(entry.prPageInfo?.hasNextPage);
+        }
       }
-      prev.issue.pages[0] = issList;
-      prev.issue.cursors[1] = entry.issuePageInfo?.endCursor ?? null;
-      prev.issue.total = issTotal;
-      if (prev.page.issues === 1) {
-        prev.issue.pages.length = 1;
-        prev.issue.cursors.length = 2;
-        prev.issue.hasMore = Boolean(entry.issuePageInfo?.hasNextPage);
+      const keepIss = Boolean(entry.error && issList.length === 0 && prev.issue.pages[0]?.length > 0);
+      if (!keepIss) {
+        prev.issue.pages[0] = issList;
+        prev.issue.cursors[1] = entry.issuePageInfo?.endCursor ?? null;
+        prev.issue.total = issTotal;
+        if (prev.page.issues === 1) {
+          prev.issue.pages.length = 1;
+          prev.issue.cursors.length = 2;
+          prev.issue.hasMore = Boolean(entry.issuePageInfo?.hasNextPage);
+        }
       }
       // Mark cached remote searches stale so active filters (e.g. `-is:draft`) revalidate on sync.
       for (const sb of prev.searches.values()) {
@@ -502,7 +591,33 @@ export default class GitHub extends View {
     return prev;
   }
 
-  applyMutation(mut, gh) {
+  schedulePrefetch(kind, item, cx, delayMs = 120) {
+    const repoName = item?.repoName || this._lastEntry?.name || "";
+    if (checking() || !repoName || !item?.number) return;
+    const key = ghPrefetchKey(repoName, kind, item.number);
+    if (!key) return;
+    const seq = ++this.prefetchSeq;
+    this.prefetchKey = key;
+    const target = {
+      kind: kind === "pr" ? "pr" : "issue",
+      repoName,
+      number: Number(item.number),
+      repo: item.repo || this._lastEntry?.repo || null,
+    };
+    cx.timer.after(delayMs, () => {
+      if (this.prefetchSeq !== seq || this.prefetchKey !== key) return;
+      prefetchGhItem(target);
+    });
+  }
+
+  cancelPrefetch(key = "") {
+    if (!key || this.prefetchKey === key) {
+      this.prefetchSeq++;
+      this.prefetchKey = "";
+    }
+  }
+
+  applyMutation(mut, gh, pinnedAll) {
     if (!mut || (mut.number == null && !Array.isArray(mut.numbers))) return;
     const nums = new Set(
       (Array.isArray(mut.numbers) && mut.numbers.length ? mut.numbers : [mut.number])
@@ -512,6 +627,35 @@ export default class GitHub extends View {
     if (!nums.size) return;
     const slug = String(mut.repoName || "").toLowerCase();
     const isClosedOrMerged = mut.state === "MERGED" || mut.state === "CLOSED";
+    const patchFields = mut.patch && typeof mut.patch === "object" ? mut.patch : null;
+    const applyPatch = (item) => {
+      if (!nums.has(Number(item?.number))) return item;
+      const next = { ...item };
+      if (mut.state) next.state = mut.state;
+      if (typeof mut.draft === "boolean") next.draft = mut.draft;
+      if (patchFields) {
+        if (typeof patchFields.title === "string" && patchFields.title) next.title = patchFields.title;
+        if (typeof patchFields.state === "string" && patchFields.state) next.state = patchFields.state;
+        if (typeof patchFields.draft === "boolean") next.draft = patchFields.draft;
+        if (Number.isFinite(Number(patchFields.comments))) next.comments = Number(patchFields.comments);
+        if (Array.isArray(patchFields.labels)) next.labels = patchFields.labels;
+        if (Number.isFinite(Number(patchFields.updatedAt)) && patchFields.updatedAt > 0) next.updatedAt = Number(patchFields.updatedAt);
+        if (Array.isArray(patchFields.linkedPrs)) next.linkedPrs = patchFields.linkedPrs;
+      }
+      return next;
+    };
+    const patchLinked = (item) => {
+      if (!Array.isArray(item?.linkedPrs) || !item.linkedPrs.some((pr) => nums.has(Number(pr?.number)))) return item;
+      return {
+        ...item,
+        linkedPrs: item.linkedPrs.map((pr) => {
+          if (!nums.has(Number(pr?.number))) return pr;
+          if (isClosedOrMerged) return { ...pr, state: mut.state };
+          if (typeof mut.draft === "boolean") return { ...pr, draft: mut.draft };
+          return pr;
+        }),
+      };
+    };
     const matchRepos = new Set();
     if (mut.repo) matchRepos.add(mut.repo);
     if (slug && gh?.repos) {
@@ -528,15 +672,23 @@ export default class GitHub extends View {
           if (isClosedOrMerged) {
             st.pr.pages[pi] = st.pr.pages[pi].filter((item) => !nums.has(Number(item?.number)));
             removedFromPr += before - st.pr.pages[pi].length;
-          } else if (typeof mut.draft === "boolean") {
-            st.pr.pages[pi] = st.pr.pages[pi].map((item) =>
-              nums.has(Number(item?.number)) ? { ...item, draft: mut.draft } : item,
-            );
+          } else {
+            st.pr.pages[pi] = st.pr.pages[pi].map(applyPatch);
           }
         }
         if (removedFromPr > 0) st.pr.total = Math.max(0, st.pr.total - removedFromPr);
 
+        for (let pi = 0; pi < st.issue.pages.length; pi++) {
+          st.issue.pages[pi] = st.issue.pages[pi].map(patchLinked);
+        }
+
         for (const [sKey, sb] of st.searches.entries()) {
+          if (sKey.startsWith("issues:")) {
+            for (let pi = 0; pi < sb.pages.length; pi++) {
+              sb.pages[pi] = sb.pages[pi].map(patchLinked);
+            }
+            continue;
+          }
           if (!sKey.startsWith("prs:")) continue;
           const expectsOpen = /(?:^|\s)is:open\b/i.test(sKey) && !/(?:^|\s)is:(?:closed|merged)\b/i.test(sKey);
           let removedFromSearch = 0;
@@ -545,26 +697,119 @@ export default class GitHub extends View {
             if (isClosedOrMerged && expectsOpen) {
               sb.pages[pi] = sb.pages[pi].filter((item) => !nums.has(Number(item?.number)));
               removedFromSearch += before - sb.pages[pi].length;
-            } else if (isClosedOrMerged) {
-              sb.pages[pi] = sb.pages[pi].map((item) =>
-                nums.has(Number(item?.number)) ? { ...item, state: mut.state } : item,
-              );
-            } else if (typeof mut.draft === "boolean") {
-              sb.pages[pi] = sb.pages[pi].map((item) =>
-                nums.has(Number(item?.number)) ? { ...item, draft: mut.draft } : item,
-              );
+            } else {
+              sb.pages[pi] = sb.pages[pi].map(applyPatch);
             }
           }
           if (removedFromSearch > 0) sb.total = Math.max(0, sb.total - removedFromSearch);
-          sb.fetchedAt = 0;
-          sb.invalidatedAt = mut.at || Date.now();
+          if (!mut.fromLiveLoad) {
+            sb.fetchedAt = 0;
+            sb.invalidatedAt = mut.at || Date.now();
+          }
+        }
+      } else if (mut.kind === "issue") {
+        let removedFromIssue = 0;
+        for (let pi = 0; pi < st.issue.pages.length; pi++) {
+          const before = st.issue.pages[pi].length;
+          if (isClosedOrMerged) {
+            st.issue.pages[pi] = st.issue.pages[pi].filter((item) => !nums.has(Number(item?.number)));
+            removedFromIssue += before - st.issue.pages[pi].length;
+          } else {
+            st.issue.pages[pi] = st.issue.pages[pi].map(applyPatch);
+          }
+        }
+        if (removedFromIssue > 0) st.issue.total = Math.max(0, st.issue.total - removedFromIssue);
+
+        for (const [sKey, sb] of st.searches.entries()) {
+          if (!sKey.startsWith("issues:")) continue;
+          const expectsOpen = /(?:^|\s)is:open\b/i.test(sKey) && !/(?:^|\s)is:closed\b/i.test(sKey);
+          let removedFromSearch = 0;
+          for (let pi = 0; pi < sb.pages.length; pi++) {
+            const before = sb.pages[pi].length;
+            if (isClosedOrMerged && expectsOpen) {
+              sb.pages[pi] = sb.pages[pi].filter((item) => !nums.has(Number(item?.number)));
+              removedFromSearch += before - sb.pages[pi].length;
+            } else {
+              sb.pages[pi] = sb.pages[pi].map(applyPatch);
+            }
+          }
+          if (removedFromSearch > 0) sb.total = Math.max(0, sb.total - removedFromSearch);
+          if (!mut.fromLiveLoad) {
+            sb.fetchedAt = 0;
+            sb.invalidatedAt = mut.at || Date.now();
+          }
         }
       }
     }
+    if (slug && pinnedAll && Array.isArray(pinnedAll[slug])) {
+      let changed = false;
+      const nextList = pinnedAll[slug].map((p) => {
+        if (mut.kind === p.kind && nums.has(Number(p.number))) {
+          const next = applyPatch(p);
+          if (JSON.stringify(next) !== JSON.stringify(p)) { changed = true; return next; }
+        }
+        if (mut.kind === "pr" && p.kind === "issue") {
+          const next = patchLinked(p);
+          if (next !== p) { changed = true; return next; }
+        }
+        return p;
+      });
+      if (changed) setShared("hub.github.pinned", { ...pinnedAll, [slug]: nextList });
+    }
+  }
+
+  findLiveItem(kind, number, state) {
+    if (!state) return null;
+    const num = Number(number);
+    const bucket = kind === "pr" ? state.pr : state.issue;
+    for (const page of bucket.pages) {
+      const hit = page.find((it) => Number(it?.number) === num);
+      if (hit) return hit;
+    }
+    const prefix = kind === "pr" ? "prs:" : "issues:";
+    for (const [k, sb] of state.searches) {
+      if (!k.startsWith(prefix)) continue;
+      for (const page of sb.pages) {
+        const hit = page.find((it) => Number(it?.number) === num);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+
+  hydratePinned(pin, entry, space, state) {
+    const live = this.findLiveItem(pin.kind, pin.number, state);
+    if (live) return live;
+    return {
+      ...pin,
+      space: space?.id ?? "",
+      spaceName: space?.name ?? "",
+      repo: entry?.repo ?? "",
+      repoName: entry?.name ?? "",
+    };
+  }
+
+  togglePin(item, kind, entry, cx) {
+    const slug = String(entry?.name || item?.repoName || "").toLowerCase();
+    const num = Number(item?.number);
+    if (!slug || !Number.isFinite(num) || num <= 0) return;
+    const k = kind ?? item.kind ?? (this.tab === "prs" ? "pr" : "issue");
+    const raw = shared("hub.github.pinned");
+    const all = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const list = Array.isArray(all[slug]) ? all[slug] : [];
+    const idx = list.findIndex((p) => p && p.kind === k && Number(p.number) === num);
+    const nextList = idx >= 0
+      ? list.filter((_, i) => i !== idx)
+      : [...list, pinSnapshot(item, k)];
+    const nextAll = { ...all };
+    if (nextList.length) nextAll[slug] = nextList;
+    else delete nextAll[slug];
+    setShared("hub.github.pinned", nextAll);
+    cx.notify();
   }
 
   // Pool of locally known items for instant 0ms client-side filtering while typing or waiting on GitHub.
-  localMatches(tab, rawQuery, state, entry) {
+  localMatches(tab, rawQuery, state, entry, pinnedItems = []) {
     if (!state) return [];
     const seen = new Map();
     const bucket = tab === "prs" ? state.pr : state.issue;
@@ -582,6 +827,9 @@ export default class GitHub extends View {
           if (item?.number != null && !seen.has(item.number)) seen.set(item.number, item);
         }
       }
+    }
+    for (const item of pinnedItems) {
+      if (item?.number != null && !seen.has(item.number)) seen.set(item.number, item);
     }
     const parsed = parseFilterQuery(rawQuery);
     const viewer = this.effectiveMeta(entry).viewer;
@@ -819,10 +1067,13 @@ export default class GitHub extends View {
   }
 
   manualRefresh(cx) {
-    if (this._lastState) {
-      this._lastState.searches.clear();
-    }
     const now = Date.now();
+    if (this._lastState) {
+      for (const sb of this._lastState.searches.values()) {
+        sb.fetchedAt = 0;
+        sb.invalidatedAt = now;
+      }
+    }
     this.lastGhReq = now;
     setShared("hub.github.request", now);
     if (!isDefaultView(this.query[this.tab])) {
@@ -866,7 +1117,7 @@ export default class GitHub extends View {
     }
     const space = spaces().find((s) => s.active);
     const gh = published("hub.github") ?? {};
-    const entry = repoForSpace(gh, space);
+    const { entry, cwd, matchedByCwd } = resolveRepoForSpace(gh, space);
     const state = this.getRepoState(entry, gh.at ?? 0);
     this._lastEntry = entry;
     this._lastSpace = space;
@@ -874,10 +1125,11 @@ export default class GitHub extends View {
     if (entry) this.ensureMeta(entry, cx);
 
     const mut = shared("hub.github.mutated");
+    const pinnedAll = shared("hub.github.pinned") ?? {};
     const hasNewMut = Boolean(mut && typeof mut.at === "number" && mut.at > this.lastMutatedAt);
     if (hasNewMut) {
       this.lastMutatedAt = mut.at;
-      this.applyMutation(mut, gh);
+      this.applyMutation(mut, gh, pinnedAll);
     }
     const ghReq = shared("hub.github.request") ?? 0;
     const hasExtReq = typeof ghReq === "number" && ghReq > this.lastGhReq;
@@ -892,6 +1144,10 @@ export default class GitHub extends View {
     }
 
     const tab = this.tab;
+    const itemKind = tab === "prs" ? "pr" : "issue";
+    const pinnedRaw = entry?.name ? pinnedForRepo(pinnedAll, entry.name, itemKind) : [];
+    const pinnedNums = new Set(pinnedRaw.map((p) => Number(p.number)));
+    const pinnedItems = pinnedRaw.map((p) => this.hydratePinned(p, entry, space, state));
     const rawQuery = this.query[tab] ?? "";
     const isFiltered = !isDefaultView(rawQuery);
 
@@ -955,7 +1211,7 @@ export default class GitHub extends View {
         } else {
           // Instant 0ms local matches while GitHub responds!
           isLocalPreview = true;
-          items = this.localMatches(tab, rawQuery, state, entry);
+          items = this.localMatches(tab, rawQuery, state, entry, pinnedItems);
           activeTotal = items.length;
           totalPages = 1;
           curPage = 1;
@@ -972,8 +1228,20 @@ export default class GitHub extends View {
       }
     }
 
-    this.lastShownItems = items;
-    if (this.cursorIdx >= items.length) this.cursorIdx = items.length - 1;
+    const showPinnedSection = Boolean(!isFiltered && curPage === 1 && pinnedItems.length > 0);
+    const displayPinned = showPinnedSection ? pinnedItems : [];
+    const displayRest = showPinnedSection
+      ? items.filter((it) => !pinnedNums.has(Number(it?.number)))
+      : isFiltered && pinnedNums.size > 0
+        ? [
+            ...items.filter((it) => pinnedNums.has(Number(it?.number))),
+            ...items.filter((it) => !pinnedNums.has(Number(it?.number))),
+          ]
+        : items;
+
+    const shownItems = [...displayPinned, ...displayRest];
+    this.lastShownItems = shownItems;
+    if (this.cursorIdx >= shownItems.length) this.cursorIdx = shownItems.length - 1;
 
     // Active labels from query so matching label pills highlight on rows.
     const activeLabels = new Set(
@@ -986,10 +1254,18 @@ export default class GitHub extends View {
     this._lastSug = sug;
     if (this.suggestIdx >= sug.items.length) this.suggestIdx = 0;
 
-    // If we switched into a space whose repo isn't loaded yet, ask status-bar once.
-    if (space && !entry && !gh.running && Date.now() - this.lastAsked > 10_000 && shared("hub.settings")?.github?.enabled !== false) {
-      this.lastAsked = Date.now();
-      setShared("hub.github.request", this.lastAsked);
+    // If we switched into a space or folder whose repo isn't loaded yet, ask status-bar once.
+    if (matchedByCwd) this.lastAskedCwd = null;
+    if (space && !gh.running && Date.now() - this.lastAsked > 10_000 && shared("hub.settings")?.github?.enabled !== false) {
+      if (!entry) {
+        this.lastAsked = Date.now();
+        this.lastAskedCwd = cwd;
+        setShared("hub.github.request", this.lastAsked);
+      } else if (!matchedByCwd && cwd && cwd !== this.lastAskedCwd) {
+        this.lastAsked = Date.now();
+        this.lastAskedCwd = cwd;
+        setShared("hub.github.request", this.lastAsked);
+      }
     }
 
     const stop = (_e, cx) => cx.stop_propagation();
@@ -1036,6 +1312,27 @@ export default class GitHub extends View {
       return "";
     };
 
+    const pinBtn = (item, kind, isPinned) =>
+      div()
+        .id(`gh-pin-${kind === "pr" ? "pr" : "iss"}-${item.number}`)
+        .size(18)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(4)
+        .cursor_pointer()
+        .text_color(isPinned ? t.accent : t.dim)
+        .when(!isPinned, (el) => el.opacity(0.35))
+        .hover((s) => s.opacity(1).bg(t.raised).text_color(isPinned ? t.accent : t.foreground))
+        .tooltip(isPinned ? `Unpin ${kind === "pr" ? "PR" : "issue"}` : `Pin ${kind === "pr" ? "PR" : "issue"} to top`)
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.togglePin(item, kind, entry, cx);
+        })
+        .child(svg("mods/workspace-chrome/pin.svg").size(11));
+
     const prRow = (p, idx) => {
       const ciTone = p.ci === "fail" ? t.blocked : p.ci === "pass" ? t.done : p.ci === "pending" ? t.working : null;
       const ciGlyph = ciText(p);
@@ -1046,9 +1343,14 @@ export default class GitHub extends View {
         : p.draft ? ["DRAFT", t.dim]
         : ["PR", t.accent];
       const selected = idx === this.cursorIdx;
+      const isPinned = pinnedNums.has(Number(p.number));
+      const pfKey = ghPrefetchKey(p.repoName, "pr", p.number);
       return v_flex().id(`gh-pr-${p.number}`).relative().flex_none().w_full().px(14).py(9).gap(4).border_b(1).border_color(t.border).cursor_pointer()
+        .when(isPinned && !selected, (el) => el.bg(`${t.accent}0f`).child(div().absolute().left(0).top(0).bottom(0).w(2).bg(`${t.accent}88`)))
         .when(selected, (el) => el.bg(t.selected).child(div().absolute().left(0).top(0).bottom(0).w(2).bg(t.accent)))
-        .hover((s) => s.bg(t.hover)).on_click(() => openGhTab("pr", p))
+        .hover((s) => s.bg(t.hover))
+        .on_hover((over, cx2) => over ? this.schedulePrefetch("pr", p, cx2) : this.cancelPrefetch(pfKey))
+        .on_click(() => openGhTab("pr", p))
         .child(h_flex().gap(6).items_center()
           .child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(9.5).font_semibold()
             .text_color(badge[1]).child(badge[0]))
@@ -1061,6 +1363,7 @@ export default class GitHub extends View {
           ))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(`#${p.number}`))
           .child(div().flex_1().min_w(0).truncate().font_medium().child(p.title))
+          .child(pinBtn(p, "pr", isPinned))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(ago(p.updatedAt))))
         .child(h_flex().gap(8).items_center().text_size(11).text_color(t.muted)
           .when(Boolean(p.author), (el) => el.child(div().flex_none().child(p.author)))
@@ -1084,14 +1387,67 @@ export default class GitHub extends View {
     const issueRow = (i, idx) => {
       const closed = String(i.state || "OPEN").toUpperCase() === "CLOSED";
       const selected = idx === this.cursorIdx;
+      const isPinned = pinnedNums.has(Number(i.number));
+      const linked = activeLinkedPrs(i);
+      const primaryPr = linked[0] ?? null;
+      const prIcon = primaryPr
+        ? (primaryPr.state === "MERGED"
+          ? "assets/octicons/git-merge.svg"
+          : primaryPr.draft
+            ? "assets/octicons/git-pull-request-draft.svg"
+            : "assets/octicons/git-pull-request.svg")
+        : "";
+      const prColor = primaryPr
+        ? (primaryPr.state === "MERGED"
+          ? (t.ansi5 ?? t.accent)
+          : primaryPr.draft
+            ? t.dim
+            : t.accent)
+        : t.accent;
+      const prLabel = primaryPr
+        ? (linked.length > 1 ? `#${primaryPr.number} +${linked.length - 1}` : `#${primaryPr.number}`)
+        : "";
+      const prTip = linked.length
+        ? `${linked.map((pr) => `PR #${pr.number} (${pr.draft && pr.state === "OPEN" ? "DRAFT" : pr.state})${pr.title ? `: ${pr.title}` : ""}`).join("\n")}\nClick to open PR`
+        : "";
+      const pfKey = ghPrefetchKey(i.repoName, "issue", i.number);
+      const prPfKey = primaryPr ? ghPrefetchKey(i.repoName, "pr", primaryPr.number) : "";
       return v_flex().id(`gh-iss-${i.number}`).relative().flex_none().w_full().px(14).py(9).gap(4).border_b(1).border_color(t.border).cursor_pointer()
+        .when(isPinned && !selected, (el) => el.bg(`${t.accent}0f`).child(div().absolute().left(0).top(0).bottom(0).w(2).bg(`${t.accent}88`)))
         .when(selected, (el) => el.bg(t.selected).child(div().absolute().left(0).top(0).bottom(0).w(2).bg(t.accent)))
-        .hover((s) => s.bg(t.hover)).on_click(() => openGhTab("issue", i))
+        .hover((s) => s.bg(t.hover))
+        .on_hover((over, cx2) => over ? this.schedulePrefetch("issue", i, cx2) : this.cancelPrefetch(pfKey))
+        .on_click(() => openGhTab("issue", i))
         .child(h_flex().gap(6).items_center()
           .child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(9.5).font_semibold()
             .text_color(closed ? (t.ansi5 ?? t.blocked) : t.done).child(closed ? "CLOSED" : "ISSUE"))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(`#${i.number}`))
           .child(div().flex_1().min_w(0).truncate().font_medium().child(i.title))
+          .when(Boolean(primaryPr), (el) => el.child(
+            h_flex().id(`gh-iss-pr-${i.number}`).flex_none().px(5).py(1).gap(3).items_center().rounded(4)
+              .bg(t.raised).border_1().border_color(t.border)
+              .text_size(9.5).font_semibold().text_color(prColor).cursor_pointer()
+              .hover((s) => s.border_color(prColor))
+              .on_hover((over, cx2) => over
+                ? this.schedulePrefetch("pr", { ...primaryPr, repo: i.repo, repoName: i.repoName }, cx2)
+                : this.cancelPrefetch(prPfKey))
+              .tooltip(prTip)
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                openGhTab("pr", {
+                  ...primaryPr,
+                  kind: "pr",
+                  repo: i.repo,
+                  repoName: i.repoName,
+                  space: i.space,
+                  spaceName: i.spaceName,
+                });
+              })
+              .child(svg(prIcon).size(10).flex_none().text_color(prColor))
+              .child(prLabel),
+          ))
+          .child(pinBtn(i, "issue", isPinned))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(ago(i.updatedAt))))
         .child(h_flex().gap(8).items_center().text_size(11).text_color(t.muted)
           .when(Boolean(i.author), (el) => el.child(div().flex_none().child(i.author)))
@@ -1104,7 +1460,25 @@ export default class GitHub extends View {
         ));
     };
 
-    const rows = items.map((item, idx) => ((item.kind ?? (tab === "prs" ? "pr" : "issue")) === "pr" ? prRow(item, idx) : issueRow(item, idx)));
+    const drawItem = (item, idx) => ((item.kind ?? itemKind) === "pr" ? prRow(item, idx) : issueRow(item, idx));
+    const rows = [];
+    if (displayPinned.length > 0) {
+      rows.push(
+        h_flex().id("gh-pinned-hdr").h(24).flex_none().w_full().px(14).gap(6).items_center()
+          .bg(`${t.accent}18`).border_b(1).border_color(t.border).text_size(10.5).font_medium().text_color(t.accent)
+          .child(svg("mods/workspace-chrome/pin.svg").size(10).flex_none().text_color(t.accent))
+          .child(`Pinned · ${displayPinned.length}`),
+      );
+      for (let i = 0; i < displayPinned.length; i++) rows.push(drawItem(displayPinned[i], i));
+      if (displayRest.length > 0) {
+        rows.push(
+          h_flex().id("gh-all-hdr").h(22).flex_none().w_full().px(14).items_center()
+            .bg(t.raised).border_b(1).border_color(t.border).text_size(10).font_medium().text_color(t.dim)
+            .child(tab === "prs" ? "Pull requests" : "Issues"),
+        );
+      }
+    }
+    for (let i = 0; i < displayRest.length; i++) rows.push(drawItem(displayRest[i], displayPinned.length + i));
 
     const sync = gh.running ? "checking…" : gh.at ? ago(gh.at) : "";
     const cacheTip = entry?.cacheBacked
@@ -1226,11 +1600,15 @@ export default class GitHub extends View {
         if (k === "down" && this.lastShownItems.length > 0) {
           this.cursorIdx = Math.min(this.lastShownItems.length - 1, this.cursorIdx + 1);
           this.scroll.scroll_to_item(this.cursorIdx);
+          const curItem = this.lastShownItems[this.cursorIdx];
+          if (curItem) this.schedulePrefetch(curItem.kind ?? (tab === "prs" ? "pr" : "issue"), curItem, cx);
           cx.stop_propagation();
           cx.notify();
         } else if (k === "up" && this.lastShownItems.length > 0) {
           this.cursorIdx = Math.max(0, this.cursorIdx - 1);
           this.scroll.scroll_to_item(this.cursorIdx);
+          const curItem = this.lastShownItems[this.cursorIdx];
+          if (curItem) this.schedulePrefetch(curItem.kind ?? (tab === "prs" ? "pr" : "issue"), curItem, cx);
           cx.stop_propagation();
           cx.notify();
         } else if (k === "enter" && this.cursorIdx >= 0 && this.lastShownItems[this.cursorIdx]) {
@@ -1296,8 +1674,8 @@ export default class GitHub extends View {
               .on_mouse_down("left", (ev, cx) => { cx.stop_propagation(); this.clearSearchText(cx); })
               .child("×"),
           ))))
-      .when(Boolean(gh.error), (el) => el.child(v_flex().flex_none().px(14).py(8).gap(2).bg(t.raised).border_b(1).border_color(t.border)
-        .child(div().text_size(12).text_color(t.blocked).child(`GitHub: ${gh.error}`))))
+      .when(Boolean(gh.error || (rows.length > 0 && entry?.error)), (el) => el.child(v_flex().flex_none().px(14).py(8).gap(2).bg(t.raised).border_b(1).border_color(t.border)
+        .child(div().text_size(12).text_color(t.blocked).child(`GitHub: ${gh.error || entry?.error}`))))
       .when(Boolean(pageError), (el) => el.child(h_flex().flex_none().px(14).py(6).gap(8).items_center().bg(t.raised).border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(TRANSIENT_ERROR.test(pageError) ? t.muted : t.blocked)
           .child(TRANSIENT_ERROR.test(pageError) ? "GitHub didn't respond in time — showing local matches." : pageError))

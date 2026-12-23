@@ -2,17 +2,18 @@
 // and per-provider, with one bar per limit window. Reads shared "hub.usage" (status-bar fetches it).
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
-import { shared, setShared, theme, run, props, openOverlay, closeOverlay } from "herdr";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { agents, panes, spaces, shared, setShared, theme, run, props, openOverlay, closeOverlay, knownAgents, checking } from "herdr";
 import { narrow } from "./lib/workspace.js";
-import { nextReading, systemReading } from "./lib/system-feed.js";
+import { nextReading, resetTelemetry, systemReading, telemetrySnapshot } from "./lib/system-feed.js";
+import { analyzeBottlenecks, buildInsightsReviewTask, fmtRamMb, renderInsightsDashboard } from "./insights.js";
 
 const AGENTS = [
   { key: "claude", name: "Claude", short: "Claude", icon: "icons/claude.svg", tint: false },
   { key: "grok", name: "Grok", short: "Grok", icon: "icons/grok.svg", tint: true },
   { key: "antigravity", name: "Antigravity", short: "Agy", icon: "icons/antigravity.svg", tint: false },
 ];
-const HEADER = 32, SYS_H = 30, PROV_HEAD = 22, ROW = 46, ROW_SHORT = 28, GAP = 8, BAR_GAP = 6, PAD_B = 10;
+const HEADER = 32, INS_HEAD = 30, SYS_H = 30, PROV_HEAD = 22, ROW = 46, ROW_SHORT = 28, GAP = 8, BAR_GAP = 6, PAD_B = 10;
 const RAIL_ROW = 34, RAIL_GAP = 4, RAIL_PAD = 12;
 const ANIM_H = { duration: 190, easing: "ease-out" };
 const ANIM_O = { duration: 150, easing: "ease-out" };
@@ -94,14 +95,18 @@ function summaryInfo(agentKey, entry) {
 export default class Usage extends View {
   init(_props, cx) {
     this.isPicker = Boolean(props()?.picker);
+    this.isDashboard = Boolean(props()?.dashboard);
+    this.scroll = this.isDashboard ? ScrollHandle.new() : null;
     this.handle = cx.focus_handle();
     this.optimistic = {};
     this.height = 0;
     this.resizeSeq = 0;
     this.wasCollapsed = null;
+    this.reviewAgents = [];
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem("ui") || "{}"); } catch {}
     this.open = saved.open !== false;
+    this.insightsOpen = Boolean(saved.insightsOpen);
     this.collapsed = saved.collapsed && typeof saved.collapsed === "object" ? saved.collapsed : {};
     if (this.isPicker) return;
     cx.timer.every(60_000, (cx) => cx.notify());
@@ -111,6 +116,99 @@ export default class Usage extends View {
         cx.notify();
       }
     });
+    if (this.isDashboard && !checking()) {
+      cx.spawn(async (cx2) => {
+        const machine = spaces().find((s) => s.active)?.machine ?? null;
+        const list = await knownAgents({ on: machine }).catch(() => null);
+        if (Array.isArray(list)) {
+          this.reviewAgents = list.filter((a) => a?.installed && a?.run?.length && a.key !== "opencode");
+          cx2.notify();
+        }
+      });
+    }
+  }
+
+  close() {
+    try { this.scroll?.release(); } catch {}
+  }
+
+  selectedReviewAgent() {
+    const cfg = shared("hub.ghView.agentConfig");
+    const want = String(cfg?.agent || shared("hub.ghView.conflictAgent") || "claude").toLowerCase();
+    const list = this.reviewAgents ?? [];
+    if (list.length) {
+      return list.find((a) => String(a.key || "").toLowerCase() === want) ?? list[0];
+    }
+    return { key: "claude", name: "Claude Code", run: ["claude"] };
+  }
+
+  reviewLaunchSpec(analysis, reading) {
+    const space = spaces().find((s) => s.active);
+    const tabIds = new Set((space?.tabs ?? []).map((tb) => tb.id));
+    const paneCwd = panes().find((pn) => tabIds.has(pn.tab) && pn.cwd)?.cwd;
+    return {
+      space: space?.id,
+      name: "review · machine insights",
+      folder: paneCwd || space?.folder,
+      task: buildInsightsReviewTask(analysis, reading),
+    };
+  }
+
+  launchInsightsReview(analysis, reading) {
+    const chosen = this.selectedReviewAgent();
+    const launch = this.reviewLaunchSpec(analysis, reading);
+    const argv = Array.isArray(chosen?.run) && chosen.run.length ? chosen.run : ["claude"];
+    run("tab.new", {
+      space: launch.space,
+      name: launch.name,
+      folder: launch.folder,
+      argv,
+      task: launch.task,
+    });
+  }
+
+  openInsightsReviewMenu(analysis, reading) {
+    const list = this.reviewAgents ?? [];
+    if (!list.length) {
+      this.launchInsightsReview(analysis, reading);
+      return;
+    }
+    const chosen = this.selectedReviewAgent();
+    const cfg = shared("hub.ghView.agentConfig") ?? { agent: chosen?.key || "claude", models: {}, efforts: {} };
+    const launch = this.reviewLaunchSpec(analysis, reading);
+    openOverlay({
+      mod: "github-view",
+      kind: "popup",
+      at: "pointer",
+      width: 340,
+      height: 410,
+      props: {
+        role: "agent-action-menu",
+        menuTitle: "Review Machine Insights with…",
+        actionLabel: "Start review",
+        agents: list.map((a) => ({
+          key: a.key,
+          name: a.name,
+          icon: a.icon,
+          tint: Boolean(a.tint),
+          run: a.run,
+        })),
+        selectedKey: chosen?.key || "",
+        agentConfig: cfg,
+        launch,
+      },
+    });
+  }
+
+  openInsightsTab() {
+    const space = spaces().find((s) => s.active);
+    const spaceTabs = space?.tabs ?? [];
+    const allPanes = panes();
+    const existing = spaceTabs.find((tb) =>
+      tb.name === "Insights · Machine" && allPanes.some((p) => p.tab === tb.id && p.mod === "usage-meter"),
+    );
+    if (existing) return run("tab.select", { id: existing.id });
+    run("tab.new", { name: "Insights · Machine", space: space?.id, mod: "usage-meter", props: { dashboard: true } });
   }
 
   toggleUsageSetting(key, cx) {
@@ -155,12 +253,18 @@ export default class Usage extends View {
 
   saveUi() {
     try {
-      localStorage.setItem("ui", JSON.stringify({ open: this.open, collapsed: this.collapsed }));
+      localStorage.setItem("ui", JSON.stringify({ open: this.open, insightsOpen: this.insightsOpen, collapsed: this.collapsed }));
     } catch {}
   }
 
   toggleAll(cx) {
     this.open = !this.open;
+    this.saveUi();
+    cx.notify();
+  }
+
+  toggleInsights(cx) {
+    this.insightsOpen = !this.insightsOpen;
     this.saveUi();
     cx.notify();
   }
@@ -174,10 +278,31 @@ export default class Usage extends View {
   render(cx) {
     const t = theme();
     if (this.isPicker) return this.renderPicker(t);
-    const collapsed = narrow();
     const data = shared("hub.usage") ?? {};
     const sys = systemReading();
     const usageCfg = shared("hub.settings")?.usage ?? { claude: true, grok: true, antigravity: true };
+    const { history, rollups } = telemetrySnapshot();
+    const analysis = analyzeBottlenecks({
+      reading: sys,
+      rollups,
+      history,
+      agentsList: agents(),
+      usage: data,
+      usageCfg,
+    });
+    if (this.isDashboard) {
+      const reviewAgent = this.selectedReviewAgent();
+      return renderInsightsDashboard({
+        t,
+        analysis,
+        scroll: this.scroll,
+        reviewAgent,
+        onReset: (cx2) => { resetTelemetry(); cx2.notify(); },
+        onReview: () => this.launchInsightsReview(analysis, sys),
+        onReviewMenu: this.reviewAgents.length ? () => this.openInsightsReviewMenu(analysis, sys) : null,
+      });
+    }
+    const collapsed = narrow();
     const shown = AGENTS.filter((a) => usageCfg[a.key] !== false && (visibleWindows(a.key, data[a.key]).length || data[a.key]?.error));
     const sysLevel = (hot, warm) => (hot ? t.blocked : warm ? t.working : t.muted);
     const temp = sys?.cpuTemp != null;
@@ -189,7 +314,7 @@ export default class Usage extends View {
       { id: "ram", text: `${sys.ram}%`, color: sysLevel(sys.pressure >= 4, sys.pressure >= 2),
         tip: `RAM ${sys.ram}% · ${sys.usedGb.toFixed(1)} of ${Math.round(sys.totalGb)} GB in use · memory pressure ${sys.pressure >= 4 ? "critical" : sys.pressure >= 2 ? "high" : "normal"}` },
       sys.disk != null && { id: "disk", text: `${sys.disk}%`, color: sysLevel(sys.disk >= 90, sys.disk >= 75),
-        tip: `Disk ${sys.disk}% · ${sys.diskUsedGb.toFixed(1)} of ${Math.round(sys.diskTotalGb)} GB in use on /` },
+        tip: `Disk ${sys.disk}%${sys.diskUsedGb != null && sys.diskTotalGb != null ? ` · ${sys.diskUsedGb.toFixed(1)} of ${Math.round(sys.diskTotalGb)} GB in use on /` : ""}` },
       temp && { id: "temp", text: `${sys.cpuTemp}°`, unit: "C", color: sysLevel(sys.cpuTemp >= 90, sys.cpuTemp >= 80),
         tip: `CPU temperature ${sys.cpuTemp}°C · package sensor` },
     ].filter(Boolean);
@@ -230,6 +355,11 @@ export default class Usage extends View {
 
     // Resize the layout slot: expand immediately (so inner drawer glides up inside the slot),
     // and shrink after the collapse animation finishes so the drawer glides smoothly down first.
+    const topFactors = analysis.factors.slice(0, 3);
+    const insightsBodyH = topFactors.length
+      ? 10 + 18 + topFactors.length * 26 + Math.max(0, topFactors.length - 1) * 6 + 22
+      : 42;
+    const insightsExpH = (this.insightsOpen ? INS_HEAD + insightsBodyH : INS_HEAD) + 1;
     const totalRailItems = meters.length + shown.length;
     const railSepH = sys && shown.length ? 5 : 0;
     const railHeight = totalRailItems
@@ -237,7 +367,7 @@ export default class Usage extends View {
       : 0;
     const sysExpH = sys ? SYS_H + 1 : 0;
     const usageExpH = (this.open && shown.length) ? HEADER + openBodyH + 4 : HEADER + 2;
-    const targetHeight = collapsed ? railHeight : sysExpH + usageExpH;
+    const targetHeight = collapsed ? railHeight : sysExpH + insightsExpH + usageExpH;
     const modeChanged = this.wasCollapsed !== null && this.wasCollapsed !== collapsed;
     this.wasCollapsed = collapsed;
     if (targetHeight !== this.height) {
@@ -266,8 +396,15 @@ export default class Usage extends View {
       return v_flex().id("usage-meter").size_full().overflow_hidden().bg(t.chrome)
         .border_t(1).border_color(t.border).py(RAIL_PAD / 2).gap(RAIL_GAP).items_center().justify_center()
         .children(meters.map(({ id, text, color, tip }) => v_flex().id(`urail-sys-${id}`).w(34).h(RAIL_ROW).flex_none().rounded(7)
-          .items_center().justify_center().gap(2)
-          .tooltip(tip)
+          .items_center().justify_center().gap(2).cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .tooltip(`${tip} · Click for Insights`)
+          .on_click((_e, cx) => {
+            this.insightsOpen = true;
+            this.saveUi();
+            expandSidebar();
+            cx.notify();
+          })
           .child(image(`mods/usage-meter/${id}.svg`).size(14).flex_none())
           .child(div().text_size(9.5).line_height(1).font_medium().text_color(color).child(text))))
         .when(Boolean(sys && shown.length), (el) => el.child(div().w(20).h(1).flex_none().bg(t.border)))
@@ -322,6 +459,17 @@ export default class Usage extends View {
         .when(Boolean(resetLine), (el) => el.child(div().text_size(10.5).text_color(t.dim).truncate().child(resetLine)));
     };
 
+    const insColor = (level) => (level === "hot" ? t.blocked : level === "warn" ? t.working : t.done);
+    const topFactor = analysis.top;
+    const insIconColor = topFactor ? insColor(topFactor.level) : t.dim;
+    const heavyConc = analysis.concurrency.find((c) => c.key === "3+") ?? analysis.concurrency.find((c) => c.key === "2") ?? analysis.concurrency.at(-1) ?? null;
+    const topDev = analysis.devTools?.topTool ?? null;
+    const insFoot = topDev && topDev.live && (topDev.liveCpu >= 5 || topDev.liveRamMb >= 256)
+      ? `${topDev.name}: ${Math.round(topDev.liveCpu)}% CPU · ${fmtRamMb(topDev.liveRamMb)}`
+      : heavyConc && heavyConc.key !== "0"
+        ? `${heavyConc.label}: ${heavyConc.avgCpu ?? 0}% CPU · ${heavyConc.avgRam ?? 0}% RAM`
+        : analysis.windowText;
+
     // Pin drawer to the bottom of the layout slot so border_t glides smoothly up/down on open/close.
     return v_flex().id("usage-meter").size_full().justify_end().overflow_hidden().bg(t.chrome)
       .when(Boolean(sys), (el) => el.child(
@@ -331,6 +479,47 @@ export default class Usage extends View {
             .child(image(`mods/usage-meter/${id}.svg`).size(14).flex_none())
             .child(div().text_size(11).font_medium().text_color(color).child(text + unit))))
       ))
+      .child(
+        v_flex().id("insights-section").w_full().border_t(1).border_color(t.border).bg(t.chrome)
+          .child(h_flex().id("insights-toggle").h(INS_HEAD).flex_none().px(12).gap(6).items_center().cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .tooltip(this.insightsOpen ? "Collapse bottleneck insights" : `${analysis.headline} — expand bottleneck insights`)
+            .on_click((_e, cx) => this.toggleInsights(cx))
+            .child(svg(`mods/workspace-chrome/chevron-${this.insightsOpen ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
+            .child(svg("mods/usage-meter/insights.svg").size(12).flex_none().text_color(insIconColor))
+            .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Insights"))
+            .child(div().flex_1())
+            .child(
+              div().id("insights-open-tab").size(20).flex().items_center().justify_center().rounded(4)
+                .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
+                .tooltip("Open full Machine & Agent Insights tab")
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => { cx.stop_propagation(); this.openInsightsTab(); })
+                .child(svg("mods/usage-meter/expand.svg").size(11)),
+            ))
+          .child(
+            div().id("insights-body").w_full().flex_none().overflow_hidden()
+              .h(this.insightsOpen ? insightsBodyH : 0)
+              .opacity(this.insightsOpen ? 1 : 0)
+              .transition("height", ANIM_H)
+              .transition("opacity", ANIM_O)
+              .child(
+                v_flex().w_full().px(14).pb(10).gap(6)
+                  .child(div().h(16).text_size(11).font_medium().text_color(t.foreground).truncate().child(analysis.headline))
+                  .when(topFactors.length > 0, (el) => el.children(topFactors.map((f) => {
+                    const col = insColor(f.level);
+                    return v_flex().id(`ins-row-${f.id}`).h(26).flex_none().justify_center().gap(3)
+                      .tooltip(f.detail)
+                      .child(h_flex().justify_between().text_size(11)
+                        .child(div().text_color(t.muted).truncate().child(f.label))
+                        .child(div().font_medium().text_color(f.level === "ok" ? t.foreground : col).child(f.valueText)))
+                      .child(div().h(4).w_full().rounded(2).bg(t.raised).overflow_hidden()
+                        .child(div().h(4).rounded(2).bg(col).w(`${Math.max(2, f.score)}%`)));
+                  })))
+                  .child(div().h(16).w_full().truncate().text_size(10.5).text_color(t.dim).child(insFoot)),
+              ),
+          ),
+      )
       .child(
         v_flex().w_full().border_t(1).border_color(t.border).bg(t.chrome)
           // Expandable section header

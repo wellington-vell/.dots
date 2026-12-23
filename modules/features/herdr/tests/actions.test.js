@@ -3,6 +3,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as herdr from "herdr";
 import { flush, mount } from "./support/mount.js";
+import { workspace } from "./support/fixture.js";
+import { byId, click as clickId, texts } from "./support/fake-gpui.js";
+import { buildFileTree, flattenFileTree, ancestorDirPaths, formatRenameFrom } from "../config/mods/github-view/file-tree.js";
+import { buildSearchQuery } from "../config/mods/github-panel/filter.js";
+import { parseAgyModels } from "../config/mods/github-view/main.js";
+import { clearGhPrefetchCache, getFreshPrefetch } from "../lib/gh-prefetch.js";
+import { ghTabs, openGhTab } from "../lib/issue-tabs.js";
 import { formatLatexMath } from "../lib/rich/diagrams.js";
 import { parseInline } from "../lib/rich/markdown.js";
 import { parseRichBody } from "../lib/rich/media.js";
@@ -220,7 +227,73 @@ test("file-view: html links open in file-view and render preview with a browser 
   assert.ok(ran().some((c) => c === "xdg-open /tmp/vistas-01.html"), ran().join("; "));
 });
 
-test("github-view: large Files changed tab virtualizes rows and toggles file diffs on click", async () => {
+test("github-view file-tree: builds compacted hierarchy, rolls up stats, collapses, and filters", () => {
+  const files = [
+    { path: ".agents/agents-src/e2e-runner.md", additions: 0, deletions: 43, changeType: "DELETED" },
+    { path: ".agents/agents-src/council-delegate.md", additions: 0, deletions: 23, changeType: "DELETED" },
+    { path: ".agents/agents/council-delegate.md", additions: 5, deletions: 30, changeType: "MODIFIED" },
+    { path: "packages/core/utils/format.js", additions: 12, deletions: 4, changeType: "MODIFIED" },
+    { path: "README.md", additions: 3, deletions: 1, changeType: "MODIFIED" },
+  ];
+
+  const tree = buildFileTree(files);
+  assert.equal(tree.totalCount, 5);
+  assert.equal(tree.matchedCount, 5);
+  assert.equal(tree.folderCount, 4); // .agents, .agents/agents, .agents/agents-src, packages/core/utils
+
+  // Default (empty expandedDirs): all folders start collapsed, showing top-level folders and root files.
+  const defaultCollapsed = flattenFileTree(tree, new Set());
+  assert.deepEqual(
+    defaultCollapsed.entries.map((e) => `${e.kind}:${e.depth}:${e.name}`),
+    [
+      "dir:0:.agents",
+      "dir:0:packages/core/utils",
+      "file:0:README.md",
+    ],
+  );
+  assert.equal(defaultCollapsed.entries[0].open, false);
+  assert.equal(defaultCollapsed.entries[0].fileCount, 3);
+  assert.equal(defaultCollapsed.entries[0].additions, 5);
+  assert.equal(defaultCollapsed.entries[0].deletions, 96);
+  assert.equal(defaultCollapsed.entries[1].path, "packages/core/utils");
+  assert.equal(defaultCollapsed.entries[1].leafName, "utils");
+  assert.equal(defaultCollapsed.entries[1].fileCount, 1);
+
+  // Expanding all folders reveals the full compacted hierarchy.
+  const expanded = flattenFileTree(tree, new Set(tree.allDirPaths));
+  assert.deepEqual(
+    expanded.entries.map((e) => `${e.kind}:${e.depth}:${e.name}`),
+    [
+      "dir:0:.agents",
+      "dir:1:agents",
+      "file:2:council-delegate.md",
+      "dir:1:agents-src",
+      "file:2:council-delegate.md",
+      "file:2:e2e-runner.md",
+      "dir:0:packages/core/utils",
+      "file:1:format.js",
+      "file:0:README.md",
+    ],
+  );
+
+  // Filtering narrows to matching files and forceExpand reveals collapsed folders.
+  const filteredTree = buildFileTree(files, "e2e");
+  assert.equal(filteredTree.matchedCount, 1);
+  const filteredFlat = flattenFileTree(filteredTree, new Set(), { forceExpand: true });
+  assert.deepEqual(
+    filteredFlat.entries.map((e) => `${e.kind}:${e.depth}:${e.name}`),
+    [
+      "dir:0:.agents/agents-src",
+      "file:1:e2e-runner.md",
+    ],
+  );
+
+  assert.deepEqual(ancestorDirPaths(".agents/agents-src/e2e-runner.md"), [".agents", ".agents/agents-src"]);
+  assert.equal(formatRenameFrom({ path: "src/new.js", previousPath: "src/old.js" }), "old.js");
+  assert.equal(formatRenameFrom({ path: "src/new.js", previousPath: "lib/old.js" }), "lib/old.js");
+});
+
+test("github-view: large Files changed tab starts collapsed by default, expands folders, and toggles diffs", async () => {
   const files = Array.from({ length: 3000 }, (_, i) => ({
     path: `src/file-${i}.js`,
     previousPath: null,
@@ -249,26 +322,490 @@ test("github-view: large Files changed tab virtualizes rows and toggles file dif
   const nodes = walk(tree);
   const listNode = nodes.find((n) => n.tag === "list" && n.args[0] === "gh-view-files-list");
   assert.ok(listNode, "expected virtualized list gh-view-files-list");
-  assert.equal(listNode.children.length, 30, "only visible slice should be rendered");
-  assert.equal(v.getFilesLayout().totalRows, 3002); // title + 3000 files + bottom spacer
+  const trackCall = listNode.calls.find(([c]) => c === "track_scroll");
+  assert.equal(trackCall?.[1]?.[0], v.filesScroll, "files list must track persistent VirtualListScrollHandle");
 
+  // Default Tree mode starts with all folders collapsed: title + collapsed "src" + spacer = 3 rows.
+  const initialLayout = v.getFilesLayout();
+  assert.equal(initialLayout.mode, "tree");
+  assert.equal(initialLayout.totalRows, 3);
+  assert.equal(initialLayout.itemSizes.length, 3);
+  const dirRow = v.resolveFilesRow(initialLayout, 1);
+  assert.equal(dirRow.kind, "dir-row");
+  assert.equal(dirRow.name, "src");
+  assert.equal(dirRow.open, false);
+  assert.equal(dirRow.fileCount, 3000);
+  assert.equal(dirRow.additions, 6000);
+  assert.equal(dirRow.deletions, 3000);
+
+  // Clicking the folder row expands all 3000 files virtualized (title + src + 3000 files + spacer = 3003).
   const onItemClick = listNode.calls.find(([c]) => c === "on_item_click")?.[1]?.[0];
   assert.ok(onItemClick, "expected on_item_click handler on files list");
+  onItemClick("fd:src", m.cx);
+  assert.ok(v.expandedDirs.has("src"));
+  const expandedLayout = v.getFilesLayout();
+  assert.equal(expandedLayout.totalRows, 3003);
+  assert.equal(expandedLayout.itemSizes.length, 3003);
+  assert.ok(expandedLayout.itemSizes.every((h) => Number.isFinite(h) && h > 0));
+  const firstFile = v.resolveFilesRow(expandedLayout, 2);
+  assert.equal(firstFile.kind, "file-header");
+  assert.equal(firstFile.name, "file-0.js");
+  assert.equal(firstFile.depth, 1);
+
+  const expandedTree = m.render();
+  const expandedList = walk(expandedTree).find((n) => n.tag === "list" && n.args[0] === "gh-view-files-list");
+  assert.equal(expandedList.children.length, 30, "only visible slice should be rendered");
+
   onItemClick("fh:0:src/file-0.js", m.cx);
   assert.ok(v.openFiles.has("src/file-0.js"));
   const openLayout = v.getFilesLayout();
-  assert.equal(openLayout.totalRows, 3005); // +3 diff lines
-  assert.equal(v.resolveFilesRow(openLayout, 1).kind, "file-header");
-  assert.equal(v.resolveFilesRow(openLayout, 2).kind, "diff-line");
-  assert.equal(v.resolveFilesRow(openLayout, 4).last, true);
-  assert.equal(v.resolveFilesRow(openLayout, 5).file.path, "src/file-1.js");
+  assert.equal(openLayout.totalRows, 3006); // +3 diff lines
+  assert.equal(openLayout.itemSizes.length, openLayout.totalRows);
+  assert.equal(v.resolveFilesRow(openLayout, 2).kind, "file-header");
+  assert.equal(v.resolveFilesRow(openLayout, 3).kind, "diff-line");
+  assert.equal(v.resolveFilesRow(openLayout, 3).depth, 1);
+  assert.equal(v.resolveFilesRow(openLayout, 5).last, true);
+  assert.equal(v.resolveFilesRow(openLayout, 6).file.path, "src/file-1.js");
+
+  // Re-rendering with expanded file keeps the same scroll handle and exact itemSizes length.
+  const openTree = m.render();
+  const openList = walk(openTree).find((n) => n.tag === "list" && n.args[0] === "gh-view-files-list");
+  assert.equal(openList.calls.find(([c]) => c === "track_scroll")?.[1]?.[0], v.filesScroll);
+  assert.equal(openList.args[1].length, openLayout.totalRows);
 
   // Clicking a diff line should not collapse the file.
   onItemClick("dl:0:0", m.cx);
   assert.ok(v.openFiles.has("src/file-0.js"));
 
-  // Clicking the file header again collapses it.
+  // Clicking the folder row collapses it back to 3 rows.
+  onItemClick("fd:src", m.cx);
+  assert.ok(!v.expandedDirs.has("src"));
+  assert.equal(v.getFilesLayout().totalRows, 3);
+
+  // jumpToChangedFile expands ancestor folder, opens file, and scrolls to it.
+  v.jumpToChangedFile("src/file-2.js", m.cx);
+  assert.ok(v.expandedDirs.has("src"));
+  assert.ok(v.openFiles.has("src/file-2.js"));
+  assert.ok(v.filesScroll.at >= 2);
+
+  // Clicking the file headers collapses their diffs.
   onItemClick("fh:0:src/file-0.js", m.cx);
-  assert.ok(!v.openFiles.has("src/file-0.js"));
-  assert.equal(v.getFilesLayout().totalRows, 3002);
+  onItemClick("fh:2:src/file-2.js", m.cx);
+  assert.equal(v.openFiles.size, 0);
+  assert.equal(v.getFilesLayout().totalRows, 3003);
+
+  // Switching to Flat mode shows 3000 flat files without directory rows.
+  const treeForToggle = m.render();
+  clickId(treeForToggle, "ghv-files-mode-flat", m.cx);
+  assert.equal(v.filesViewMode, "flat");
+  const flatLayout = v.getFilesLayout();
+  assert.equal(flatLayout.totalRows, 3002); // title + 3000 files + bottom spacer
+  assert.equal(flatLayout.itemSizes.length, 3002);
+  assert.equal(v.resolveFilesRow(flatLayout, 1).kind, "file-header");
+  assert.equal(v.resolveFilesRow(flatLayout, 1).depth, 0);
+});
+
+test("github-panel: shows linked PR indicator on issues and opens PR on click", async () => {
+  const over = workspace({ prCount: 2, issueCount: 2 });
+  const repoEntry = Object.values(over.shared["hub.github"].repos)[0];
+  repoEntry.issues[0] = {
+    ...repoEntry.issues[0],
+    number: 386,
+    title: "F6. Authored asset pipeline",
+    linkedPrs: [{ number: 402, title: "Implement F6 pipeline", state: "OPEN", draft: false, url: "https://example/pull/402" }],
+  };
+  repoEntry.issues[1] = {
+    ...repoEntry.issues[1],
+    number: 378,
+    title: "D1. Character model",
+  };
+  const m = await mount("github-panel", { over });
+  m.view.tab = "issues";
+  const tree = m.render();
+
+  const prPill = byId(tree, "gh-iss-pr-386");
+  assert.ok(prPill, "expected linked PR indicator on issue #386");
+  assert.ok(texts({ $: prPill }).includes("#402"), "expected PR number on indicator");
+  assert.equal(byId(tree, "gh-iss-pr-378"), undefined, "issue without linked PR should not show indicator");
+
+  clickId(tree, "gh-iss-pr-386", m.cx);
+  const openCall = herdr.log.run.find(([cmd]) => cmd === "tab.new");
+  assert.ok(openCall, "clicking PR indicator should open a github-view tab");
+  assert.equal(openCall[1]?.props?.kind, "pr");
+  assert.equal(openCall[1]?.props?.number, 402);
+});
+
+test("github-panel and github-view: pin and unpin issues and PRs", async () => {
+  const over = workspace({ prCount: 2, issueCount: 2 });
+  const repoEntry = Object.values(over.shared["hub.github"].repos)[0];
+  repoEntry.issues[0] = { ...repoEntry.issues[0], number: 386, title: "First issue" };
+  repoEntry.issues[1] = { ...repoEntry.issues[1], number: 378, title: "Second issue" };
+
+  const m = await mount("github-panel", { over });
+  m.view.tab = "issues";
+  let tree = m.render();
+  assert.equal(byId(tree, "gh-pinned-hdr"), undefined);
+
+  // Pin second issue (#378) -> appears in Pinned section at the top without duplicating below.
+  clickId(tree, "gh-pin-iss-378", m.cx);
+  tree = m.render();
+  assert.ok(byId(tree, "gh-pinned-hdr"), "expected Pinned section header");
+  assert.deepEqual(m.view.lastShownItems.map((it) => it.number), [378, 386]);
+  const slug = repoEntry.name.toLowerCase();
+  assert.equal(herdr.state.shared["hub.github.pinned"]?.[slug]?.length, 1);
+  assert.equal(herdr.state.shared["hub.github.pinned"][slug][0].number, 378);
+
+  // Unpin restores normal order and removes Pinned section.
+  clickId(tree, "gh-pin-iss-378", m.cx);
+  tree = m.render();
+  assert.equal(byId(tree, "gh-pinned-hdr"), undefined);
+  assert.deepEqual(m.view.lastShownItems.map((it) => it.number), [386, 378]);
+
+  // Pinning from github-view header toggles the same shared pin store.
+  const prView = await pullRequest({ code: 0, stdout: "[]", stderr: "" });
+  const vTree = prView.render();
+  assert.ok(byId(vTree, "ghv-pin"), "expected Pin button in github-view header");
+  clickId(vTree, "ghv-pin", prView.cx);
+  assert.equal(herdr.state.shared["hub.github.pinned"]?.["o/r"]?.[0]?.number, 7);
+  assert.equal(herdr.state.shared["hub.github.pinned"]?.["o/r"]?.[0]?.kind, "pr");
+  clickId(prView.render(), "ghv-pin", prView.cx);
+  assert.equal(herdr.state.shared["hub.github.pinned"]?.["o/r"], undefined);
+});
+
+test("github-view insights: Contributors tab renders commits/day, PRs drafted, and PRs merged charts", async () => {
+  const m = await mount("github-view", { props: { kind: "insights", repoName: "o/r", repo: "/src/r" } });
+  const ins = m.view.insights;
+  assert.ok(ins, "expected InsightsView to mount");
+  ins.section = "contributors";
+  ins.days = 7;
+  ins.loading = false;
+  ins.data = {
+    ok: true,
+    repo: "o/r",
+    period: { days: 7, bucketDays: 1 },
+    summary: { prsMerged: 4, prsMergedPrev: 2, prsDrafted: 3, prsDraftedPrev: 1, prsDraftNow: 1, commitsPerDay: 2.0 },
+    git: { available: true, commits: 14, commitsPrev: 10, activeDays: 5 },
+    timeline: [
+      { label: "Dec 17", commits: 2, prsDrafted: 1, prsMerged: 0 },
+      { label: "Dec 18", commits: 5, prsDrafted: 0, prsMerged: 2 },
+      { label: "Dec 19", commits: 0, prsDrafted: 1, prsMerged: 1 },
+      { label: "Dec 20", commits: 7, prsDrafted: 1, prsMerged: 1 },
+    ],
+    contributors: [
+      {
+        author: "alice",
+        commits: 10,
+        prsDrafted: 2,
+        prsMerged: 3,
+        prsOpen: 1,
+        issuesOpened: 1,
+        issuesClosed: 2,
+        comments: 4,
+        additions: 120,
+        deletions: 40,
+        daily: { commits: [2, 3, 0, 5], prsDrafted: [1, 0, 0, 1], prsMerged: [0, 2, 0, 1] },
+      },
+      {
+        author: "bob",
+        commits: 4,
+        prsDrafted: 1,
+        prsMerged: 1,
+        prsOpen: 0,
+        issuesOpened: 0,
+        issuesClosed: 1,
+        comments: 1,
+        additions: 30,
+        deletions: 10,
+        daily: { commits: [0, 2, 0, 2], prsDrafted: [0, 0, 1, 0], prsMerged: [0, 0, 1, 0] },
+      },
+    ],
+  };
+
+  const tree = m.render();
+  assert.ok(byId(tree, "card-contrib-commits"), "expected Commits per Day chart card");
+  assert.ok(byId(tree, "card-contrib-drafted"), "expected PRs Drafted chart card");
+  assert.ok(byId(tree, "card-contrib-merged"), "expected PRs Merged chart card");
+  assert.ok(byId(tree, "ins-cc-commits-bar-3"), "expected daily commit bar");
+  assert.ok(byId(tree, "ins-cc-drafted-bar-0"), "expected PR drafted bar");
+  assert.ok(byId(tree, "ins-cc-merged-bar-1"), "expected PR merged bar");
+  assert.ok(byId(tree, "ins-c-0-commits"), "expected per-contributor commits sparkline");
+  assert.ok(byId(tree, "ins-c-0-drafted"), "expected per-contributor PRs drafted sparkline");
+  assert.ok(byId(tree, "ins-c-0-merged"), "expected per-contributor PRs merged sparkline");
+  assert.ok(texts({ $: byId(tree, "card-contrib-commits") }).join(" ").includes("14"));
+  assert.ok(texts({ $: byId(tree, "card-contrib-drafted") }).join(" ").includes("3"));
+  assert.ok(texts({ $: byId(tree, "card-contrib-merged") }).join(" ").includes("4"));
+});
+
+test("github-panel hover prefetch warms github-view and reopening an issue tab refreshes it", async () => {
+  clearGhPrefetchCache();
+  ghTabs.clear();
+  const over = workspace({ prCount: 1, issueCount: 2 });
+  const repoEntry = Object.values(over.shared["hub.github"].repos)[0];
+  repoEntry.issues[0] = { ...repoEntry.issues[0], number: 386, title: "Old cached title", state: "OPEN", comments: 0 };
+  repoEntry.issues[1] = { ...repoEntry.issues[1], number: 378, title: "Other issue", state: "OPEN", comments: 0 };
+
+  let issueFetchCount = 0;
+  let liveTitle = "Fresh title from GitHub";
+  const m = await mount("github-panel", {
+    over: {
+      ...over,
+      exec: (cmd, args) => {
+        if (cmd === "gh" && args[0] === "auth") return { code: 0, stdout: "tok\n", stderr: "" };
+        if (cmd === "gh" && args[0] === "api" && args.some((a) => String(a).includes("/issues/386/comments"))) {
+          return { code: 0, stdout: JSON.stringify([[{ id: 9, body: "hi", user: { login: "alice" }, created_at: "2026-12-23T00:00:00Z" }]]), stderr: "" };
+        }
+        if (cmd === "gh" && args[0] === "api" && String(args[1]).endsWith("/issues/386")) {
+          issueFetchCount++;
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              number: 386,
+              title: liveTitle,
+              body: "Updated body",
+              state: "open",
+              html_url: "https://github.com/acme/app/issues/386",
+              created_at: "2026-12-22T00:00:00Z",
+              updated_at: "2026-12-23T06:00:00Z",
+              user: { login: "alice" },
+              labels: [{ name: "bug", color: "d73a4a" }],
+              assignees: [],
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+          return { code: 0, stdout: JSON.stringify({ data: { viewer: { login: "me" }, repository: { id: "R1", issue: { id: "I1", timelineItems: { nodes: [] }, assignees: { nodes: [] }, participants: { totalCount: 1, nodes: [] }, closedByPullRequestsReferences: { nodes: [] }, subIssues: { nodes: [] }, projectItems: { nodes: [] }, issueFieldValues: { nodes: [] }, linkedBranches: { nodes: [] } } } } }), stderr: "" };
+        }
+        return { code: 0, stdout: "{}", stderr: "" };
+      },
+    },
+  });
+  m.view.tab = "issues";
+  const panelTree = m.render();
+  const row386 = byId(panelTree, "gh-iss-386");
+  const row378 = byId(panelTree, "gh-iss-378");
+  assert.ok(row386 && row378, "expected issue rows");
+  const hover386 = row386.calls.find(([n]) => n === "on_hover")?.[1]?.[0];
+  const hover378 = row378.calls.find(([n]) => n === "on_hover")?.[1]?.[0];
+  assert.ok(hover386 && hover378, "expected on_hover prefetch handlers");
+
+  // Brief hover (<120ms) then moving away cancels prefetch without spawning gh.
+  hover378(true, m.cx);
+  await m.advance(60);
+  hover378(false, m.cx);
+  await m.advance(120);
+  assert.equal(issueFetchCount, 0);
+
+  // Sustained hover (>=120ms) on #386 prefetches its live bundle.
+  hover386(true, m.cx);
+  await m.advance(150);
+  await flush();
+  assert.equal(issueFetchCount, 1);
+  assert.ok(getFreshPrefetch(repoEntry.name, "issue", 386), "expected warm prefetch cache entry for #386");
+
+  // Opening #386 in github-view reuses the warm prefetch (still 1 fetch!) and propagates updated title to github-panel.
+  const vMount = await mount("github-view", {
+    keep: true,
+    props: { kind: "issue", repoName: repoEntry.name, repo: repoEntry.repo, number: 386, title: "Old cached title", url: "https://github.com/acme/app/issues/386" },
+  });
+  await flush();
+  assert.equal(issueFetchCount, 1, "opening prefetched issue must reuse prefetch without duplicate fetch");
+  assert.equal(vMount.view.issue?.title, "Fresh title from GitHub");
+
+  // github-panel receives the live mutation patch and updates the row title.
+  const updatedPanelTree = m.render();
+  assert.ok(texts(updatedPanelTree).includes("Fresh title from GitHub"), "github-panel should reflect updated issue title");
+
+  // Re-opening an already-open tab via openGhTab forces a refresh once the prefetch window ages out.
+  const space = herdr.state.spaces[0];
+  const existingTabId = space.tabs[0].id;
+  ghTabs.set(`${space.id}:${repoEntry.name}:issue:386`, existingTabId);
+  clearGhPrefetchCache();
+  liveTitle = "Even newer title after reopen";
+  openGhTab("issue", { repoName: repoEntry.name, repo: repoEntry.repo, number: 386, title: "Fresh title from GitHub", url: "https://github.com/acme/app/issues/386" });
+  vMount.render();
+  await vMount.advance(10);
+  await flush();
+  assert.equal(issueFetchCount, 2, "reopening existing issue tab must refresh from GitHub");
+  assert.equal(vMount.view.issue?.title, "Even newer title after reopen");
+  clearGhPrefetchCache();
+});
+
+test("github-view agent-action-menu: shows versioned Claude and Antigravity model names", async () => {
+  // parseAgyModels handles both tab-separated and space-separated/spinner-prefixed lines.
+  const parsedAgy = parseAgyModels(
+    "\r⠋ Fetching...\rgemini-4-neon-high\tGemini Neon (High)\n"
+    + "gemini-4-neon-low   Gemini Neon (Low)\n"
+    + "gemini-pro-orchestrator-neon   Orchestrator (Neon)\n"
+    + "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n",
+  );
+  assert.deepEqual(parsedAgy.map((m) => m.label), ["Gemini Neon", "Orchestrator (Neon)", "Claude Opus 5.5"]);
+  assert.deepEqual(parsedAgy[0].efforts, ["low", "high"]);
+
+  const agents = [
+    { key: "claude", name: "Claude Code", run: ["claude"] },
+    { key: "antigravity", name: "Antigravity", run: ["agy"] },
+  ];
+  const m = await mount("github-view", {
+    over: {
+      exec: (cmd, args) => {
+        if (cmd === "sh" && String(args[1]).includes(".claude/settings.json")) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ model: "opus", modelSettings: { "claude-opus-5-6": {}, "claude-fable-5-2": {}, "claude-fable-5-1": {} } }),
+            stderr: "",
+          };
+        }
+        return { code: 1, stdout: "", stderr: "" };
+      },
+    },
+    props: {
+      role: "agent-action-menu",
+      menuTitle: "Work on issue with…",
+      actionLabel: "Work on issue",
+      agents,
+      selectedKey: "claude",
+      launch: { space: "sp0", name: "issue #1", folder: "/tmp", task: "do it" },
+    },
+  });
+  await flush();
+  const claudeText = texts(m.render());
+  for (const name of ["Opus 5.6", "Fable 5.2", "Sonnet 5.6", "Haiku 5.5", "Fable 5.1"]) {
+    assert.ok(claudeText.includes(name), `expected Claude model name ${name} in ${claudeText.join(", ")}`);
+  }
+  assert.ok(!claudeText.includes("claude-opus-5-6"), "should not duplicate claude-opus-5-6 alongside Opus 5.6");
+
+  // Switch provider to Antigravity -> shows all Antigravity model names immediately (even when agy CLI fails).
+  clickId(m.render(), "ghv-cap-antigravity", m.cx);
+  await flush();
+  const agyText = texts(m.render());
+  for (const name of ["Gemini Neon", "Gemini Carbon", "Gemini Helium", "Gemini Hydrogen", "Orchestrator (Neon)", "Orchestrator (Carbon)", "Claude Opus 5.5", "Claude Sonnet 5.5"]) {
+    assert.ok(agyText.includes(name), `expected Antigravity model name ${name} in ${agyText.join(", ")}`);
+  }
+});
+
+test("status-bar: hydrates GitHub list from local SQLite snapshot immediately while sync is running, and preserves it on sync error", async () => {
+  let releaseSync;
+  const syncGate = new Promise((r) => { releaseSync = r; });
+  let syncResult = {
+    code: 0,
+    stdout: JSON.stringify({
+      ok: true,
+      repo: "acme/app",
+      prs: [{ kind: "pr", number: 2, title: "Fresh synced PR", state: "OPEN", repo: "/src/r", repoName: "acme/app", labels: [], updatedAt: 2000 }],
+      issues: [{ kind: "issue", number: 20, title: "Fresh synced issue", state: "OPEN", repo: "/src/r", repoName: "acme/app", labels: [], updatedAt: 2000 }],
+      prTotal: 1,
+      issueTotal: 1,
+      prHasMore: false,
+      issueHasMore: false,
+      pageSize: 30,
+      totalIndexed: 2,
+      commentsIndexed: 0,
+      syncedAt: 2000,
+      backfillDone: true,
+    }),
+    stderr: "",
+  };
+
+  const m = await mount("status-bar", {
+    over: {
+      spaces: [{ id: "sp0", name: "sepro", folder: "/src/r", active: true, tabs: [{ id: "t0", active: true, title: "sh", panes: 1 }] }],
+      panes: [{ pane: "p0", tab: "t0", cwd: "/src/r", kind: "terminal", active: true }],
+      focused: { pane: "p0", cwd: "/src/r", terminal: "term0" },
+      shared: {},
+      exec: async (cmd, args) => {
+        if (cmd === "git" && args.includes("--show-toplevel")) return { code: 0, stdout: "/src/r\n", stderr: "" };
+        if (cmd === "git" && args.includes("get-url")) return { code: 0, stdout: "git@github.com:acme/app.git\n", stderr: "" };
+        if (cmd === "python3" && args[1] === "snapshot") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              repo: "acme/app",
+              prs: [{ kind: "pr", number: 1, title: "Cached PR", state: "OPEN", repo: "/src/r", repoName: "acme/app", labels: [], updatedAt: 1000 }],
+              issues: [{ kind: "issue", number: 10, title: "Cached issue", state: "OPEN", repo: "/src/r", repoName: "acme/app", labels: [], updatedAt: 1000 }],
+              prTotal: 1,
+              issueTotal: 1,
+              prHasMore: false,
+              issueHasMore: false,
+              pageSize: 30,
+              totalIndexed: 2,
+              commentsIndexed: 0,
+              syncedAt: 1000,
+              backfillDone: true,
+            }),
+            stderr: "",
+          };
+        }
+        if (cmd === "python3" && args[1] === "sync") {
+          await syncGate;
+          return syncResult;
+        }
+        if (cmd === "gh" && args[0] === "search") return { code: 0, stdout: "[]", stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    },
+  });
+
+  m.view.refresh(m.cx, false);
+  await flush();
+
+  // While sync is still blocked, hub.github must ALREADY contain the hydrated cached list with running=true.
+  const mid = herdr.state.shared["hub.github"];
+  assert.equal(mid?.running, true);
+  assert.equal(mid?.repos?.["/src/r"]?.prs?.[0]?.title, "Cached PR");
+  assert.equal(mid?.repos?.["/src/r"]?.issues?.[0]?.title, "Cached issue");
+  assert.equal(mid?.repos?.["/src/r"]?.prTotal, 1);
+
+  // Once sync finishes, hub.github updates to the fresh synced items with running=false.
+  releaseSync();
+  await flush();
+  const done = herdr.state.shared["hub.github"];
+  assert.equal(done?.running, false);
+  assert.equal(done?.repos?.["/src/r"]?.prs?.[0]?.title, "Fresh synced PR");
+
+  // If a subsequent sync fails, cached items must stay visible with error attached instead of being wiped.
+  syncResult = { code: 1, stdout: "", stderr: "HTTP 502 Bad Gateway" };
+  m.view.lastRun = 0;
+  m.view.refresh(m.cx, false);
+  await flush();
+  const afterErr = herdr.state.shared["hub.github"];
+  assert.equal(afterErr?.running, false);
+  assert.equal(afterErr?.repos?.["/src/r"]?.prs?.[0]?.title, "Fresh synced PR");
+  assert.ok(afterErr?.repos?.["/src/r"]?.error?.includes("502"));
+});
+
+test("github-panel: falls back to spaceRepos when cwd is outside repo root while checking, and keeps filtered list on manual refresh", async () => {
+  const over = workspace({ prCount: 2, issueCount: 2 });
+  // Simulate pane cwd in a worktree/folder outside the cached repo root while sync is running.
+  over.panes[0].cwd = "/src/worktree-other";
+  over.focused.cwd = "/src/worktree-other";
+  over.shared["hub.github"].running = true;
+
+  const m = await mount("github-panel", { over });
+  const tree = m.render();
+  const allText = texts(tree).join(" ");
+  assert.ok(!allText.includes("Loading GitHub issues & PRs"), "must not blank the list while updating when spaceRepos has cached repo");
+  assert.ok(allText.includes("checking…"), "header should still show checking…");
+  assert.equal(m.view.lastShownItems.length, 2, "cached PRs should stay rendered");
+
+  // Manual refresh with an active filter marks searches stale instead of clearing them.
+  m.view.query.prs = "is:draft";
+  const state = m.view._lastState;
+  const searchKey = `prs:${buildSearchQuery("acme/app", "prs", "is:draft")}`;
+  state.searches.set(searchKey, {
+    pages: [[m.view.lastShownItems[0]]],
+    cursors: [null],
+    hasMore: false,
+    total: 1,
+    page: 1,
+    loadingPage: null,
+    error: null,
+    fetchedAt: Date.now(),
+    seq: 1,
+  });
+  m.view.manualRefresh(m.cx);
+  assert.equal(state.searches.size, 1, "manualRefresh must keep cached search bucket for stale-while-revalidate");
+  assert.equal(state.searches.get(searchKey).fetchedAt, 0, "manualRefresh should mark search bucket stale");
+  assert.equal(state.searches.get(searchKey).pages[0].length, 1, "cached search rows stay visible while revalidating");
 });

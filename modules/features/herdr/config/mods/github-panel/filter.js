@@ -35,6 +35,7 @@ const ISSUE_NODE_FIELDS = `
   assignees(first:10) { nodes { login } }
   labels(first:10) { nodes { name color } }
   comments { totalCount }
+  closedByPullRequestsReferences(first:10) { nodes { number title state isDraft url } }
 `;
 
 export const GH_PR_PAGE_QUERY = `query($owner:String!, $name:String!, $first:Int!, $after:String) {
@@ -365,6 +366,9 @@ export function matchesLocal(item, tab, parsed, opts = {}) {
     } else if (q.key === "no") {
       if (v === "label") ok = (item.labels ?? []).length === 0;
       else if (v === "assignee") ok = !Array.isArray(item.assignees) || item.assignees.length === 0;
+    } else if (q.key === "linked") {
+      if (v === "pr" && Array.isArray(item.linkedPrs)) ok = item.linkedPrs.length > 0;
+      else continue;
     } else {
       // Remote-only qualifiers (mentions, involves, commenter, milestone, in, sort, linked):
       // stay optimistic locally until GitHub answers.
