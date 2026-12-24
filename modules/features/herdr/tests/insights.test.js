@@ -121,21 +121,26 @@ test("usage-meter: renders collapsible Insights section and full-tab Machine Ins
   assert.ok(byId(tree, "ins-row-cpu"));
   assert.equal(byId(tree, "insights-more"), undefined);
 
-  // Click expand button -> opens full-tab dashboard
+  // Click expand button -> opens Machine Insights dialog overlay
   click(tree, "insights-open-tab", m.cx);
-  const [cmd, args] = log.run.at(-1);
-  assert.equal(cmd, "tab.new");
-  assert.equal(args.mod, "usage-meter");
-  assert.deepEqual(args.props, { dashboard: true });
+  const ov = log.overlays.at(-1);
+  assert.equal(ov?.mod, "usage-meter");
+  assert.equal(ov?.kind, "dialog");
+  assert.deepEqual(ov?.props, { dashboard: true });
 
-  // Mount the full-tab dashboard itself and verify sections + reset button
-  const dash = await mount("usage-meter", { props: { dashboard: true }, keep: true });
+  // Mount the dashboard overlay itself and verify sections, close button, Esc, and reset button
+  const dash = await mount("usage-meter", { props: { dashboard: true, overlay: "ov-dash" }, keep: true });
   const dTree = dash.render();
   assert.ok(byId(dTree, "machine-insights-dashboard"));
   assert.ok(byId(dTree, "dash-ranking"));
   assert.ok(byId(dTree, "dash-concurrency"));
   assert.ok(byId(dTree, "dash-programs"));
+  assert.ok(byId(dTree, "dash-close"));
   assert.ok(texts(dTree).some((s) => s.includes("CPU Saturation")));
+
+  log.closedOverlays.length = 0;
+  click(dTree, "dash-close", dash.cx);
+  assert.deepEqual(log.closedOverlays, ["ov-dash"]);
 
   click(dTree, "dash-reset", dash.cx);
   assert.equal(telemetrySnapshot().rollups.samples, 0);

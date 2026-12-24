@@ -7,7 +7,7 @@
 
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, exec, theme, settings, props, run, } from "herdr";
+import { spaces, panes, exec, theme, settings, props, run, closeOverlay } from "herdr";
 import { parseRichBody, } from "./lib/rich/media.js";
 import { prewarmBlocks, estimateBlocksHeight } from "./lib/rich/markdown.js";
 import { highlightKey } from "./lib/rich/highlight.js";
@@ -330,6 +330,7 @@ export default class LinearView extends RichView {
     }
     this.lightbox = null;
     this.handle = cx.focus_handle();
+    if (this.p?.overlay) this.handle.focus();
     this.scroll = ScrollHandle.new();
     this.sideScroll = ScrollHandle.new();
     this.width = 960;
@@ -981,13 +982,19 @@ export default class LinearView extends RichView {
     const idCopied = this.copiedKey === "hdr-id";
     const descCopied = this.copiedKey === "desc-cp";
 
+    const overlayId = this.p?.overlay ?? props()?.overlay ?? null;
     return v_flex().id("linear-view").size_full().min_h(0).overflow_hidden().bg(ln.canvas).text_color(ln.fg).text_size(14)
       .track_focus(this.handle)
       .on_key_down((ev, cx) => {
-        if (ev.key === "escape" && linearCompare.pick) {
-          linearCompare.pick = null;
-          cx.stop_propagation();
-          cx.notify();
+        if (ev.key === "escape") {
+          if (linearCompare.pick) {
+            linearCompare.pick = null;
+            cx.stop_propagation();
+            cx.notify();
+          } else if (overlayId) {
+            closeOverlay(overlayId);
+            cx.stop_propagation();
+          }
         }
       })
       .on_size_change(({ width }, cx) => {
@@ -1026,7 +1033,8 @@ export default class LinearView extends RichView {
         // Right subtle actions
         .child(h_flex().flex_none().gap(6).items_center()
           .when(Boolean(url), (el) => el.child(ghostBtn("linv-web", "Open in Linear", () => openExternalUrl(url), ICON.external)))
-          .child(ghostBtn("linv-reload", "↻", (cx2) => this.load(cx2)))))
+          .child(ghostBtn("linv-reload", "↻", (cx2) => this.load(cx2)))
+          .when(Boolean(overlayId), (el) => el.child(ghostBtn("linv-close", "×", () => closeOverlay(overlayId)).tooltip("Close (Esc)")))))
       // -----------------------------------------------------------------------
       // Main Two-Column Content Area
       // -----------------------------------------------------------------------

@@ -384,15 +384,8 @@ export default class QuickOpen extends View {
       return;
     }
     const { line } = parseQuery(this.rawQuery);
-    const runOpen = async () => {
-      try {
-        await openFileInViewer(this.root, this.on, item.path, line);
-      } finally {
-        this.dismiss();
-      }
-    };
-    if (cx?.spawn) cx.spawn(runOpen);
-    else void runOpen();
+    this.dismiss();
+    void openFileInViewer(this.root, this.on, item.path, line);
   }
 
   openSelected(cx) {

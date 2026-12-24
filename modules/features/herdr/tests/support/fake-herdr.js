@@ -4,7 +4,7 @@ import { workspace } from "./fixture.js";
 
 export const state = {};
 export const calls = {};
-export const log = { run: [], exec: [], setShared: [], overlays: [], notified: [] };
+export const log = { run: [], exec: [], setShared: [], overlays: [], closedOverlays: [], notified: [] };
 
 const count = (name) => { calls[name] = (calls[name] ?? 0) + 1; };
 // Values are kept as JSON and parsed on each read. The benchmark swaps in the host's own copy.
@@ -65,7 +65,7 @@ export const readTextFile = async (path) => state.files[path] ?? null;
 export const writeTextFile = async (path, text) => { state.files[path] = text; return null; };
 export const knownAgents = async () => [{ key: "claude", name: "Claude Code", run: ["claude"], installed: true }];
 export const openOverlay = (spec) => { log.overlays.push(spec); return `o${log.overlays.length}`; };
-export const closeOverlay = () => null;
+export const closeOverlay = (id) => { log.closedOverlays.push(id); return null; };
 export const notify = (n) => { log.notified.push(n); return "n1"; };
 export const playSound = () => null;
 export const setAgentOrder = (order) => { state.agentOrder = order; return null; };

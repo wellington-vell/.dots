@@ -932,7 +932,7 @@ function panelBox(t, id, title, sub, body) {
     .child(body);
 }
 
-export function renderInsightsDashboard({ t, analysis, scroll, onReset, onReview, onReviewMenu, reviewAgent = null }) {
+export function renderInsightsDashboard({ t, analysis, scroll, handle = null, onReset, onReview, onReviewMenu, onClose = null, reviewAgent = null }) {
   const a = analysis;
   const topTone = a.top ? levelColor(t, a.top.level) : t.muted;
   const cpuDelta = a.avgWorkingCpu != null && a.avgIdleCpu != null ? a.avgWorkingCpu - a.avgIdleCpu : null;
@@ -1167,6 +1167,10 @@ export function renderInsightsDashboard({ t, analysis, scroll, onReset, onReview
     .min_h(0)
     .bg(t.background)
     .text_color(t.foreground)
+    .when(Boolean(handle), (el) => el.track_focus(handle))
+    .when(Boolean(onClose), (el) => el.on_key_down((e, cx) => {
+      if (e.key === "escape") { onClose(); cx.stop_propagation(); }
+    }))
     .child(
       h_flex().w_full().flex_none().px(22).py(14).gap(12).items_center().justify_between()
         .bg(t.chrome).border_b(1).border_color(t.border)
@@ -1207,7 +1211,15 @@ export function renderInsightsDashboard({ t, analysis, scroll, onReset, onReview
                 .tooltip("Clear accumulated local telemetry history")
                 .on_click((_e, cx) => onReset(cx))
                 .child("Reset history"),
-            ),
+            )
+            .when(Boolean(onClose), (el) => el.child(
+              div().id("dash-close").px(8).py(3).rounded(6).bg(t.raised).border_1().border_color(t.border)
+                .text_size(13).text_color(t.muted).cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Close (Esc)")
+                .on_click(() => onClose())
+                .child("×"),
+            )),
         ),
     )
     .child(

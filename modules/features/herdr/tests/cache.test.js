@@ -126,14 +126,14 @@ test("linear: the cached issues are shown until Linear answers, and kept when it
   assert.equal(herdr.state.shared["hub.linear"].notConnected, true);
 });
 
-test("linear-panel: an issue without a tab shows its pull request, which opens in a tab", async () => {
+test("linear-panel: an issue without a tab shows its pull request, which opens in a dialog overlay", async () => {
   const m = await mount("linear-panel");
   const pr = { kind: "pr", repoName: "acme/other", number: 41, title: "Do it", url: "u", state: "OPEN", ci: "pass" };
   herdr.state.shared["hub.linear"] = { ...herdr.state.shared["hub.linear"], issues: [{ ...LINEAR, stateType: "started", github: [{ ...pr, kind: "issue", number: 40 }, pr] }] };
   herdr.state.shared["hub.linear.rev"] = "new";
   click(m.render(), "li-pr-COR-9", m.cx, {});
-  const [, args] = herdr.log.run.find(([c]) => c === "tab.new");
-  assert.deepEqual([args.mod, args.props.kind, args.props.number, args.props.repo], ["github-view", "pr", 41, null]);
+  const ov = herdr.log.overlays.find((o) => o.mod === "github-view" && o.kind === "dialog");
+  assert.deepEqual([ov?.mod, ov?.props?.kind, ov?.props?.number, ov?.props?.repo], ["github-view", "pr", 41, null]);
 });
 
 const NODE = { id: "u9", identifier: "COR-9", title: "Import sheets", description: "- [ ] old", state: { name: "Todo", type: "unstarted" }, updatedAt: "2026-01-01", url: "https://linear.app/x" };
@@ -194,7 +194,10 @@ test("quick-open: an identifier finds the Linear issue, above the files", async 
   assert.deepEqual(listed(m), ["COR-9", "cor-9.md"]);
   assert.ok(texts(m.render()).includes("Import sheets"));
   m.view.openSelected(m.cx);
-  assert.equal(herdr.log.run.at(-1)[1].props.identifier, "COR-9");
+  const lastOv = herdr.log.overlays.at(-1);
+  assert.equal(lastOv?.mod, "linear-view");
+  assert.equal(lastOv?.kind, "dialog");
+  assert.equal(lastOv?.props?.identifier, "COR-9");
   m = await quickOpen("cor");
   assert.deepEqual(listed(m), ["cor-9.md"]);
   m = await quickOpen("cor-91");

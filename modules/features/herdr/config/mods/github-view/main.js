@@ -749,12 +749,14 @@ export default class GhView extends RichView {
     if (this.p?.role === "stack-menu") {
       this.lightbox = null;
       this.handle = cx.focus_handle();
+    if (this.p?.overlay) this.handle.focus();
       this.handle.focus();
       return;
     }
     if (this.p?.role === "conflict-agent-menu" || this.p?.role === "agent-action-menu") {
       this.lightbox = null;
       this.handle = cx.focus_handle();
+    if (this.p?.overlay) this.handle.focus();
       this.handle.focus();
       const cfg = this.p?.agentConfig ? {
         agent: this.p.agentConfig.agent || this.p?.selectedKey || "claude",
@@ -773,6 +775,7 @@ export default class GhView extends RichView {
     if (this.p?.role === "sidebar-picker") {
       this.lightbox = null;
       this.handle = cx.focus_handle();
+    if (this.p?.overlay) this.handle.focus();
       this.pickerQuery = "";
       this.lockReason = "";
       const ph = {
@@ -825,6 +828,7 @@ export default class GhView extends RichView {
     ghPickerViews.set(this.viewId, this);
     this._pendingActions = [];
     this.handle = cx.focus_handle();
+    if (this.p?.overlay) this.handle.focus();
     this.convScroll = ScrollHandle.new();
     this.commitsScroll = ScrollHandle.new();
     this.filesScroll = VirtualListScrollHandle.new();
@@ -3295,6 +3299,8 @@ export default class GhView extends RichView {
     const cachedModels = ghAgentModelsCache.get(chosen.key)?.models ?? null;
     const { argv } = resolveAgentSelection(chosen, cfg, cachedModels);
 
+    const overlayId = this.p?.overlay ?? props()?.overlay ?? null;
+    if (overlayId) closeOverlay(overlayId);
     run("tab.new", {
       space: launch.space,
       name: launch.name,
@@ -3336,6 +3342,7 @@ export default class GhView extends RichView {
         selectedKey: chosen?.key || "",
         agentConfig: cfg,
         launch,
+        parentOverlay: this.p?.overlay ?? props()?.overlay ?? null,
       },
     });
   }
@@ -3470,6 +3477,7 @@ export default class GhView extends RichView {
       saveStoredAgentConfig(finalCfg);
       const { argv } = resolveAgentSelection(activeAgent, finalCfg, models);
       closeMe();
+      if (this.p?.parentOverlay) closeOverlay(this.p.parentOverlay);
       if (launch && argv.length) {
         run("tab.new", {
           space: launch.space,
@@ -8011,6 +8019,7 @@ export default class GhView extends RichView {
         )
       : null;
 
+    const overlayId = this.p?.overlay ?? props()?.overlay ?? null;
     return v_flex().id("gh-view").size_full().min_h(0).overflow_hidden().bg(gh.canvas).text_color(gh.fg).text_size(14)
       .track_focus(this.handle)
       .on_key_down((ev, cx) => {
@@ -8031,6 +8040,9 @@ export default class GhView extends RichView {
             this.invalidateFilesRows();
             cx.stop_propagation();
             cx.notify();
+          } else if (overlayId) {
+            closeOverlay(overlayId);
+            cx.stop_propagation();
           }
         }
       })
@@ -8099,7 +8111,7 @@ export default class GhView extends RichView {
                 .tooltip(isPinnedItem ? `Unpin ${isPr ? "PR" : "issue"}` : `Pin ${isPr ? "PR" : "issue"} in GitHub panel`)
             ))
             .when(this.isDotsRepo(), (el) => el.child(
-              headerBtn("ghv-rebuild", "Pull & Rebuild", () => rebuildNixos(this.p?.repo), "mods/workspace-chrome/terminal.svg")
+              headerBtn("ghv-rebuild", "Pull & Rebuild", () => { if (overlayId) closeOverlay(overlayId); rebuildNixos(this.p?.repo); }, "mods/workspace-chrome/terminal.svg")
             ))
             .when(Boolean(p.repoName), (el) => el.child(
               headerBtn("ghv-insights", "Insights", () => openGhInsightsTab({ name: p.repoName, repo: p.repo }), ICON.table)
@@ -8107,7 +8119,10 @@ export default class GhView extends RichView {
             .when(Boolean(this.issue?.html_url || p.url), (el) => el.child(
               headerBtn("ghv-web", "Open in Browser", () => openUrl(this.issue?.html_url || p.url), ICON.external)
             ))
-            .child(headerBtn("ghv-reload", this.loading && this.issue ? "↻ …" : "↻", (cx2) => this.load(cx2, { force: true })))))
+            .child(headerBtn("ghv-reload", this.loading && this.issue ? "↻ …" : "↻", (cx2) => this.load(cx2, { force: true })))
+            .when(Boolean(overlayId), (el) => el.child(
+              headerBtn("ghv-close", "×", () => closeOverlay(overlayId)).tooltip("Close (Esc)")
+            ))))
         // Row 2: GitHub Navigation Tabs + Repo + Diff stat
         .child(h_flex().w_full().px(18).gap(6).items_center().bg(gh.surface).border_t(1).border_color(gh.borderSubtle)
           .when(isPr && Boolean(this.pr), (el) => el

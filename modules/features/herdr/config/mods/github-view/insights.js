@@ -3,7 +3,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { theme, settings, checking, spaces, run, knownAgents } from "herdr";
+import { theme, settings, checking, spaces, run, knownAgents, closeOverlay } from "herdr";
 import { ghTheme } from "./theme.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
 import { published } from "./lib/published.js";
@@ -89,6 +89,8 @@ function fmtDelta(cur, prev, invertGood = false) {
 export class InsightsView {
   init(initialProps, cx) {
     this.p = initialProps ?? {};
+    this.handle = cx.focus_handle();
+    if (this.p?.overlay) this.handle.focus();
     this.scroll = ScrollHandle.new();
     this.width = 960;
     this.days = 30;
@@ -225,6 +227,7 @@ export class InsightsView {
   fixCi(pr) {
     const space = spaces().find((s) => s.active);
     const failedUrl = pr.failed?.[0]?.url ?? (pr.url ? `${pr.url}/checks` : "");
+    if (this.p?.overlay) closeOverlay(this.p.overlay);
     run("tab.new", {
       space: space?.id,
       name: `fix CI #${pr.number}`,
@@ -789,7 +792,15 @@ export class InsightsView {
       ? `${fmtNum(cache.totalIndexed)} items · ${fmtNum(cache.commentsIndexed)} comments · ${cache.backfillDone ? "full history" : "indexing…"}${cache.syncedAt ? ` · ${ago(cache.syncedAt)}` : ""}`
       : "Local SQLite + git insights";
 
+    const overlayId = this.p?.overlay ?? null;
     return v_flex().id("github-insights").size_full().min_h(0).bg(gh.canvas).text_color(gh.fg)
+      .track_focus(this.handle)
+      .on_key_down((ev, cx2) => {
+        if (ev.key === "escape" && overlayId) {
+          closeOverlay(overlayId);
+          cx2.stop_propagation();
+        }
+      })
       .on_size_change((sz, cx2) => {
         if (sz?.width && Math.abs(sz.width - this.width) > 12) {
           this.width = sz.width;
@@ -837,6 +848,14 @@ export class InsightsView {
                 .tooltip(`Open ${slug} on GitHub`)
                 .on_click(() => openUrl(`https://github.com/${slug}`))
                 .child(svg(ICON.external).size(13).text_color(gh.fgMuted)),
+            ))
+            .when(Boolean(overlayId), (el) => el.child(
+              h_flex().id("ins-close").flex_none().px(9).h(28).items_center().rounded(6)
+                .bg(gh.raised).border_1().border_color(gh.border).cursor_pointer().hover((st) => st.bg(gh.hover).text_color(gh.fgStrong))
+                .text_size(14).text_color(gh.fgMuted)
+                .tooltip("Close (Esc)")
+                .on_click(() => closeOverlay(overlayId))
+                .child("×"),
             ))))
         // Sub-tabs row
         .child(h_flex().w_full().justify_center().px(24)

@@ -5,9 +5,9 @@
 import * as fs from "fs/promises";
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, ScrollHandle, Scrollbar, v_virtual_list, VirtualListScrollHandle, InputState, Input } from "gpui-base";
-import { exec, readTextFile, watchFolder, theme, settings, props, spaces, nextCommand, shared, appHome, checking, home, openOverlay } from "herdr";
+import { exec, readTextFile, watchFolder, theme, settings, props, spaces, nextCommand, shared, appHome, checking, home, openOverlay, closeOverlay } from "herdr";
 import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
-import { normPath, viewerResourceKey, openViewerTab, hydrateViewerTabs } from "./lib/viewer-tabs.js";
+import { normPath, viewerResourceKey, openViewerTab } from "./lib/viewer-tabs.js";
 import { parseAnsi, highlightCode, highlightKey } from "./lib/rich/highlight.js";
 import { hashStr, openExternal } from "./lib/rich/util.js";
 import { hashBytes, parseImageDimensions } from "./lib/images.js";
@@ -523,6 +523,7 @@ export default class Viewer extends View {
       }
     });
 
+    if (this.p?.overlay) this.handle.focus();
     this.load(cx);
     this.startWatch(cx);
   }
@@ -535,17 +536,9 @@ export default class Viewer extends View {
     try { this.vlistScroll?.release(); } catch {}
   }
 
-  registerTab(cx) {
+  registerTab() {
     const spaceId = this.p?.space || spaces().find((s) => s.active)?.id || "";
     this.myKey = viewerResourceKey(spaceId, this.p);
-    if (!checking()) {
-      cx.spawn(async (cx2) => {
-        const reg = await hydrateViewerTabs();
-        if (this.myKey && !Object.values(reg).some((e) => e?.key === this.myKey)) {
-          cx2.timer.after(400, (cx3) => cx3.spawn(() => hydrateViewerTabs()));
-        }
-      });
-    }
   }
 
   startWatch(cx) {
@@ -2008,6 +2001,7 @@ export default class Viewer extends View {
       : this.matches.length === 0
         ? "No results"
         : `${this.matchIdx + 1} / ${this.matches.length}`;
+    const overlayId = this.p?.overlay ?? props()?.overlay ?? null;
 
     return v_flex().id("viewer").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
@@ -2033,9 +2027,14 @@ export default class Viewer extends View {
           this.stepMatch(shift ? -1 : 1, cx);
           return;
         }
-        if (k === "escape" && this.findOpen) {
-          cx.stop_propagation();
-          this.closeFind(cx);
+        if (k === "escape") {
+          if (this.findOpen) {
+            cx.stop_propagation();
+            this.closeFind(cx);
+          } else if (overlayId) {
+            cx.stop_propagation();
+            closeOverlay(overlayId);
+          }
         }
       })
       // Header bar
@@ -2067,7 +2066,7 @@ export default class Viewer extends View {
         .when(p.kind === "commit" && Boolean(p.url), (el) => el
           .child(headerBtn("v-commit-browser", "Browser", "Open commit on GitHub", () => openExternal(p.url))))
         .when(p.kind === "diff", (el) => el
-          .child(headerBtn("v-open-file", "Open File", "Open file in a tab", () => this.openSourceFile()))
+          .child(headerBtn("v-open-file", "Open File", "Open file", () => this.openSourceFile()))
           .child(headerBtn("v-stage", this.staged ? "Unstage" : "Stage", this.staged ? "Unstage file" : "Stage file", (cx) => this.toggleStage(cx))))
         .when(p.kind !== "commit" && isSvgPath(p.path), (el) => el
           .child(headerBtn("v-svg-preview", "Preview", this.svgPreview ? "Show SVG source" : "Preview SVG icon", (cx) => this.toggleSvgPreview(cx), this.svgPreview)))
@@ -2079,7 +2078,8 @@ export default class Viewer extends View {
         .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)) && !(this.htmlPreview && p.kind === "file" && isHtmlPath(p.path)), (el) => el
           .child(headerBtn("v-find", "Find", "Find in file (Ctrl+F)", (cx) => this.findOpen ? this.closeFind(cx) : this.openFind(cx), this.findOpen))
           .child(headerBtn("v-wrap", "Wrap", this.wrap ? "Word wrap ON (Alt+Z to disable)" : "Word wrap OFF (Alt+Z to enable)", (cx) => this.toggleWrap(cx), this.wrap)))
-        .child(headerBtn("v-reload", "↻", "Reload", (cx) => this.load(cx))))
+        .child(headerBtn("v-reload", "↻", "Reload", (cx) => this.load(cx)))
+        .when(Boolean(overlayId), (el) => el.child(headerBtn("v-close", "×", "Close (Esc)", () => closeOverlay(overlayId)))))
       // In-file find bar (Ctrl+F)
       .when(this.findOpen, (el) => el.child(
         h_flex().h(36).flex_none().px(14).gap(6).items_center().bg(t.chrome).border_b(1).border_color(t.border)

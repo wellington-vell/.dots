@@ -98,6 +98,7 @@ export default class Usage extends View {
     this.isDashboard = Boolean(props()?.dashboard);
     this.scroll = this.isDashboard ? ScrollHandle.new() : null;
     this.handle = cx.focus_handle();
+    if (this.isDashboard && props()?.overlay) this.handle.focus();
     this.optimistic = {};
     this.height = 0;
     this.resizeSeq = 0;
@@ -158,6 +159,8 @@ export default class Usage extends View {
     const chosen = this.selectedReviewAgent();
     const launch = this.reviewLaunchSpec(analysis, reading);
     const argv = Array.isArray(chosen?.run) && chosen.run.length ? chosen.run : ["claude"];
+    const overlayId = props()?.overlay ?? null;
+    if (overlayId) closeOverlay(overlayId);
     run("tab.new", {
       space: launch.space,
       name: launch.name,
@@ -196,19 +199,19 @@ export default class Usage extends View {
         selectedKey: chosen?.key || "",
         agentConfig: cfg,
         launch,
+        parentOverlay: props()?.overlay ?? null,
       },
     });
   }
 
   openInsightsTab() {
-    const space = spaces().find((s) => s.active);
-    const spaceTabs = space?.tabs ?? [];
-    const allPanes = panes();
-    const existing = spaceTabs.find((tb) =>
-      tb.name === "Insights · Machine" && allPanes.some((p) => p.tab === tb.id && p.mod === "usage-meter"),
-    );
-    if (existing) return run("tab.select", { id: existing.id });
-    run("tab.new", { name: "Insights · Machine", space: space?.id, mod: "usage-meter", props: { dashboard: true } });
+    openOverlay({
+      mod: "usage-meter",
+      kind: "dialog",
+      width: 0.86,
+      height: 0.88,
+      props: { dashboard: true },
+    });
   }
 
   toggleUsageSetting(key, cx) {
@@ -292,14 +295,17 @@ export default class Usage extends View {
     });
     if (this.isDashboard) {
       const reviewAgent = this.selectedReviewAgent();
+      const overlayId = props()?.overlay ?? null;
       return renderInsightsDashboard({
         t,
         analysis,
         scroll: this.scroll,
+        handle: this.handle,
         reviewAgent,
         onReset: (cx2) => { resetTelemetry(); cx2.notify(); },
         onReview: () => this.launchInsightsReview(analysis, sys),
         onReviewMenu: this.reviewAgents.length ? () => this.openInsightsReviewMenu(analysis, sys) : null,
+        onClose: overlayId ? () => closeOverlay(overlayId) : null,
       });
     }
     const collapsed = narrow();

@@ -50,7 +50,8 @@ for (const [name, click, flag, command, fallback] of BRANCH) test(`github-view: 
   assert.equal(m.view.loads, 1);
   assert.ok(herdr.log.setShared.includes("hub.github.request"));
   assert.equal(herdr.state.shared["hub.github.mutated"]?.draft, name === "mark ready" ? false : undefined);
-  assert.equal(herdr.log.run.filter(([c]) => c.startsWith("tab.")).length, name === "revert" ? 1 : 0);
+  assert.equal(herdr.log.overlays.filter((o) => o.mod === "github-view" && o.kind === "dialog").length, name === "revert" ? 1 : 0);
+  assert.equal(herdr.log.run.filter(([c]) => c.startsWith("tab.")).length, 0);
 
   for (const [answer, says] of [[{ code: 1, stdout: "", stderr: "not allowed\nmore" }, "not allowed"], [{ code: 1, stdout: "", stderr: "" }, fallback]]) {
     m = await pullRequest(answer);
@@ -221,7 +222,7 @@ test("file-view: html links open in file-view and render preview with a browser 
   };
   const handled = await handleLink({ link: { kind: "file", path: "/tmp/vistas-01.html" }, source: { cwd: "/tmp" } });
   assert.equal(handled, "handled");
-  assert.ok(ran().some((c) => c.includes("tab.new") && c.includes("vistas-01.html")));
+  assert.ok(herdr.log.overlays.some((o) => o.mod === "file-view" && o.kind === "dialog" && o.props?.path === "vistas-01.html"));
   const passed = await handleLink({ link: { kind: "file", path: "/tmp/plain.txt" }, source: { cwd: "/tmp" } });
   assert.equal(passed, "pass");
 
@@ -450,10 +451,10 @@ test("github-panel: shows linked PR indicator on issues and opens PR on click", 
   assert.equal(byId(tree, "gh-iss-pr-378"), undefined, "issue without linked PR should not show indicator");
 
   clickId(tree, "gh-iss-pr-386", m.cx);
-  const openCall = herdr.log.run.find(([cmd]) => cmd === "tab.new");
-  assert.ok(openCall, "clicking PR indicator should open a github-view tab");
-  assert.equal(openCall[1]?.props?.kind, "pr");
-  assert.equal(openCall[1]?.props?.number, 402);
+  const openOverlay = herdr.log.overlays.find((o) => o.mod === "github-view" && o.kind === "dialog");
+  assert.ok(openOverlay, "clicking PR indicator should open a github-view dialog overlay");
+  assert.equal(openOverlay.props?.kind, "pr");
+  assert.equal(openOverlay.props?.number, 402);
 });
 
 test("github-panel and github-view: pin and unpin issues and PRs", async () => {
@@ -1116,37 +1117,35 @@ test("github-view: clicking commits and GitHub/Linear links opens inside Herdr i
 
   herdr.log.exec.length = 0;
   herdr.log.run.length = 0;
+  herdr.log.overlays.length = 0;
 
-  // Clicking the commit headline in the Commits tab opens a file-view commit tab, not xdg-open.
+  // Clicking the commit headline in the Commits tab opens a file-view commit dialog overlay, not xdg-open.
   clickId(m.render(), "cmtab-hl-0-0", m.cx);
   await flush();
   assert.ok(!ran().some((c) => c.startsWith("xdg-open")), `unexpected xdg-open: ${ran().join("; ")}`);
-  const commitCall = herdr.log.exec.find(([cmd, args]) => cmd === "herdr-app" && args[0] === "do" && args[1] === "tab.new");
-  assert.ok(commitCall, "expected file-view tab.new for commit");
-  const commitSpec = JSON.parse(commitCall[1][2]);
-  assert.equal(commitSpec.mod, "file-view");
+  const commitSpec = herdr.log.overlays.find((o) => o.mod === "file-view" && o.kind === "dialog");
+  assert.ok(commitSpec, "expected file-view dialog overlay for commit");
   assert.equal(commitSpec.props.kind, "commit");
   assert.equal(commitSpec.props.repoName, "o/r");
   assert.equal(commitSpec.props.root, "/src/r");
   assert.equal(commitSpec.props.fullHash, "fb89c39a7de0f7b927b49354de21986089fc0773");
 
-  // openLink routes PR/issue, commit, local blob file (+ line jump), and Linear links inside Herdr.
+  // openLink routes PR/issue, commit, local blob file (+ line jump), and Linear links inside Herdr overlays.
   herdr.log.exec.length = 0;
   herdr.log.run.length = 0;
+  herdr.log.overlays.length = 0;
   m.view.openLink("https://github.com/o/r/pull/12");
   m.view.openLink("https://github.com/o/r/issues/13#issuecomment-1");
   m.view.openLink("https://linear.app/acme/issue/ENG-42/some-slug");
   m.view.openLink("https://github.com/o/r/blob/main/src/app.js#L42");
   await flush();
   assert.ok(!ran().some((c) => c.startsWith("xdg-open")), `unexpected xdg-open: ${ran().join("; ")}`);
-  const ghOpens = herdr.log.run.filter(([c, a]) => c === "tab.new" && a.mod === "github-view");
-  assert.deepEqual(ghOpens.map(([, a]) => [a.props.kind, a.props.number]), [["pr", 12], ["issue", 13]]);
-  const linOpen = herdr.log.run.find(([c, a]) => c === "tab.new" && a.mod === "linear-view");
-  assert.equal(linOpen?.[1]?.props?.identifier, "ENG-42");
-  const fileCall = herdr.log.exec.find(([cmd, args]) => cmd === "herdr-app" && args[0] === "do" && args[1] === "tab.new");
-  assert.ok(fileCall, "expected file-view tab.new for local blob URL");
-  const fileSpec = JSON.parse(fileCall[1][2]);
-  assert.equal(fileSpec.mod, "file-view");
+  const ghOpens = herdr.log.overlays.filter((o) => o.mod === "github-view" && o.kind === "dialog");
+  assert.deepEqual(ghOpens.map((o) => [o.props.kind, o.props.number]), [["pr", 12], ["issue", 13]]);
+  const linOpen = herdr.log.overlays.find((o) => o.mod === "linear-view" && o.kind === "dialog");
+  assert.equal(linOpen?.props?.identifier, "ENG-42");
+  const fileSpec = herdr.log.overlays.find((o) => o.mod === "file-view" && o.kind === "dialog");
+  assert.ok(fileSpec, "expected file-view dialog overlay for local blob URL");
   assert.equal(fileSpec.props.kind, "file");
   assert.equal(fileSpec.props.path, "src/app.js");
   assert.equal(herdr.state.shared["hub.viewer.jump"]?.line, 42);
@@ -1203,25 +1202,14 @@ test("file-view: commit viewer falls back to GitHub API patch when not available
   assert.ok(byId(tree, "v-commit-browser"), "expected Browser fallback button for commit with url");
 });
 
-test("github-view link handler: terminal commit URL opens file-view commit tab", async () => {
+test("github-view link handler: terminal commit URL opens file-view commit overlay", async () => {
   const { handleLink } = await import("../config/mods/github-view/link.js");
-  await mount("file-view", {
-    over: {
-      exec: async (cmd, args) => {
-        if (cmd === "herdr-app" && args[0] === "do" && args[1] === "tab.new") {
-          return { code: 0, stdout: JSON.stringify({ tab: "tb-cm", pane: "p-cm" }), stderr: "" };
-        }
-        return { code: 0, stdout: "", stderr: "" };
-      },
-    },
-  });
-  herdr.log.exec.length = 0;
+  await mount("file-view");
+  herdr.log.overlays.length = 0;
   const res = await handleLink({ link: { kind: "url", url: "https://github.com/o/r/commit/fb89c39a7de0" } });
   assert.equal(res, "handled");
-  const tabCall = herdr.log.exec.find(([cmd, args]) => cmd === "herdr-app" && args[0] === "do" && args[1] === "tab.new");
-  assert.ok(tabCall, "expected file-view tab.new");
-  const spec = JSON.parse(tabCall[1][2]);
-  assert.equal(spec.mod, "file-view");
+  const spec = herdr.log.overlays.find((o) => o.mod === "file-view" && o.kind === "dialog");
+  assert.ok(spec, "expected file-view dialog overlay");
   assert.equal(spec.props.kind, "commit");
   assert.equal(spec.props.repoName, "o/r");
   assert.equal(spec.props.fullHash, "fb89c39a7de0");
@@ -1300,4 +1288,27 @@ test("files-panel: collapse all counts and folds default-expanded and toggled ne
   tree = m.render();
   assert.ok(byId(tree, "file-apps/package.json"));
   assert.equal(byId(tree, "file-apps/pnpm-lock.yaml"), undefined);
+});
+
+test("viewer overlays: file-view, github-view, insights, and linear-view expose close buttons and Esc closes", async () => {
+  const cases = [
+    ["file-view", { kind: "file", root: "/tmp", path: "readme.md", overlay: "ov-file" }, "v-close"],
+    ["github-view", { kind: "pr", repoName: "o/r", repo: "/src/r", number: 7, title: "Demo", overlay: "ov-gh" }, "ghv-close"],
+    ["github-view", { kind: "insights", repoName: "o/r", repo: "/src/r", overlay: "ov-ins" }, "ins-close"],
+    ["linear-view", { identifier: "COR-9", title: "Demo", overlay: "ov-lin" }, "linv-close"],
+  ];
+  for (const [mod, props, closeId] of cases) {
+    const m = await mount(mod, { props });
+    herdr.log.closedOverlays.length = 0;
+    const tree = m.render();
+    assert.ok(byId(tree, closeId), `${mod} should render ${closeId} in overlay mode`);
+    clickId(tree, closeId, m.cx);
+    assert.deepEqual(herdr.log.closedOverlays, [props.overlay], `${mod} ${closeId} should close overlay`);
+
+    herdr.log.closedOverlays.length = 0;
+    const onKeyDown = (tree.$ ?? tree).calls.find(([n]) => n === "on_key_down")?.[1]?.[0];
+    assert.ok(onKeyDown, `${mod} should bind Escape key handler in overlay mode`);
+    onKeyDown({ key: "escape" }, m.cx);
+    assert.deepEqual(herdr.log.closedOverlays, [props.overlay], `${mod} Escape should close overlay`);
+  }
 });
