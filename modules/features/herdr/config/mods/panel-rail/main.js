@@ -1,9 +1,13 @@
 // The side-panel buttons, as a rail on the window's right edge beside where the panel opens.
 // tab-bar owns the panels: a click here sends it the same command its keys do.
+//
+// Other modules add buttons below them with ~/.config/herdr-app/rail.json, a list of
+// { id, label, icon, command, args?, badge? }: a click runs that app command. `badge` is a JSON
+// file, { count, alert?, tip? }, that whoever owns the button keeps up to date.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex } from "gpui-base";
-import { agents, exec, checking, run, theme, shared } from "herdr";
+import { agents, appHome, exec, checking, home, readTextFile, run, theme, shared } from "herdr";
 import { published } from "./lib/published.js";
 import { GIT_READ, location, publishChanges, shortcuts, layoutNow, refreshDue, watchRoot } from "./lib/workspace.js";
 
@@ -64,14 +68,40 @@ function githubCounts(gh, { cwd, space }) {
   return { prs, issues, total: prs + issues };
 }
 
+async function readJson(path) {
+  try {
+    return JSON.parse(await readTextFile(path.replace(/^~(?=\/)/, home())));
+  } catch {
+    return null;
+  }
+}
+
+async function readExtra() {
+  const listed = await readJson(`${appHome()}/rail.json`);
+  const buttons = (Array.isArray(listed) ? listed : []).filter((b) => b?.id && b.label && b.icon && b.command);
+  return Promise.all(buttons.map(async (b) => ({ ...b, badge: b.badge ? await readJson(b.badge) : null })));
+}
+
 export default class Rail extends View {
   init(_props, cx) {
+    this.extra = [];
     this.context = null;
     this.loading = false;
     this.windowActive = true;
     if (checking()) return;
     this.refreshChanges(cx);
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
+    this.refreshExtra(cx);
+    cx.timer.every(5000, (cx) => this.refreshExtra(cx));
+  }
+
+  refreshExtra(cx) {
+    cx.spawn(async (cx) => {
+      const extra = await readExtra();
+      if (JSON.stringify(extra) === JSON.stringify(this.extra)) return;
+      this.extra = extra;
+      cx.notify();
+    });
   }
 
   current(context) {
@@ -175,11 +205,22 @@ export default class Rail extends View {
         .child(svg(icon).size(16))
         .when(counted, el => el.child(div().text_size(10.5).font_semibold().text_color(badgeColor).child(badgeText)));
     };
+    const extraButton = ({ id, label, icon, command, args, badge }) => {
+      const n = Number(badge?.count) || 0;
+      const name = badge?.tip ? `${label} · ${badge.tip}` : label;
+      return v_flex().id(`rail-extra-${id}`).w(30).py(7).gap(3).flex_none().items_center().rounded(6)
+        .bg(t.chrome).text_color(t.muted).hover((s) => s.bg(t.hover))
+        .tooltip(name).accessibility_label(name)
+        .on_click(() => run(command, args ?? {}))
+        .child(svg(icon).size(16))
+        .when(n > 0, (el) => el.child(div().text_size(10.5).font_semibold().text_color(badge.alert ? t.blocked : t.accent).child(n > 99 ? "99+" : String(n))));
+    };
     return v_flex().size_full().py(8).gap(4).items_center().bg(t.chrome)
       .children(PANELS.filter((p) =>
         (p.id !== "linear" || st.linear?.enabled !== false) &&
         (p.id !== "github" || st.github?.enabled !== false)
       ).map(button))
+      .children(this.extra.map(extraButton))
       .child(div().flex_1())
       .when(panelOpen, (el) => el.child(
         v_flex().id("rail-close-panel").w(30).h(28).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
