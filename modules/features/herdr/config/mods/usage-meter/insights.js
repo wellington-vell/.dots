@@ -1,24 +1,16 @@
 // Local telemetry bottleneck analysis and full-tab Machine & Agent Insights dashboard.
 // Uses only local signals already sampled by Herdr: CPU, RAM/PSI, Thermal, GPU/VRAM, Disk,
-// live agent concurrency/states, and plan quota pace (hub.usage).
+// developer-tool processes, and live agent concurrency/states.
 
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { DEV_TOOL_CATEGORIES, summarizeAgents } from "./lib/system-feed.js";
 
-const HOUR_MS = 60 * 60_000;
-const WEEK_HOURS = 7 * 24;
-const WEEK_MS = WEEK_HOURS * HOUR_MS;
 const CONCURRENCY_BUCKETS = [
   { key: "0", label: "Idle (0)" },
   { key: "1", label: "1 agent" },
   { key: "2", label: "2 agents" },
   { key: "3+", label: "3+ agents" },
-];
-const PROVIDERS = [
-  { key: "claude", name: "Claude", short: "Claude" },
-  { key: "antigravity", name: "Antigravity", short: "Agy" },
-  { key: "grok", name: "Grok", short: "Grok" },
 ];
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -38,15 +30,6 @@ export function fmtRamMb(mb) {
   const v = Math.max(0, Number(mb) || 0);
   if (v >= 1024) return `${(v / 1024).toFixed(1)} GB`;
   return `${Math.round(v)} MB`;
-}
-
-function fmtResetIn(ms) {
-  const m = Math.max(0, Math.round((Number(ms) || 0) / 60_000));
-  if (m < 60) return `${m}m`;
-  const h = Math.round(m / 60);
-  if (h < 48) return `${h}h`;
-  const d = Math.floor(h / 24), rem = h % 24;
-  return rem ? `${d}d ${rem}h` : `${d}d`;
 }
 
 function fmtRssWithSwap(ramMb, swapMb = 0) {
@@ -116,14 +99,6 @@ export function buildInsightsReviewTask(analysis, reading = null) {
     lines.push("", "Breakdown by agent runtime:");
     for (const pr of a.programs) {
       lines.push(`- ${pr.name}: blocked ${pr.blockedPct}%, avg CPU ${pr.avgCpu ?? "—"}%, avg RAM ${pr.avgRam ?? "—"}%, HW hot ${pr.hotPct}%`);
-    }
-  }
-
-  if (a.quota?.providers?.length) {
-    lines.push("", `API quota pace: ${a.quota.detail}`);
-    if (a.quota.bestSpare) {
-      const sp = a.quota.bestSpare;
-      lines.push(`Available headroom: ${sp.provider} ${sp.windowLabel} has ${sp.remainingPct}% left${sp.resetsIn ? ` (resets in ${sp.resetsIn})` : ""}`);
     }
   }
 
@@ -324,174 +299,11 @@ function analyzeDevTools(reading, rollups, liveCpu, liveRam) {
   };
 }
 
-function quotaPressure(usage, usageCfg, now) {
-  const providers = [];
-  const allWindows = [];
-  const primaryPool = [];
-
-  for (const p of PROVIDERS) {
-    if (usageCfg?.[p.key] === false) continue;
-    const entry = usage?.[p.key];
-    if (!entry) continue;
-
-    const ws = (entry.windows ?? []).filter((w) => !(p.key === "antigravity" && (w?.window === "5h" || /5-hour/i.test(w?.label ?? ""))));
-    const evaluated = [];
-
-    if (entry.error && !entry.errorSoft) {
-      evaluated.push({
-        providerKey: p.key,
-        provider: p.name,
-        short: p.short,
-        windowLabel: "Error",
-        score: 92,
-        level: "hot",
-        usedPct: 100,
-        remainingPct: 0,
-        remainingMs: null,
-        resetsIn: "",
-        shown: "error",
-        paceNote: "",
-        auxiliary: false,
-        detail: `${p.name}: ${entry.error}`,
-      });
-    }
-
-    for (const w of ws) {
-      const remMode = w?.mode === "remaining" || p.key === "antigravity";
-      const used = Number.isFinite(Number(w?.used))
-        ? Number(w.used)
-        : remMode && Number.isFinite(Number(w?.remaining))
-          ? clamp(100 - Number(w.remaining), 0, 100)
-          : 0;
-      const remainingPct = Math.max(0, Math.round(100 - used));
-      const remainingMs = w?.resetsAt ? Math.max(0, w.resetsAt - now) : null;
-      const resetsIn = remainingMs != null && remainingMs > 0 ? fmtResetIn(remainingMs) : "";
-      const label = String(w?.label || "Quota").trim();
-      // Grok's separate "API" add-on bucket sits at 100% when $0 API credits are enabled even though
-      // Included/Auto still have quota — keep it visible in the breakdown without drowning out all other providers.
-      const auxiliary = p.key === "grok" && /^api$/i.test(label) && ws.some((other) => !/^api$/i.test(String(other?.label || "").trim()));
-      let score = 0;
-      let level = "ok";
-      let paceNote = "";
-      let paceStatus = null;
-      const weekly = w?.window === "weekly" || /\bweekly\b/i.test(label);
-      if (weekly && w?.resetsAt) {
-        const elapsedMs = Math.max(0, WEEK_MS - (remainingMs ?? 0));
-        const hour = clamp(Math.floor(elapsedMs / HOUR_MS) + 1, 1, WEEK_HOURS);
-        const budget = (hour / WEEK_HOURS) * 100;
-        if (used > budget) {
-          const over = used - budget;
-          paceStatus = "ahead";
-          paceNote = `ahead (target ≤${Math.round(budget)}% at h${hour}/${WEEK_HOURS})`;
-          if (used >= 15 || over >= 10) {
-            score = clamp(Math.round(used + over * 0.65), Math.min(used, 62), 98);
-            level = used >= 90 || score >= 85 ? "hot" : "warn";
-          } else {
-            score = Math.round(used * 0.8);
-            level = "ok";
-          }
-        } else {
-          paceStatus = used >= budget * 0.85 ? "near" : "ok";
-          paceNote = used >= budget * 0.85
-            ? `under budget (≤${Math.round(budget)}% at h${hour}/${WEEK_HOURS})`
-            : `on pace (h${hour}/${WEEK_HOURS})`;
-          if (used >= 92) {
-            score = Math.round(used);
-            level = "hot";
-          } else if (used >= 85) {
-            score = Math.round(used * 0.72);
-            level = "warn";
-          } else {
-            // Under-budget usage is healthy — keep score below real hardware signals (e.g. thermal warn/50).
-            score = Math.round(clamp(used * 0.45, 0, 44));
-            level = "ok";
-          }
-        }
-      } else if (used >= 90) {
-        score = Math.round(used);
-        level = "hot";
-      } else if (used >= 75) {
-        score = Math.round(used * 0.88);
-        level = "warn";
-      } else {
-        score = Math.round(used * 0.55);
-        level = "ok";
-      }
-      const shown = remMode ? `${remainingPct}% left` : `${Math.round(used)}% used`;
-      evaluated.push({
-        providerKey: p.key,
-        provider: p.name,
-        short: p.short,
-        windowLabel: label,
-        score: Math.round(clamp(score, 0, 100)),
-        level,
-        usedPct: Math.round(used),
-        remainingPct,
-        remainingMs,
-        resetsIn,
-        remMode,
-        shown,
-        paceStatus,
-        paceNote,
-        auxiliary,
-        detail: `${p.name} ${label}: ${shown}${paceNote ? ` · ${paceNote}` : ""}${resetsIn ? ` · resets in ${resetsIn}` : ""}`,
-      });
-    }
-
-    if (!evaluated.length) continue;
-    allWindows.push(...evaluated);
-    const nonAux = evaluated.filter((x) => !x.auxiliary);
-    const pool = nonAux.length ? nonAux : evaluated;
-    const topWin = pool.reduce((best, cur) => (cur.score > best.score ? cur : best), pool[0]);
-    providers.push({
-      key: p.key,
-      name: p.name,
-      short: p.short,
-      top: topWin,
-      windows: evaluated,
-    });
-    primaryPool.push(topWin);
-  }
-
-  if (!providers.length) return null;
-  const worst = primaryPool.reduce((best, cur) => (cur.score > best.score ? cur : best), primaryPool[0]);
-
-  // Identify providers/windows with meaningful spare room (prioritizing soon-expiring unused quota).
-  const spare = allWindows
-    .filter((w) => !w.auxiliary && w.providerKey !== worst.providerKey && w.level === "ok" && w.remainingPct >= 20)
-    .sort((a, b) => {
-      const aExp = a.remainingMs != null && a.remainingMs > 0 && a.remainingMs <= 24 * HOUR_MS ? 1 : 0;
-      const bExp = b.remainingMs != null && b.remainingMs > 0 && b.remainingMs <= 24 * HOUR_MS ? 1 : 0;
-      if (aExp !== bExp) return bExp - aExp;
-      if (aExp && bExp && a.remainingMs !== b.remainingMs) return a.remainingMs - b.remainingMs;
-      return b.remainingPct - a.remainingPct;
-    });
-  const bestSpare = spare[0] ?? null;
-
-  const summary = providers.map((p) => `${p.short} ${p.top.usedPct}%`).join(" · ");
-  const detail = providers.map((p) => p.top.detail).join(" · ");
-  return {
-    score: worst.score,
-    level: worst.level,
-    usedPct: worst.usedPct,
-    summary,
-    detail,
-    worst,
-    spare,
-    bestSpare,
-    providers,
-    windows: allWindows,
-  };
-}
-
 export function analyzeBottlenecks({
   reading = null,
   rollups = null,
   history = [],
   agentsList = [],
-  usage = null,
-  usageCfg = null,
-  now = Date.now(),
 } = {}) {
   const r = rollups && rollups.samples > 0 ? rollups : null;
   const s = r?.sums ?? {};
@@ -623,24 +435,7 @@ export function analyzeBottlenecks({
     });
   }
 
-  // 4. API Quota / Rate-limit pace (across all enabled providers: Claude, Antigravity, Grok)
-  const quota = quotaPressure(usage, usageCfg, now);
-  if (quota) {
-    factors.push({
-      id: "quota",
-      label: "API Quota Pace",
-      short: "Quota",
-      score: quota.score,
-      level: quota.level,
-      valueText: `${quota.usedPct}%`,
-      summary: quota.summary,
-      detail: quota.detail,
-      peakText: `${quota.usedPct}%`,
-      hitPct: quota.usedPct,
-    });
-  }
-
-  // 5. Thermal headroom (CPU / GPU temperature)
+  // 4. Thermal headroom (CPU / GPU temperature)
   const liveTemp = reading?.cpuTemp != null && reading?.gpuTemp != null
     ? Math.max(reading.cpuTemp, reading.gpuTemp)
     : (reading?.cpuTemp ?? reading?.gpuTemp ?? null);
@@ -836,16 +631,6 @@ export function analyzeBottlenecks({
         }
       } else if (top.id === "blocked") {
         recommendation = "Agents spend significant active time waiting for approvals or replies — auto-approve safe read commands or answer via chat-bar.";
-      } else if (top.id === "quota") {
-        const sp = quota?.bestSpare;
-        if (sp) {
-          const expiringSoon = sp.remainingMs != null && sp.remainingMs > 0 && sp.remainingMs <= 24 * HOUR_MS;
-          recommendation = expiringSoon
-            ? `${top.detail} — shift work to ${sp.provider} ${sp.windowLabel} (${sp.remainingPct}% left, resets in ${sp.resetsIn} — otherwise expires unused).`
-            : `${top.detail} — shift routine tasks to ${sp.provider} ${sp.windowLabel} (${sp.remainingPct}% left${sp.resetsIn ? `, resets in ${sp.resetsIn}` : ""}).`;
-        } else {
-          recommendation = `${top.detail} — all configured providers are tight; pace heavy runs until the next reset.`;
-        }
       } else if (top.id === "temp") {
         recommendation = "Sustained high temperatures risk CPU/GPU throttling during long parallel agent runs.";
       } else if (top.id === "gpu") {
@@ -871,7 +656,6 @@ export function analyzeBottlenecks({
   return {
     factors,
     top,
-    quota,
     devTools,
     headline,
     recommendation,
@@ -898,80 +682,206 @@ export function analyzeBottlenecks({
 
 const levelColor = (t, level) => (level === "hot" ? t.blocked : level === "warn" ? t.working : t.done);
 
-function kpiCard(t, id, label, value, sub, tone) {
+const catColor = (t, key) => ({
+  compiler: t.blocked,
+  test: t.working,
+  lsp: t.ansi5 ?? t.accent,
+  agent: t.accent,
+  editor: t.ansi6 ?? t.done,
+  runtime: t.done,
+  infra: t.ansi3 ?? t.working,
+}[key] ?? t.muted);
+
+function kpiCard(t, id, label, value, sub, tone, pct = null) {
   return v_flex()
     .id(id)
     .flex_1()
-    .min_w(160)
-    .p(14)
-    .gap(4)
-    .rounded(10)
+    .min_w(130)
+    .px(10)
+    .py(7)
+    .gap(2)
+    .rounded(8)
     .bg(t.surface ?? t.chrome)
     .border_1()
     .border_color(t.border)
-    .child(div().text_size(11).font_medium().text_color(t.muted).child(label))
-    .child(div().text_size(20).font_bold().text_color(tone ?? t.foreground).truncate().child(value))
-    .child(div().text_size(11).text_color(t.dim).truncate().child(sub));
+    .child(div().text_size(10.5).font_medium().text_color(t.muted).child(label))
+    .child(div().text_size(16).font_bold().text_color(tone ?? t.foreground).truncate().child(value))
+    .child(div().text_size(10).text_color(t.dim).truncate().child(sub))
+    .when(pct != null, (el) => el.child(
+      div().mt(2).w_full().h(3).rounded(1.5).bg(t.raised).overflow_hidden()
+        .child(div().h_full().rounded(1.5).bg(tone ?? t.accent).w(`${clamp(Math.round(pct), 2, 100)}%`)),
+    ));
 }
 
-function panelBox(t, id, title, sub, body) {
+function panelBox(t, id, title, sub, body, { rightSlot = null, fill = false } = {}) {
   return v_flex()
     .id(id)
     .w_full()
-    .p(16)
-    .gap(12)
-    .rounded(10)
+    .when(fill, (el) => el.flex_1().min_h(0))
+    .p(10)
+    .gap(8)
+    .rounded(8)
     .bg(t.surface ?? t.chrome)
     .border_1()
     .border_color(t.border)
     .child(
-      h_flex().w_full().items_center().justify_between().gap(8)
-        .child(div().text_size(13).font_semibold().text_color(t.foreground).child(title))
-        .when(Boolean(sub), (el) => el.child(div().text_size(11).text_color(t.dim).child(sub))),
+      h_flex().w_full().flex_none().items_center().justify_between().gap(8)
+        .child(
+          h_flex().min_w(0).gap(6).items_center()
+            .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child(title))
+            .when(Boolean(sub), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(sub))),
+        )
+        .when(Boolean(rightSlot), (el) => el.child(rightSlot)),
     )
-    .child(body);
+    .child(fill ? v_flex().flex_1().min_h(0).w_full().child(body) : body);
 }
 
-export function renderInsightsDashboard({ t, analysis, scroll, handle = null, onReset, onReview, onReviewMenu, onClose = null, reviewAgent = null }) {
+const legendDot = (t, color, label) => h_flex().gap(4).items_center().flex_none()
+  .child(div().size(7).rounded(2).bg(color))
+  .child(div().text_size(10).text_color(t.dim).child(label));
+
+export function renderInsightsDashboard({
+  t,
+  analysis,
+  scroll,
+  handle = null,
+  viewport = null,
+  onResize = null,
+  onReset,
+  onReview,
+  onReviewMenu,
+  onClose = null,
+  reviewAgent = null,
+}) {
   const a = analysis;
   const topTone = a.top ? levelColor(t, a.top.level) : t.muted;
   const cpuDelta = a.avgWorkingCpu != null && a.avgIdleCpu != null ? a.avgWorkingCpu - a.avgIdleCpu : null;
   const reviewIcon = reviewAgent?.icon
     ? (reviewAgent.tint
-      ? svg(reviewAgent.icon).size(12).flex_none().text_color(t.accent_foreground ?? t.solid_foreground ?? t.foreground)
+      ? svg(reviewAgent.icon).size(12).flex_none().text_color(t.foreground)
       : image(reviewAgent.icon).size(12).flex_none())
-    : svg("mods/usage-meter/insights.svg").size(12).flex_none().text_color(t.accent_foreground ?? t.solid_foreground ?? t.foreground);
+    : svg("mods/usage-meter/insights.svg").size(12).flex_none().text_color(t.accent);
 
+  // Container-query breakpoints & heights derived from actual measured container bounds.
+  const vw = Math.max(480, Number(viewport?.width) || 1500);
+  const vh = Math.max(480, Number(viewport?.height) || 860);
+  const wide = vw >= 1060;
+  const compactKpis = vw < 860;
+  const gridH = Math.max(360, vh - 40 - 34 - (compactKpis ? 130 : 66) - 48);
+  const row1H = wide ? clamp(Math.round(gridH * 0.42), 185, 310) : 220;
+  const row2H = wide ? Math.max(230, gridH - row1H - 10) : 340;
+  const RANK_H = clamp(row1H - 96, 76, 180);
+  const CHART_H = clamp(row1H - 90, 74, 186);
+  const CONC_H = clamp(Math.round(row2H * 0.56) - 96, 56, 150);
+  const maxTools = clamp(Math.floor((row2H - 130) / 27), 4, 10);
+  const maxCats = vw >= 1400 ? 5 : vw >= 1100 ? 4 : 3;
+
+  // 1. Bottleneck Pressure — vertical gauge column chart
+  const colW = vw >= 1400 ? 30 : 24;
   const rankingBody = a.factors.length
-    ? v_flex().w_full().gap(10).children(a.factors.map((f) => {
+    ? h_flex().w_full().flex_1().min_h(0).gap(8).items_end().justify_around().pt(2).children(a.factors.map((f) => {
       const col = levelColor(t, f.level);
-      const badge = f.level === "hot" ? "BOTTLENECK" : f.level === "warn" ? "WATCH" : "OK";
-      return v_flex().id(`dash-factor-${f.id}`).w_full().gap(5)
+      const fillH = Math.max(4, Math.round((clamp(f.score, 0, 100) / 100) * RANK_H));
+      const badge = f.level === "hot" ? "HOT" : f.level === "warn" ? "WATCH" : "OK";
+      return v_flex().id(`dash-factor-${f.id}`).flex_1().min_w(0).items_center().gap(4)
+        .tooltip(`${f.label} (${badge}, score ${f.score})\n${f.detail}`)
+        .child(div().text_size(11.5).font_bold().text_color(col).child(f.valueText))
         .child(
-          h_flex().w_full().items_center().gap(8)
-            .child(div().w(130).flex_none().text_size(12).font_medium().text_color(t.foreground).child(f.label))
-            .child(
-              div().flex_1().h(7).rounded(4).bg(t.raised).overflow_hidden()
-                .child(div().h(7).rounded(4).bg(col).w(`${Math.max(2, f.score)}%`)),
-            )
-            .child(div().w(46).flex_none().text_right().text_size(12).font_semibold().text_color(col).child(f.valueText))
-            .child(
-              div().w(74).flex_none().px(6).py(1).rounded(4).bg(col + "22").text_center()
-                .text_size(9.5).font_semibold().text_color(col).child(badge),
-            ),
+          v_flex().w(colW).h(RANK_H).justify_end().rounded(5).bg(t.raised).overflow_hidden()
+            .border_1().border_color(f.level === "ok" ? t.border : col + "66")
+            .child(div().w_full().h(fillH).rounded_t(3).bg(col)),
         )
-        .child(div().pl(138).text_size(11).text_color(t.dim).child(f.detail));
+        .child(div().w_full().text_center().truncate().text_size(10.5).font_medium().text_color(t.foreground).child(f.short))
+        .child(
+          div().px(5).py(0.5).rounded(4).bg(col + "22").text_size(8.5).font_semibold().text_color(col).child(badge),
+        );
     }))
-    : div().text_size(12).text_color(t.muted).child("Waiting for the first hardware telemetry sample…");
+    : div().text_size(11.5).text_color(t.muted).child("Waiting for the first hardware telemetry sample…");
 
+  // 2. Live Telemetry — 3 time-series vertical bar charts
+  const timeChart = (label, readout, readoutCol, values, colorFn, maxVal = 100, tipFn = null) =>
+    v_flex().flex_1().min_w(0).gap(4)
+      .child(
+        h_flex().w_full().items_center().justify_between().gap(4)
+          .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(label))
+          .child(div().text_size(10.5).font_semibold().text_color(readoutCol).truncate().child(readout)),
+      )
+      .child(
+        h_flex().w_full().h(CHART_H).px(5).py(4).gap(1.5).items_end().rounded(6).bg(t.background).border_1().border_color(t.border)
+          .children(values.map((v, idx) => {
+            const h = Math.max(2, Math.round((clamp(v.val, 0, maxVal) / Math.max(1, maxVal)) * (CHART_H - 10)));
+            const bar = div().id(`spark-${label}-${idx}`).flex_1().h(h).rounded_t(1.5).bg(colorFn(v));
+            return tipFn ? bar.tooltip(tipFn(v)) : bar;
+          })),
+      );
+
+  const lastPt = a.timeline.at(-1) ?? null;
+  const maxAgents = Math.max(4, ...a.timeline.map((pt) => pt.working + pt.blocked));
+  const timelineBody = a.timeline.length >= 2
+    ? v_flex().w_full().flex_1().min_h(0).justify_between().gap(6)
+      .child(
+        h_flex().w_full().gap(8)
+          .child(timeChart(
+            "CPU %",
+            lastPt ? `${Math.round(lastPt.cpu)}% · pk ${a.peakCpu}%` : "—",
+            lastPt?.cpu >= 90 ? t.blocked : lastPt?.cpu >= 70 ? t.working : t.accent,
+            a.timeline.map((pt) => ({ val: pt.cpu })),
+            (v) => (v.val >= 90 ? t.blocked : v.val >= 70 ? t.working : t.accent),
+            100,
+            (v) => `CPU ${Math.round(v.val)}%`,
+          ))
+          .child(timeChart(
+            "RAM %",
+            lastPt ? `${Math.round(lastPt.ram)}% · pk ${a.peakRam}%` : "—",
+            lastPt?.pressure >= 4 || lastPt?.ram >= 90 ? t.blocked : lastPt?.pressure >= 2 || lastPt?.ram >= 75 ? t.working : t.done,
+            a.timeline.map((pt) => ({ val: pt.ram, p: pt.pressure })),
+            (v) => (v.p >= 4 || v.val >= 90 ? t.blocked : v.p >= 2 || v.val >= 75 ? t.working : t.done),
+            100,
+            (v) => `RAM ${Math.round(v.val)}% (PSI ${v.p})`,
+          ))
+          .child(
+            v_flex().flex_1().min_w(0).gap(4)
+              .child(
+                h_flex().w_full().items_center().justify_between().gap(4)
+                  .child(div().text_size(10.5).font_semibold().text_color(t.muted).child("Agents"))
+                  .child(div().text_size(10.5).font_semibold().text_color(a.live.blocked > 0 ? t.blocked : t.accent)
+                    .child(`${a.live.working}w · ${a.live.blocked}b`)),
+              )
+              .child(
+                h_flex().w_full().h(CHART_H).px(5).py(4).gap(1.5).items_end().rounded(6).bg(t.background).border_1().border_color(t.border)
+                  .children(a.timeline.map((pt, idx) => {
+                    const tot = pt.working + pt.blocked;
+                    const scale = (CHART_H - 10) / maxAgents;
+                    const wH = pt.working > 0 ? Math.max(2, Math.round(pt.working * scale)) : 0;
+                    const bH = pt.blocked > 0 ? Math.max(2, Math.round(pt.blocked * scale)) : 0;
+                    return v_flex().id(`spark-Agents-${idx}`).flex_1().h_full().justify_end()
+                      .tooltip(`${pt.working} working · ${pt.blocked} blocked`)
+                      .when(bH > 0, (el) => el.child(div().w_full().h(bH).rounded_t(1.5).bg(t.blocked)))
+                      .when(wH > 0, (el) => el.child(div().w_full().h(wH).when(bH === 0, (bar) => bar.rounded_t(1.5)).bg(t.accent)))
+                      .when(tot === 0, (el) => el.child(div().w_full().h(2).rounded_t(1).bg(t.border)));
+                  })),
+              ),
+          ),
+      )
+      .child(
+        h_flex().w_full().justify_between().text_size(9.5).text_color(t.dim)
+          .child(div().child(`← ${a.timeline.length} samples ago`))
+          .child(h_flex().gap(10)
+            .child(legendDot(t, t.accent, "Normal / Working"))
+            .child(legendDot(t, t.working, "Warm"))
+            .child(legendDot(t, t.blocked, "Hot / Blocked")))
+          .child(div().child("now →")),
+      )
+    : div().text_size(11.5).text_color(t.muted).child("Graphs appear after 2+ telemetry samples (~10s).");
+
+  // 3. Memory & CPU by Tool — stacked RAM allocation bar + live-first dual-bar chart
   const dt = a.devTools;
   const devToolsSub = dt?.hasData
     ? [
-        `${dt.liveTotalCpu.toFixed(1)}% CPU${dt.cpuSharePct != null ? ` (${dt.cpuSharePct}% of CPU)` : ""}`,
-        `${fmtRssWithSwap(dt.liveTotalRamMb, dt.liveTotalSwapMb)} (${dt.liveTotalRamPct.toFixed(1)}%)`,
+        `${dt.liveTotalCpu.toFixed(1)}% CPU${dt.cpuSharePct != null ? ` (${dt.cpuSharePct}%)` : ""}`,
+        `${fmtRssWithSwap(dt.liveTotalRamMb, dt.liveTotalSwapMb)}`,
         `${dt.liveCount} active`,
         dt.coverageText || null,
-        "avg = while running",
       ].filter(Boolean).join(" · ")
     : "Sampling active compilers, LSPs, editors, tests & runtimes";
 
@@ -981,185 +891,265 @@ export function renderInsightsDashboard({ t, analysis, scroll, handle = null, on
           .slice(0, 4)
           .map((o) => `${o.name} ${fmtRssWithSwap(o.ramMb, o.swapMb)}`)
           .join(" · ");
-        return h_flex().id("dash-dt-other").w_full().mt(4).px(8).py(6).gap(8).items_center().rounded(6)
-          .bg(t.raised).border_t(1).border_color(t.border).text_size(11.5)
+        return h_flex().id("dash-dt-other").w_full().flex_none().px(6).py(4).gap(6).items_center().rounded(5)
+          .bg(t.raised).border_t(1).border_color(t.border).text_size(10.5)
           .tooltip(`Non-dev processes (excluded from dev-tool totals)\n${dt.other.totalCpu.toFixed(1)}% CPU · ${fmtRssWithSwap(dt.other.totalRamMb, dt.other.totalSwapMb)} (${dt.other.totalRamPct.toFixed(1)}% RAM) · ${dt.other.procs} procs${topText ? `\nTop: ${topText}` : ""}`)
           .child(
-            h_flex().w(188).flex_none().gap(6).items_center().min_w(0)
-              .child(div().size(6).rounded(3).flex_none().bg(t.dim))
+            h_flex().w(124).flex_none().gap(5).items_center().min_w(0)
+              .child(div().size(6).rounded(2).flex_none().bg(t.dim))
               .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.muted).child("Other / desktop"))
-              .child(div().flex_none().px(4).py(0.5).rounded(4).bg(t.background).text_size(9.5).text_color(t.dim).child(`${dt.other.procs}×`)),
+              .child(div().flex_none().text_size(9).text_color(t.dim).child(`${dt.other.procs}×`)),
           )
-          .child(div().w(84).flex_none().text_size(11).text_color(t.muted).child(`${dt.other.totalCpu.toFixed(1)}% CPU`))
-          .child(div().w(140).flex_none().text_size(11).text_color(t.muted).truncate().child(fmtRssWithSwap(dt.other.totalRamMb, dt.other.totalSwapMb)))
-          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(topText || "Desktop & background processes"));
+          .child(div().w(58).flex_none().text_color(t.muted).child(`${dt.other.totalCpu.toFixed(1)}% CPU`))
+          .child(div().w(108).flex_none().text_color(t.muted).truncate().child(fmtRssWithSwap(dt.other.totalRamMb, dt.other.totalSwapMb)))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(topText || "Desktop & background processes"));
       })()
     : null;
 
-  const devToolsBody = dt?.tools?.length || otherRow
-    ? v_flex().w_full().gap(10)
-      .when((dt.byCategory ?? []).length > 0, (el) => el.child(
-        h_flex().w_full().gap(6).flex_wrap().children(dt.byCategory.map((cat) =>
-          h_flex().id(`dash-dt-cat-${cat.key}`).px(8).py(4).gap(6).items_center().rounded(6)
-            .bg(t.background).border_1().border_color(t.border).text_size(11)
-            .child(div().font_medium().text_color(t.foreground).child(cat.label))
-            .child(div().text_color(cat.liveCpu >= 20 ? t.blocked : cat.liveCpu >= 10 ? t.working : t.muted).child(`${cat.liveCpu.toFixed(1)}% CPU`))
-            .child(div().text_color(t.dim).child("·"))
-            .child(div().text_color(cat.liveRamPct >= 15 ? t.working : t.muted).child(`${fmtRamMb(cat.liveRamMb || cat.avgRamMb)} RSS`)),
-        )),
+  const allocSegments = [
+    ...(dt?.byCategory ?? []).map((cat) => ({
+      key: cat.key,
+      label: cat.label,
+      mb: cat.liveRamMb || cat.avgRamMb || 0,
+      cpu: cat.liveCpu,
+      color: catColor(t, cat.key),
+    })),
+    ...(dt?.other?.totalRamMb ? [{
+      key: "other",
+      label: "Other / desktop",
+      mb: dt.other.totalRamMb,
+      cpu: dt.other.totalCpu,
+      color: t.dim,
+    }] : []),
+  ].filter((s) => s.mb > 0);
+  const allocTotalMb = allocSegments.reduce((sum, s) => sum + s.mb, 0);
+
+  // Show currently running tools first so live bars are immediately visible, then top inactive peaks.
+  const orderedTools = [
+    ...(dt?.tools ?? []).filter((tl) => tl.live),
+    ...(dt?.tools ?? []).filter((tl) => !tl.live),
+  ];
+  const visibleTools = orderedTools.slice(0, maxTools);
+  const maxToolCpu = Math.max(10, ...visibleTools.map((tl) => Math.max(tl.liveCpu, tl.avgCpu, tl.peakCpu)));
+  const maxToolRam = Math.max(256, ...visibleTools.map((tl) => Math.max(tl.liveRamMb, tl.peakRamMb)));
+  const shownCats = (dt?.byCategory ?? []).slice(0, maxCats);
+
+  const devToolsBody = visibleTools.length || otherRow
+    ? v_flex().w_full().flex_1().min_h(0).gap(6)
+      .when(allocTotalMb > 0, (el) => el.child(
+        v_flex().w_full().flex_none().gap(5)
+          .child(
+            h_flex().w_full().h(10).rounded(5).overflow_hidden().bg(t.raised).gap(1)
+              .children(allocSegments.map((seg) =>
+                div().id(`dash-alloc-${seg.key}`).h_full().flex_grow(seg.mb / allocTotalMb).flex_basis(0).bg(seg.color)
+                  .tooltip(`${seg.label}: ${fmtRamMb(seg.mb)} RSS (${Math.round((seg.mb / allocTotalMb) * 100)}%) · ${seg.cpu.toFixed(1)}% CPU`),
+              )),
+          )
+          .when(shownCats.length > 0, (catsEl) => catsEl.child(
+            h_flex().w_full().gap(5).overflow_hidden().children(shownCats.map((cat) =>
+              h_flex().id(`dash-dt-cat-${cat.key}`).flex_none().px(6).py(1.5).gap(4).items_center().rounded(5)
+                .bg(t.background).border_1().border_color(t.border).text_size(10)
+                .child(div().size(6).rounded(2).flex_none().bg(catColor(t, cat.key)))
+                .child(div().font_medium().text_color(t.foreground).child(cat.label))
+                .child(div().text_color(t.muted).child(fmtRamMb(cat.liveRamMb || cat.avgRamMb))),
+            )),
+          )),
       ))
       .child(
-        v_flex().w_full().gap(6)
+        v_flex().w_full().flex_1().min_h(0).gap(3.5)
           .child(
-            h_flex().w_full().px(8).pb(4).gap(8).text_size(10.5).font_semibold().text_color(t.dim)
-              .border_b(1).border_color(t.border)
-              .child(div().w(188).flex_none().child("DEVELOPER TOOL"))
-              .child(div().flex_1().child("CPU (NOW / AVG ACTIVE)"))
-              .child(div().flex_1().child("RSS (NOW / PEAK)"))
-              .child(div().w(66).flex_none().text_right().child("PEAK CPU"))
-              .child(div().w(58).flex_none().text_right().child("ACTIVE"))
-              .child(div().w(64).flex_none().text_right().child("IMPACT")),
+            h_flex().w_full().flex_none().px(6).pb(2).gap(8).text_size(9.5).font_semibold().text_color(t.dim)
+              .child(div().w(124).flex_none().child("TOP DEV TOOLS"))
+              .child(div().flex_1().child("CPU (LIVE / PEAK)"))
+              .child(div().flex_1().child("RSS (LIVE / PEAK)")),
           )
-          .children((dt.tools ?? []).map((tool) => {
+          .children(visibleTools.map((tool) => {
             const col = levelColor(t, tool.level);
-            const impactLabel = tool.level === "hot" ? "HIGH" : tool.level === "warn" ? "MED" : "LOW";
-            const cpuBarPct = clamp(Math.max(tool.liveCpu, tool.avgCpu), 0, 100);
-            const ramBarPct = clamp(Math.max(tool.liveRamPct, tool.avgRamPct), 0, 100);
             const cpuColor = tool.liveCpu >= 25 ? t.blocked : tool.liveCpu >= 10 ? t.working : t.accent;
-            const ramColor = tool.liveRamPct >= 20 ? t.blocked : tool.liveRamPct >= 8 ? t.working : t.done;
-            return h_flex().id(`dash-dt-${tool.key}`).w_full().px(8).py(6).gap(8).items_center().rounded(6)
-              .bg(t.background).text_size(12)
+            const ramColor = tool.liveRamPct >= 20 ? t.blocked : tool.liveRamPct >= 8 ? t.working : catColor(t, tool.category);
+            const liveCpuPct = clamp(Math.round((tool.liveCpu / maxToolCpu) * 100), 0, 100);
+            const peakCpuPct = clamp(Math.round((tool.peakCpu / maxToolCpu) * 100), 2, 100);
+            const liveRamPct = clamp(Math.round((tool.liveRamMb / maxToolRam) * 100), 0, 100);
+            const peakRamPct = clamp(Math.round((tool.peakRamMb / maxToolRam) * 100), 2, 100);
+            return h_flex().id(`dash-dt-${tool.key}`).w_full().flex_none().px(6).py(3.5).gap(8).items_center().rounded(5)
+              .bg(t.background).text_size(11)
               .tooltip(`${tool.name} (${tool.categoryLabel})\nLive: ${tool.liveCpu.toFixed(1)}% CPU · ${fmtRssWithSwap(tool.liveRamMb, tool.liveSwapMb)} (${tool.liveRamPct.toFixed(1)}% RAM)${tool.liveProcs ? ` · ${tool.liveProcs} proc${tool.liveProcs === 1 ? "" : "s"}` : " (inactive)"}\nWhile running (${fmtDuration(tool.activeSec)}): ${tool.avgCpu.toFixed(1)}% avg CPU (peak ${tool.peakCpu.toFixed(1)}%) · ${fmtRamMb(tool.avgRamMb)} avg RSS (peak ${fmtRamMb(tool.peakRamMb)} RSS)`)
               .child(
-                h_flex().w(188).flex_none().gap(6).items_center().min_w(0)
+                h_flex().w(124).flex_none().gap(5).items_center().min_w(0)
                   .child(div().size(6).rounded(3).flex_none().bg(tool.live ? col : t.border))
                   .child(div().flex_1().min_w(0).truncate().font_medium().text_color(tool.live ? t.foreground : t.muted).child(tool.name))
-                  .when(tool.liveProcs > 1, (p) => p.child(div().flex_none().px(4).py(0.5).rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child(`${tool.liveProcs}×`))),
+                  .when(tool.liveProcs > 1, (p) => p.child(div().flex_none().text_size(9).text_color(t.dim).child(`${tool.liveProcs}×`))),
               )
               .child(
-                h_flex().flex_1().items_center().gap(6)
-                  .child(div().flex_1().h(5).rounded(3).bg(t.raised).overflow_hidden()
-                    .child(div().h(5).rounded(3).bg(cpuColor).w(`${Math.max(2, Math.round(cpuBarPct))}%`)))
-                  .child(div().w(78).flex_none().text_right().text_size(11).text_color(tool.liveCpu >= 10 ? cpuColor : t.muted)
-                    .child(`${tool.live ? `${tool.liveCpu.toFixed(1)}%` : "—"} / ${tool.avgCpu.toFixed(1)}%`)),
+                h_flex().flex_1().items_center().gap(5)
+                  .child(
+                    div().relative().flex_1().h(7).rounded(3).bg(t.raised).overflow_hidden()
+                      .child(div().absolute().left(0).top(0).h_full().rounded(3).bg(cpuColor + "40").w(`${peakCpuPct}%`))
+                      .when(liveCpuPct > 0, (el) => el.child(div().absolute().left(0).top(0).h_full().rounded(3).bg(cpuColor).w(`${Math.max(2, liveCpuPct)}%`))),
+                  )
+                  .child(div().w(62).flex_none().text_right().text_size(10).text_color(tool.liveCpu >= 10 ? cpuColor : t.muted)
+                    .child(`${tool.live ? `${tool.liveCpu.toFixed(0)}%` : "—"} / ${tool.peakCpu.toFixed(0)}%`)),
               )
               .child(
-                h_flex().flex_1().items_center().gap(6)
-                  .child(div().flex_1().h(5).rounded(3).bg(t.raised).overflow_hidden()
-                    .child(div().h(5).rounded(3).bg(ramColor).w(`${Math.max(2, Math.round(ramBarPct))}%`)))
-                  .child(div().w(108).flex_none().text_right().text_size(11).text_color(t.muted)
+                h_flex().flex_1().items_center().gap(5)
+                  .child(
+                    div().relative().flex_1().h(7).rounded(3).bg(t.raised).overflow_hidden()
+                      .child(div().absolute().left(0).top(0).h_full().rounded(3).bg(ramColor + "40").w(`${peakRamPct}%`))
+                      .when(liveRamPct > 0, (el) => el.child(div().absolute().left(0).top(0).h_full().rounded(3).bg(ramColor).w(`${Math.max(2, liveRamPct)}%`))),
+                  )
+                  .child(div().w(84).flex_none().text_right().text_size(10).text_color(t.muted)
                     .child(`${tool.live ? fmtRamMb(tool.liveRamMb) : "—"} / ${fmtRamMb(tool.peakRamMb)}`)),
-              )
-              .child(div().w(66).flex_none().text_right().text_size(11.5).text_color(tool.peakCpu >= 25 ? t.working : t.muted).child(`${tool.peakCpu.toFixed(1)}%`))
-              .child(div().w(58).flex_none().text_right().text_size(11).text_color(t.dim).child(fmtDuration(tool.activeSec)))
-              .child(
-                div().w(64).flex_none().px(6).py(1).rounded(4).bg(col + "22").text_center()
-                  .text_size(9.5).font_semibold().text_color(col).child(impactLabel),
               );
-          }))
-          .when(Boolean(otherRow), (el) => el.child(otherRow)),
+          })),
       )
-    : div().text_size(12).text_color(t.muted).child("No developer tools recorded yet — process impact updates every 5s.");
+      .when(Boolean(otherRow), (el) => el.child(otherRow))
+    : div().text_size(11.5).text_color(t.muted).child("No developer tools recorded yet — process impact updates every 5s.");
 
-  const quotaBody = a.quota?.providers?.length
-    ? v_flex().w_full().gap(10).children(a.quota.providers.map((prov) => v_flex().id(`dash-quota-${prov.key}`).w_full().gap(5)
-      .child(
-        h_flex().w_full().items_center().justify_between().gap(8)
-          .child(div().text_size(12).font_semibold().text_color(t.foreground).child(prov.name))
-          .child(div().text_size(11).text_color(levelColor(t, prov.top.level)).child(prov.top.detail)),
-      )
-      .children(prov.windows.map((w, idx) => {
-        const col = w.auxiliary ? t.dim : levelColor(t, w.level);
-        return h_flex().id(`dash-qwin-${prov.key}-${idx}`).w_full().px(8).py(5).gap(8).items_center().rounded(6)
-          .bg(t.background).text_size(11.5)
-          .child(div().w(136).flex_none().truncate().text_color(w.auxiliary ? t.dim : t.muted).child(w.windowLabel))
-          .child(
-            div().flex_1().h(5).rounded(3).bg(t.raised).overflow_hidden()
-              .child(div().h(5).rounded(3).bg(col).w(`${Math.max(2, w.usedPct)}%`)),
-          )
-          .child(div().w(74).flex_none().text_right().font_medium().text_color(col).child(w.shown))
-          .child(div().w(140).flex_none().truncate().text_right().text_size(10.5).text_color(t.dim).child(w.paceNote || (w.auxiliary ? "add-on bucket" : "window")));
-      }))))
-    : div().text_size(12).text_color(t.muted).child("No provider quota data loaded yet.");
-
+  // 4. Concurrency Scaling — grouped vertical column chart (CPU + RAM side-by-side per bucket)
+  const concBarW = vw >= 1400 ? 22 : 16;
   const concurrencyBody = a.concurrency.length
-    ? v_flex().w_full().gap(6)
-      .child(
-        h_flex().w_full().px(8).pb(4).gap(8).text_size(10.5).font_semibold().text_color(t.dim)
-          .border_b(1).border_color(t.border)
-          .child(div().w(96).flex_none().child("CONCURRENCY"))
-          .child(div().flex_1().child("AVG CPU"))
-          .child(div().flex_1().child("AVG RAM"))
-          .child(div().w(68).flex_none().text_right().child("AVG TEMP"))
-          .child(div().w(84).flex_none().text_right().child("PRESSURE"))
-          .child(div().w(64).flex_none().text_right().child("SAMPLES")),
-      )
-      .children(a.concurrency.map((c) => {
-        const hotCol = c.hotPct >= 50 ? t.blocked : c.hotPct >= 25 ? t.working : t.done;
-        return h_flex().id(`dash-conc-${c.key}`).w_full().px(8).py(6).gap(8).items_center().rounded(6)
-          .bg(t.background).text_size(12)
-          .child(div().w(96).flex_none().font_medium().text_color(t.foreground).child(c.label))
-          .child(
-            h_flex().flex_1().items_center().gap(6)
-              .child(div().flex_1().h(5).rounded(3).bg(t.raised).child(div().h(5).rounded(3).bg(c.avgCpu >= 90 ? t.blocked : c.avgCpu >= 70 ? t.working : t.accent).w(`${Math.max(2, c.avgCpu ?? 0)}%`)))
-              .child(div().w(34).flex_none().text_right().text_color(t.muted).child(c.avgCpu != null ? `${c.avgCpu}%` : "—")),
-          )
-          .child(
-            h_flex().flex_1().items_center().gap(6)
-              .child(div().flex_1().h(5).rounded(3).bg(t.raised).child(div().h(5).rounded(3).bg(c.avgRam >= 90 ? t.blocked : c.avgRam >= 75 ? t.working : t.accent).w(`${Math.max(2, c.avgRam ?? 0)}%`)))
-              .child(div().w(34).flex_none().text_right().text_color(t.muted).child(c.avgRam != null ? `${c.avgRam}%` : "—")),
-          )
-          .child(div().w(68).flex_none().text_right().text_color(t.muted).child(c.avgTemp != null ? `${c.avgTemp}°C` : "—"))
-          .child(div().w(84).flex_none().text_right().font_medium().text_color(hotCol).child(`${c.hotPct}%`))
-          .child(div().w(64).flex_none().text_right().text_color(t.dim).child(String(c.samples)));
-      }))
-    : div().text_size(12).text_color(t.muted).child("No concurrency samples recorded yet — runs automatically every 5s.");
+    ? h_flex().w_full().flex_1().min_h(0).gap(10).items_end().justify_around().pt(2).children(a.concurrency.map((c) => {
+      const cpuCol = c.avgCpu >= 90 ? t.blocked : c.avgCpu >= 70 ? t.working : t.accent;
+      const ramCol = c.avgRam >= 90 ? t.blocked : c.avgRam >= 75 ? t.working : t.done;
+      const hotCol = c.hotPct >= 50 ? t.blocked : c.hotPct >= 25 ? t.working : t.dim;
+      const cpuH = c.avgCpu != null ? Math.max(4, Math.round((clamp(c.avgCpu, 0, 100) / 100) * CONC_H)) : 2;
+      const ramH = c.avgRam != null ? Math.max(4, Math.round((clamp(c.avgRam, 0, 100) / 100) * CONC_H)) : 2;
+      return v_flex().id(`dash-conc-${c.key}`).flex_1().min_w(0).items_center().gap(4)
+        .tooltip(`${c.label} (${c.samples} samples)\nAvg CPU: ${c.avgCpu ?? "—"}% · Avg RAM: ${c.avgRam ?? "—"}% · Avg Temp: ${c.avgTemp ?? "—"}°C · Pressure: ${c.hotPct}%`)
+        .child(
+          h_flex().gap(5).items_end().h(CONC_H + 16)
+            .child(
+              v_flex().items_center().gap(2)
+                .child(div().text_size(9.5).font_semibold().text_color(cpuCol).child(c.avgCpu != null ? `${c.avgCpu}%` : "—"))
+                .child(div().w(concBarW).h(cpuH).rounded_t(3).bg(cpuCol)),
+            )
+            .child(
+              v_flex().items_center().gap(2)
+                .child(div().text_size(9.5).font_semibold().text_color(ramCol).child(c.avgRam != null ? `${c.avgRam}%` : "—"))
+                .child(div().w(concBarW).h(ramH).rounded_t(3).bg(ramCol)),
+            ),
+        )
+        .child(div().w_full().h(1).bg(t.border))
+        .child(div().text_size(10.5).font_medium().text_color(t.foreground).child(c.label))
+        .child(div().text_size(9.5).text_color(hotCol).child(`${c.avgTemp != null ? `${c.avgTemp}°C · ` : ""}${c.hotPct}% hot`));
+    }))
+    : div().text_size(11.5).text_color(t.muted).child("No concurrency samples recorded yet — runs automatically every 5s.");
 
+  // 5. Agent Runtimes — horizontal stacked active vs blocked bars
   const programsBody = a.programs.length
-    ? v_flex().w_full().gap(6)
-      .child(
-        h_flex().w_full().px(8).pb(4).gap(8).text_size(10.5).font_semibold().text_color(t.dim)
-          .border_b(1).border_color(t.border)
-          .child(div().flex_1().child("AGENT RUNTIME"))
-          .child(div().w(80).flex_none().text_right().child("BLOCKED %"))
-          .child(div().w(72).flex_none().text_right().child("AVG CPU"))
-          .child(div().w(72).flex_none().text_right().child("AVG RAM"))
-          .child(div().w(84).flex_none().text_right().child("HW HOT %")),
-      )
-      .children(a.programs.map((pr) => {
-        const blkCol = pr.blockedPct >= 50 ? t.blocked : pr.blockedPct >= 25 ? t.working : t.done;
-        const hwCol = pr.hotPct >= 50 ? t.blocked : pr.hotPct >= 25 ? t.working : t.muted;
-        return h_flex().id(`dash-prog-${pr.key}`).w_full().px(8).py(6).gap(8).items_center().rounded(6)
-          .bg(t.background).text_size(12)
-          .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.foreground).child(pr.name))
-          .child(div().w(80).flex_none().text_right().font_medium().text_color(blkCol).child(`${pr.blockedPct}%`))
-          .child(div().w(72).flex_none().text_right().text_color(t.muted).child(pr.avgCpu != null ? `${pr.avgCpu}%` : "—"))
-          .child(div().w(72).flex_none().text_right().text_color(t.muted).child(pr.avgRam != null ? `${pr.avgRam}%` : "—"))
-          .child(div().w(84).flex_none().text_right().text_color(hwCol).child(`${pr.hotPct}%`));
-      }))
-    : div().text_size(12).text_color(t.muted).child("No active agents observed yet.");
+    ? v_flex().w_full().flex_1().min_h(0).justify_around().gap(6).children(a.programs.slice(0, 4).map((pr) => {
+      const activePct = Math.max(0, 100 - pr.blockedPct);
+      const blkCol = pr.blockedPct >= 50 ? t.blocked : pr.blockedPct >= 25 ? t.working : t.done;
+      const hwCol = pr.hotPct >= 50 ? t.blocked : pr.hotPct >= 25 ? t.working : t.dim;
+      return v_flex().id(`dash-prog-${pr.key}`).w_full().gap(4)
+        .tooltip(`${pr.name}\nActive: ${activePct}% · Blocked: ${pr.blockedPct}%\nAvg CPU: ${pr.avgCpu ?? "—"}% · Avg RAM: ${pr.avgRam ?? "—"}% · HW Hot: ${pr.hotPct}%`)
+        .child(
+          h_flex().w_full().items_center().justify_between().gap(6).text_size(11)
+            .child(div().font_medium().text_color(t.foreground).truncate().child(pr.name))
+            .child(
+              h_flex().gap(8).flex_none().text_size(10)
+                .child(div().font_semibold().text_color(blkCol).child(`${activePct}% active`))
+                .child(div().text_color(t.muted).child(`CPU ${pr.avgCpu ?? "—"}%`))
+                .child(div().text_color(t.muted).child(`RAM ${pr.avgRam ?? "—"}%`))
+                .child(div().text_color(hwCol).child(`${pr.hotPct}% hot`)),
+            ),
+        )
+        .child(
+          h_flex().w_full().h(9).rounded(4).overflow_hidden().bg(t.raised)
+            .when(activePct > 0, (el) => el.child(div().h_full().flex_grow(activePct).flex_basis(0).bg(t.done)))
+            .when(pr.blockedPct > 0, (el) => el.child(div().h_full().flex_grow(pr.blockedPct).flex_basis(0).bg(t.blocked))),
+        );
+    }))
+    : div().text_size(11.5).text_color(t.muted).child("No active agents observed yet.");
 
-  const spark = (label, values, colorFn, maxVal = 100) => v_flex().flex_1().min_w(180).gap(6)
-    .child(div().text_size(11).font_medium().text_color(t.muted).child(label))
+  const rankingCard = panelBox(t, "dash-ranking", "Bottleneck Pressure", "Score by subsystem", rankingBody, { fill: wide });
+  const timelineCard = panelBox(t, "dash-timeline", "Live Telemetry", `${a.timeline.length} samples`, timelineBody, { fill: wide });
+  const devToolsCard = panelBox(t, "dash-devtools", "Memory & CPU by Tool", devToolsSub, devToolsBody, { fill: wide });
+  const concurrencyCard = panelBox(t, "dash-concurrency", "Scaling by Parallel Agents", null, concurrencyBody, {
+    fill: wide,
+    rightSlot: h_flex().gap(8).child(legendDot(t, t.accent, "CPU")).child(legendDot(t, t.done, "RAM")),
+  });
+  const programsCard = panelBox(t, "dash-programs", "Agent Runtimes", null, programsBody, {
+    fill: wide,
+    rightSlot: h_flex().gap(8).child(legendDot(t, t.done, "Active")).child(legendDot(t, t.blocked, "Blocked")),
+  });
+
+  const body = v_flex()
+    .id("machine-insights-scroll")
+    .flex_1()
+    .min_h(0)
+    .when(!wide, (el) => el.overflow_y_scrollbar().track_scroll(scroll))
+    .p(12)
+    .gap(10)
     .child(
-      h_flex().w_full().h(48).px(6).py(4).gap(2).items_end().rounded(6).bg(t.background).border_1().border_color(t.border)
-        .children(values.map((v, idx) => {
-          const h = Math.max(2, Math.round((clamp(v.val, 0, maxVal) / Math.max(1, maxVal)) * 38));
-          return div().id(`spark-${label}-${idx}`).flex_1().h(h).rounded(1.5).bg(colorFn(v));
-        })),
+      h_flex().id("dash-diagnosis").w_full().flex_none().px(12).py(7).gap(8).items_center().rounded(8)
+        .bg(topTone + "18").border_1().border_color(topTone + "55")
+        .tooltip(`${a.headline}\n${a.recommendation}`)
+        .child(div().size(7).rounded(4).flex_none().bg(topTone))
+        .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child(a.headline))
+        .child(div().flex_none().text_size(11.5).text_color(t.dim).child("—"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(a.recommendation)),
+    )
+    .child(
+      h_flex().w_full().flex_none().gap(10).when(compactKpis, (el) => el.flex_wrap())
+        .child(kpiCard(t, "kpi-top", "Primary Bottleneck", a.top ? `${a.top.short} ${a.top.valueText}` : "—", a.top ? a.top.summary : "Waiting for samples", topTone, a.top?.score ?? null))
+        .child(kpiCard(
+          t, "kpi-cpu", "Working CPU Avg",
+          a.avgWorkingCpu != null ? `${a.avgWorkingCpu}%` : "—",
+          `${cpuDelta != null ? `${cpuDelta >= 0 ? "+" : ""}${cpuDelta}% vs idle · ` : ""}peak ${a.peakCpu}%`,
+          a.avgWorkingCpu >= 90 ? t.blocked : a.avgWorkingCpu >= 70 ? t.working : t.accent,
+          a.avgWorkingCpu,
+        ))
+        .child(kpiCard(
+          t, "kpi-ram", "Working RAM Avg",
+          a.avgWorkingRam != null ? `${a.avgWorkingRam}%` : "—",
+          a.peakUsedGb ? `peak ${a.peakUsedGb.toFixed(1)}${a.totalGb ? `/${a.totalGb}` : ""} GB` : `peak ${a.peakRam}%`,
+          a.avgWorkingRam >= 90 ? t.blocked : a.avgWorkingRam >= 75 ? t.working : t.done,
+          a.avgWorkingRam,
+        ))
+        .child(kpiCard(
+          t, "kpi-devtools", "Dev Tools Footprint",
+          dt?.hasData ? `${Math.round(dt.liveTotalCpu)}% · ${fmtRamMb(dt.liveTotalRamMb)} RSS` : "—",
+          dt?.hasData
+            ? `${dt.liveTotalRamPct.toFixed(0)}% RSS · ${dt.topTool ? `top: ${dt.topTool.name}` : `${dt.liveCount} active`}`
+            : "Sampling dev processes…",
+          dt?.liveTotalCpu >= 50 || dt?.liveTotalRamPct >= 40 ? t.blocked : dt?.liveTotalCpu >= 25 || dt?.liveTotalRamPct >= 20 ? t.working : t.accent,
+          dt?.hasData ? dt.liveTotalRamPct : null,
+        ))
+        .child(kpiCard(
+          t, "kpi-eff", "Agent Active Ratio",
+          a.efficiencyPct != null ? `${a.efficiencyPct}%` : "—",
+          `${a.hwHotPct}% working time under HW pressure`,
+          a.efficiencyPct != null && a.efficiencyPct < 55 ? t.blocked : a.efficiencyPct != null && a.efficiencyPct < 75 ? t.working : t.done,
+          a.efficiencyPct,
+        )),
     );
 
-  const timelineBody = a.timeline.length >= 2
-    ? h_flex().w_full().gap(12).flex_wrap()
-      .child(spark("CPU % (recent)", a.timeline.map((pt) => ({ val: pt.cpu })), (v) => (v.val >= 90 ? t.blocked : v.val >= 70 ? t.working : t.accent)))
-      .child(spark("RAM % (recent)", a.timeline.map((pt) => ({ val: pt.ram, p: pt.pressure })), (v) => (v.p >= 4 || v.val >= 90 ? t.blocked : v.p >= 2 || v.val >= 75 ? t.working : t.done)))
-      .child(spark(
-        "Agents active (working vs blocked)",
-        a.timeline.map((pt) => ({ val: pt.working + pt.blocked, blocked: pt.blocked })),
-        (v) => (v.blocked > 0 ? t.blocked : v.val > 0 ? t.accent : t.border),
-        Math.max(4, ...a.timeline.map((pt) => pt.working + pt.blocked)),
-      ))
-    : div().text_size(12).text_color(t.muted).child("Timeline appears after 2+ telemetry samples (~10s).");
+  if (wide) {
+    // Aligned 50/50 2×2 grid that fills the exact measured container height with no scroll.
+    body
+      .child(
+        h_flex().w_full().flex_grow(42).flex_basis(0).min_h(0).gap(10)
+          .child(v_flex().flex_1().min_w(0).h_full().child(rankingCard))
+          .child(v_flex().flex_1().min_w(0).h_full().child(timelineCard)),
+      )
+      .child(
+        h_flex().w_full().flex_grow(58).flex_basis(0).min_h(0).gap(10)
+          .child(v_flex().flex_1().min_w(0).h_full().child(devToolsCard))
+          .child(
+            v_flex().flex_1().min_w(0).h_full().gap(10)
+              .child(v_flex().w_full().flex_grow(56).flex_basis(0).min_h(0).child(concurrencyCard))
+              .child(v_flex().w_full().flex_grow(44).flex_basis(0).min_h(0).child(programsCard)),
+          ),
+      );
+  } else {
+    body
+      .child(rankingCard)
+      .child(timelineCard)
+      .child(devToolsCard)
+      .child(concurrencyCard)
+      .child(programsCard);
+  }
 
   return v_flex()
     .id("machine-insights-dashboard")
@@ -1168,53 +1158,55 @@ export function renderInsightsDashboard({ t, analysis, scroll, handle = null, on
     .bg(t.background)
     .text_color(t.foreground)
     .when(Boolean(handle), (el) => el.track_focus(handle))
+    .when(Boolean(onResize), (el) => el.on_size_change((sz, cx2) => onResize(sz, cx2)))
     .when(Boolean(onClose), (el) => el.on_key_down((e, cx) => {
       if (e.key === "escape") { onClose(); cx.stop_propagation(); }
     }))
     .child(
-      h_flex().w_full().flex_none().px(22).py(14).gap(12).items_center().justify_between()
+      h_flex().w_full().flex_none().px(16).py(8).gap(10).items_center().justify_between()
         .bg(t.chrome).border_b(1).border_color(t.border)
         .child(
-          h_flex().gap(10).items_center()
-            .child(svg("mods/usage-meter/insights.svg").size(16).flex_none().text_color(t.accent))
-            .child(div().text_size(15).font_semibold().text_color(t.foreground).child("Machine & Agent Insights"))
-            .child(div().px(8).py(2).rounded(10).bg(t.raised).text_size(11).text_color(t.muted).child(a.windowText)),
+          h_flex().gap(8).items_center()
+            .child(svg("mods/usage-meter/insights.svg").size(15).flex_none().text_color(t.accent))
+            .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Machine & Agent Insights"))
+            .child(div().px(7).py(1.5).rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(a.windowText)),
         )
         .child(
           h_flex().gap(8).items_center()
-            .child(div().text_size(11.5).text_color(t.muted).child(`${a.live.working} working · ${a.live.blocked} blocked · ${a.live.total} total`))
+            .child(div().text_size(11).text_color(t.muted).child(`${a.live.working} working · ${a.live.blocked} blocked · ${a.live.total} total`))
             .when(Boolean(onReview), (el) => el.child(
-              h_flex().flex_none().rounded(6).overflow_hidden().border_1().border_color(t.accent)
+              h_flex().flex_none().h(24).rounded(6).overflow_hidden()
+                .bg(t.accent + "22").border_1().border_color(t.accent + "77")
                 .child(
-                  h_flex().id("dash-review").h(26).px(10).gap(6).items_center()
-                    .bg(t.accent).text_color(t.accent_foreground ?? t.solid_foreground ?? "#ffffff")
-                    .text_size(11.5).font_semibold().cursor_pointer()
-                    .hover((s) => s.opacity(0.9))
+                  h_flex().id("dash-review").h_full().px(8).gap(5).items_center().rounded_l(5)
+                    .text_color(t.foreground)
+                    .text_size(11).font_semibold().cursor_pointer()
+                    .hover((s) => s.bg(t.accent + "36"))
                     .tooltip(`Review machine & dev-tool insights${reviewAgent?.name ? ` with ${reviewAgent.name}` : ""}`)
                     .on_click((_e, cx) => onReview(cx))
                     .child(reviewIcon)
                     .child("Review"),
                 )
                 .when(Boolean(onReviewMenu), (dd) => dd.child(
-                  div().id("dash-review-dd").w(22).h(26).flex().items_center().justify_center()
-                    .border_l(1).border_color((t.accent_foreground ?? "#ffffff") + "33")
-                    .bg(t.accent).cursor_pointer().hover((s) => s.opacity(0.88))
+                  div().id("dash-review-dd").w(20).h_full().flex().items_center().justify_center().rounded_r(5)
+                    .border_l(1).border_color(t.accent + "44")
+                    .cursor_pointer().hover((s) => s.bg(t.accent + "36"))
                     .tooltip("Choose agent, model & effort for review")
                     .on_click((_e, cx) => onReviewMenu(cx))
-                    .child(svg("mods/workspace-chrome/chevron-down.svg").size(11).text_color(t.accent_foreground ?? t.solid_foreground ?? "#ffffff")),
+                    .child(svg("mods/workspace-chrome/chevron-down.svg").size(10).text_color(t.muted)),
                 )),
             ))
             .child(
-              div().id("dash-reset").px(10).py(4).rounded(6).bg(t.raised).border_1().border_color(t.border)
-                .text_size(11.5).text_color(t.muted).cursor_pointer()
+              div().id("dash-reset").h(24).px(9).flex().items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+                .text_size(11).text_color(t.muted).cursor_pointer()
                 .hover((s) => s.bg(t.hover).text_color(t.foreground))
                 .tooltip("Clear accumulated local telemetry history")
                 .on_click((_e, cx) => onReset(cx))
                 .child("Reset history"),
             )
             .when(Boolean(onClose), (el) => el.child(
-              div().id("dash-close").px(8).py(3).rounded(6).bg(t.raised).border_1().border_color(t.border)
-                .text_size(13).text_color(t.muted).cursor_pointer()
+              div().id("dash-close").h(24).px(7).flex().items_center().justify_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+                .text_size(12.5).text_color(t.muted).cursor_pointer()
                 .hover((s) => s.bg(t.hover).text_color(t.foreground))
                 .tooltip("Close (Esc)")
                 .on_click(() => onClose())
@@ -1222,63 +1214,5 @@ export function renderInsightsDashboard({ t, analysis, scroll, handle = null, on
             )),
         ),
     )
-    .child(
-      v_flex()
-        .id("machine-insights-scroll")
-        .flex_1()
-        .min_h(0)
-        .overflow_y_scrollbar()
-        .track_scroll(scroll)
-        .p(20)
-        .gap(16)
-        .child(
-          // Diagnosis banner
-          h_flex().id("dash-diagnosis").w_full().p(14).gap(12).items_center().rounded(10)
-            .bg(topTone + "18").border_1().border_color(topTone + "55")
-            .child(div().size(8).rounded(4).flex_none().bg(topTone))
-            .child(
-              v_flex().flex_1().min_w(0).gap(2)
-                .child(div().text_size(13).font_semibold().text_color(t.foreground).child(a.headline))
-                .child(div().text_size(12).text_color(t.muted).whitespace_normal().child(a.recommendation)),
-            ),
-        )
-        .child(
-          h_flex().w_full().gap(12).flex_wrap()
-            .child(kpiCard(t, "kpi-top", "Primary Bottleneck", a.top ? `${a.top.short} ${a.top.valueText}` : "—", a.top ? a.top.summary : "Waiting for samples", topTone))
-            .child(kpiCard(
-              t, "kpi-cpu", "Working CPU Avg",
-              a.avgWorkingCpu != null ? `${a.avgWorkingCpu}%` : "—",
-              `${cpuDelta != null ? `${cpuDelta >= 0 ? "+" : ""}${cpuDelta}% vs idle · ` : ""}peak ${a.peakCpu}%`,
-              a.avgWorkingCpu >= 90 ? t.blocked : a.avgWorkingCpu >= 70 ? t.working : t.foreground,
-            ))
-            .child(kpiCard(
-              t, "kpi-ram", "Working RAM Avg",
-              a.avgWorkingRam != null ? `${a.avgWorkingRam}%` : "—",
-              a.peakUsedGb ? `peak ${a.peakUsedGb.toFixed(1)}${a.totalGb ? `/${a.totalGb}` : ""} GB` : `peak ${a.peakRam}%`,
-              a.avgWorkingRam >= 90 ? t.blocked : a.avgWorkingRam >= 75 ? t.working : t.foreground,
-            ))
-            .child(kpiCard(
-              t, "kpi-devtools", "Dev Tools Footprint",
-              dt?.hasData ? `${Math.round(dt.liveTotalCpu)}% · ${fmtRamMb(dt.liveTotalRamMb)} RSS` : "—",
-              dt?.hasData
-                ? `${dt.liveTotalRamPct.toFixed(0)}% RSS · ${dt.topTool ? `top: ${dt.topTool.name}` : `${dt.liveCount} active`}`
-                : "Sampling dev processes…",
-              dt?.liveTotalCpu >= 50 || dt?.liveTotalRamPct >= 40 ? t.blocked : dt?.liveTotalCpu >= 25 || dt?.liveTotalRamPct >= 20 ? t.working : t.foreground,
-            ))
-            .child(kpiCard(
-              t, "kpi-eff", "Agent Active Ratio",
-              a.efficiencyPct != null ? `${a.efficiencyPct}%` : "—",
-              `${a.hwHotPct}% working time under HW pressure`,
-              a.efficiencyPct != null && a.efficiencyPct < 55 ? t.blocked : a.efficiencyPct != null && a.efficiencyPct < 75 ? t.working : t.done,
-            )),
-        )
-        .child(panelBox(t, "dash-ranking", "Bottleneck Ranking", "Higher score = stronger constraint on agent throughput", rankingBody))
-        .child(panelBox(t, "dash-devtools", "Developer Tools Impact on Machine", devToolsSub, devToolsBody))
-        .when(Boolean(a.quota?.providers?.length), (el) => el.child(
-          panelBox(t, "dash-quota", "API Quota Pace by Provider", a.quota.summary, quotaBody),
-        ))
-        .child(panelBox(t, "dash-concurrency", "Machine Load by Concurrent Working Agents", "How CPU, RAM, and pressure scale with parallel agents", concurrencyBody))
-        .child(panelBox(t, "dash-programs", "Breakdown by Agent Runtime", "Blocked wait ratio and machine load while each runtime works", programsBody))
-        .child(panelBox(t, "dash-timeline", "Recent Telemetry Timeline", `Last ${a.timeline.length} samples`, timelineBody)),
-    );
+    .child(body);
 }

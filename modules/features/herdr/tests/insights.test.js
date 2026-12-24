@@ -101,7 +101,7 @@ test("insights: identifies waiting on human approvals when agents are mostly blo
   assert.equal(res.efficiencyPct, 33);
 });
 
-test("usage-meter: renders collapsible Insights section and full-tab Machine Insights dashboard", async () => {
+test("usage-meter: renders compact Insights row and full-tab Machine Insights dashboard", async () => {
   publishReading({ cpu: 88, ram: 64, usedGb: 20.5, totalGb: 32, pressure: 1, cpuTemp: 76, disk: 52, diskUsedGb: 260, diskTotalGb: 500, window: 4 });
   recordTelemetry({ cpu: 88, ram: 64, usedGb: 20.5, totalGb: 32, pressure: 1, cpuTemp: 76, disk: 52, diskUsedGb: 260, diskTotalGb: 500, window: 4 }, [
     agent("a1", "working", "claude", "Claude Code"),
@@ -110,23 +110,30 @@ test("usage-meter: renders collapsible Insights section and full-tab Machine Ins
 
   const m = await mount("usage-meter");
   let tree = m.render();
-  assert.ok(byId(tree, "insights-section"), "Insights section renders in sidebar");
-  assert.equal(byId(tree, "insights-badge"), undefined, "sidebar Insights header has no badge");
-  assert.equal(byId(tree, "insights-more"), undefined, "sidebar Insights footer has no duplicate Details link");
+  assert.ok(byId(tree, "insights-section"), "Insights row renders in sidebar");
+  assert.equal(byId(tree, "insights-body"), undefined, "sidebar Insights has no collapsible list body");
+  assert.equal(byId(tree, "ins-row-cpu"), undefined, "sidebar Insights does not render factor rows");
 
-  // Toggle open
-  click(tree, "insights-toggle", m.cx);
+  // Even when quota is critically high (98%), sidebar Insights stays a clean row without quota.
+  state.shared["hub.usage"] = { claude: { windows: [{ label: "Weekly", used: 98, resetsAt: NOW + 3 * 86_400_000 }], at: NOW, error: null } };
   tree = m.render();
-  assert.equal(m.view.insightsOpen, true);
-  assert.ok(byId(tree, "ins-row-cpu"));
-  assert.equal(byId(tree, "insights-more"), undefined);
+  assert.ok(!texts({ $: byId(tree, "insights-section") }).some((s) => /quota/i.test(s)), "sidebar Insights must not mention quota");
 
-  // Click expand button -> opens Machine Insights dialog overlay
+  // Clicking the row or expand button opens Machine Insights dialog overlay
   click(tree, "insights-open-tab", m.cx);
   const ov = log.overlays.at(-1);
   assert.equal(ov?.mod, "usage-meter");
   assert.equal(ov?.kind, "dialog");
   assert.deepEqual(ov?.props, { dashboard: true });
+
+  // Performance row auto-detects herdr-perf/mod.json via fs.readFile and opens it via mod.open
+  state.files["/home/me/.config/herdr-app/mods/herdr-perf/mod.json"] = JSON.stringify({ title: "Herdr Performance" });
+  const mPerf = await mount("usage-meter", { keep: true });
+  await mPerf.advance(50);
+  tree = mPerf.render();
+  assert.ok(byId(tree, "perf-section"), "Performance row renders in sidebar when herdr-perf is installed");
+  click(tree, "perf-open-tab", mPerf.cx);
+  assert.deepEqual(log.run.at(-1), ["mod.open", { name: "herdr-perf" }]);
 
   // Mount the dashboard overlay itself and verify sections, close button, Esc, and reset button
   const dash = await mount("usage-meter", { props: { dashboard: true, overlay: "ov-dash" }, keep: true });
@@ -136,6 +143,9 @@ test("usage-meter: renders collapsible Insights section and full-tab Machine Ins
   assert.ok(byId(dTree, "dash-concurrency"));
   assert.ok(byId(dTree, "dash-programs"));
   assert.ok(byId(dTree, "dash-close"));
+  assert.equal(byId(dTree, "dash-quota"), undefined, "dashboard must not render a quota panel");
+  assert.equal(byId(dTree, "dash-factor-quota"), undefined, "dashboard ranking must not include quota");
+  assert.ok(!texts(dTree).some((s) => /quota/i.test(s)), "dashboard must not mention quota anywhere");
   assert.ok(texts(dTree).some((s) => s.includes("CPU Saturation")));
 
   log.closedOverlays.length = 0;
@@ -146,38 +156,27 @@ test("usage-meter: renders collapsible Insights section and full-tab Machine Ins
   assert.equal(telemetrySnapshot().rollups.samples, 0);
 });
 
-test("insights: quota pace measures Claude, Antigravity, and Grok together without Grok API bucket drowning others", () => {
+test("insights: excludes API quota from bottleneck analysis and review prompt (Usage already shows quotas)", () => {
   const usage = {
-    claude: { windows: [{ label: "Weekly", used: 64, resetsAt: NOW + 4 * 24 * 3600_000 }] },
+    claude: { windows: [{ label: "Weekly", used: 98, resetsAt: NOW + 4 * 24 * 3600_000 }] },
     antigravity: {
       windows: [
-        { label: "Gemini weekly", used: 54, remaining: 46, mode: "remaining", window: "weekly", resetsAt: NOW + 4 * 24 * 3600_000 },
-        { label: "Claude/GPT weekly", used: 72, remaining: 28, mode: "remaining", window: "weekly", resetsAt: NOW + 5 * 24 * 3600_000 },
+        { label: "Claude/GPT weekly", used: 95, remaining: 5, mode: "remaining", window: "weekly", resetsAt: NOW + 5 * 24 * 3600_000 },
       ],
     },
-    grok: {
-      windows: [
-        { label: "Included", used: 68, resetsAt: NOW + 10 * 24 * 3600_000 },
-        { label: "Auto", used: 65, resetsAt: NOW + 10 * 24 * 3600_000 },
-        { label: "API", used: 100, resetsAt: NOW + 10 * 24 * 3600_000 },
-      ],
-    },
+    grok: { windows: [{ label: "Included", used: 99, resetsAt: NOW + 10 * 24 * 3600_000 }] },
   };
+  const reading = { cpu: 20, ram: 45, usedGb: 14, totalGb: 32, pressure: 1, cpuTemp: 60, disk: 40 };
   const res = analyzeBottlenecks({
-    reading: { cpu: 20, ram: 45, usedGb: 14, totalGb: 32, pressure: 1, disk: 40 },
+    reading,
     usage,
     usageCfg: { claude: true, grok: true, antigravity: true },
     now: NOW,
   });
 
-  assert.equal(res.quota.providers.length, 3);
-  assert.deepEqual(res.quota.providers.map((p) => p.key), ["claude", "antigravity", "grok"]);
-  assert.equal(res.quota.worst.providerKey, "antigravity", "Antigravity ahead of pace wins over Grok auxiliary API bucket");
-  const quotaFactor = res.factors.find((f) => f.id === "quota");
-  assert.ok(quotaFactor.summary.includes("Claude 64%"));
-  assert.ok(quotaFactor.summary.includes("Agy 72%"));
-  assert.ok(quotaFactor.summary.includes("Grok 68%"));
-  assert.ok(quotaFactor.detail.includes("Claude Weekly") && quotaFactor.detail.includes("Antigravity") && quotaFactor.detail.includes("Grok Included"));
+  assert.equal(res.factors.find((f) => f.id === "quota"), undefined);
+  assert.notEqual(res.top?.id, "quota");
+  assert.ok(!buildInsightsReviewTask(res, reading).match(/quota/i));
 });
 
 test("dev-tools: classifies NixOS dev processes accurately and ignores desktop daemons", () => {
@@ -348,61 +347,4 @@ test("insights: tracks dev-tool coverage separately from legacy v:1 rollups with
 
   const prompt = buildInsightsReviewTask(res, reading);
   assert.ok(prompt.includes("Tool telemetry coverage: 5m (75 samples of 1h 9m session; avg = average while tool was running"), prompt);
-});
-
-test("insights: under-budget weekly quota stays OK below thermal pressure and quota advice names provider with room", () => {
-  // Case A: Claude Weekly at 64% at h116/168 (budget ~69%, so UNDER budget!) while Thermal is 50 (29% time >= 80C).
-  const h116Reset = NOW + (168 - 115.5) * 3600_000;
-  const usageUnder = {
-    claude: { windows: [{ label: "Weekly", window: "weekly", used: 64, resetsAt: h116Reset }] },
-    antigravity: {
-      windows: [
-        { label: "Claude/GPT weekly", window: "weekly", used: 64, remaining: 36, mode: "remaining", resetsAt: NOW + 9 * 3600_000 },
-      ],
-    },
-    grok: { windows: [{ label: "Included", used: 68, resetsAt: NOW + 10 * 24 * 3600_000 }] },
-  };
-  for (let i = 0; i < 10; i++) {
-    recordTelemetry({ cpu: 35, ram: 55, usedGb: 17.6, totalGb: 32, pressure: 1, cpuTemp: i < 3 ? 82 : 66, disk: 45, window: 4 }, [
-      agent("a1", "working"),
-    ], NOW + i * 4000);
-  }
-  const { history, rollups } = telemetrySnapshot();
-  const resUnder = analyzeBottlenecks({
-    reading: { cpu: 35, ram: 55, usedGb: 17.6, totalGb: 32, pressure: 1, cpuTemp: 72, disk: 45 },
-    rollups,
-    history,
-    agentsList: [agent("a1", "working")],
-    usage: usageUnder,
-    usageCfg: { claude: true, antigravity: true, grok: true },
-    now: NOW + 40_000,
-  });
-
-  const quotaF = resUnder.factors.find((f) => f.id === "quota");
-  const tempF = resUnder.factors.find((f) => f.id === "temp");
-  assert.equal(quotaF.level, "ok", "under-budget Claude Weekly must not be WARN");
-  assert.ok(tempF.score > quotaF.score, `Thermal (${tempF.score}) must outrank under-budget quota (${quotaF.score})`);
-  assert.notEqual(resUnder.top.id, "quota", "under-budget quota must not be Primary Bottleneck");
-
-  // Case B: Claude Weekly genuinely AHEAD of budget (80% at h70/168, budget 42%) while Antigravity has 36% left resetting in 9h (vs Grok at 68%).
-  const usageAhead = {
-    claude: { windows: [{ label: "Weekly", window: "weekly", used: 80, resetsAt: NOW + 98 * 3600_000 }] },
-    antigravity: {
-      windows: [
-        { label: "Claude/GPT weekly", window: "weekly", used: 64, remaining: 36, mode: "remaining", resetsAt: NOW + 9 * 3600_000 },
-      ],
-    },
-    grok: { windows: [{ label: "Included", used: 68, resetsAt: NOW + 10 * 24 * 3600_000 }] },
-  };
-  const resAhead = analyzeBottlenecks({
-    reading: { cpu: 20, ram: 45, usedGb: 14.4, totalGb: 32, pressure: 1, cpuTemp: 52, disk: 45 },
-    usage: usageAhead,
-    usageCfg: { claude: true, antigravity: true, grok: true },
-    now: NOW,
-  });
-
-  assert.equal(resAhead.top.id, "quota");
-  assert.equal(resAhead.quota.bestSpare.providerKey, "antigravity");
-  assert.ok(resAhead.recommendation.includes("Antigravity Claude/GPT weekly"), resAhead.recommendation);
-  assert.ok(resAhead.recommendation.includes("36% left") && resAhead.recommendation.includes("9h"), resAhead.recommendation);
 });

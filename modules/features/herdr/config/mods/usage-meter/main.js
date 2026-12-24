@@ -3,10 +3,10 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { agents, panes, spaces, shared, setShared, theme, run, props, openOverlay, closeOverlay, knownAgents, checking } from "herdr";
+import { agents, appHome, panes, readTextFile, spaces, shared, setShared, settings, theme, run, props, openOverlay, closeOverlay, knownAgents, checking } from "herdr";
 import { narrow, openTabOrSpace } from "./lib/workspace.js";
 import { lastTelemetryAgents, nextReading, resetTelemetry, systemReading, telemetrySnapshot } from "./lib/system-feed.js";
-import { analyzeBottlenecks, buildInsightsReviewTask, fmtRamMb, renderInsightsDashboard } from "./insights.js";
+import { analyzeBottlenecks, buildInsightsReviewTask, renderInsightsDashboard } from "./insights.js";
 
 const AGENTS = [
   { key: "claude", name: "Claude", short: "Claude", icon: "icons/claude.svg", tint: false },
@@ -97,19 +97,18 @@ export default class Usage extends View {
     this.isPicker = Boolean(props()?.picker);
     this.isDashboard = Boolean(props()?.dashboard);
     this.scroll = this.isDashboard ? ScrollHandle.new() : null;
+    this.dashSize = { width: 1500, height: 860 };
     this.handle = cx.focus_handle();
     if (this.isDashboard && props()?.overlay) this.handle.focus();
     this.optimistic = {};
     this.height = 0;
     this.resizeSeq = 0;
     this.wasCollapsed = null;
+    this.hasPerf = false;
     this.reviewAgents = [];
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem("ui") || "{}"); } catch {}
     this.open = saved.open !== false;
-    this.insightsOpen = Boolean(saved.insightsOpen);
-    this.closingInsights = false;
-    this.insightsCloseSeq = 0;
     this.analysisCache = null;
     this.collapsed = saved.collapsed && typeof saved.collapsed === "object" ? saved.collapsed : {};
     if (this.isPicker) return;
@@ -120,6 +119,15 @@ export default class Usage extends View {
         cx.notify();
       }
     });
+    if (!this.isDashboard && !checking()) {
+      cx.spawn(async (cx2) => {
+        const ok = Boolean(await readTextFile(`${appHome()}/mods/herdr-perf/mod.json`).catch(() => null));
+        if (ok !== this.hasPerf) {
+          this.hasPerf = ok;
+          cx2.notify();
+        }
+      });
+    }
     if (this.isDashboard && !checking()) {
       cx.spawn(async (cx2) => {
         const machine = spaces().find((s) => s.active)?.machine ?? null;
@@ -211,10 +219,14 @@ export default class Usage extends View {
     openOverlay({
       mod: "usage-meter",
       kind: "dialog",
-      width: 0.86,
-      height: 0.88,
+      width: 0.92,
+      height: 0.90,
       props: { dashboard: true },
     });
+  }
+
+  openPerfTab() {
+    run("mod.open", { name: "herdr-perf" });
   }
 
   toggleUsageSetting(key, cx) {
@@ -259,7 +271,7 @@ export default class Usage extends View {
 
   saveUi() {
     try {
-      localStorage.setItem("ui", JSON.stringify({ open: this.open, insightsOpen: this.insightsOpen, collapsed: this.collapsed }));
+      localStorage.setItem("ui", JSON.stringify({ open: this.open, collapsed: this.collapsed }));
     } catch {}
   }
 
@@ -269,30 +281,13 @@ export default class Usage extends View {
     cx.notify();
   }
 
-  toggleInsights(cx) {
-    this.insightsOpen = !this.insightsOpen;
-    this.saveUi();
-    const seq = ++this.insightsCloseSeq;
-    if (!this.insightsOpen) {
-      this.closingInsights = true;
-      cx.timer.after(ANIM_H.duration + 25, (cx2) => {
-        if (this.insightsCloseSeq !== seq) return;
-        this.closingInsights = false;
-        cx2.notify();
-      });
-    } else {
-      this.closingInsights = false;
-    }
-    cx.notify();
-  }
-
-  getAnalysis(sys, data, usageCfg, agentsList) {
+  getAnalysis(sys, agentsList) {
     const { history, rollups } = telemetrySnapshot();
     const minuteBucket = Math.floor(Date.now() / 60_000);
     const agentSig = Array.isArray(agentsList)
       ? `${agentsList.length}:${agentsList.map((a) => `${a.address}=${a.status}`).join(",")}`
       : "";
-    const key = `${rollups?.samples ?? 0}|${rollups?.updatedAt ?? 0}|${history.length}|${minuteBucket}|${agentSig}|${JSON.stringify(data)}|${JSON.stringify(usageCfg)}`;
+    const key = `${rollups?.samples ?? 0}|${rollups?.updatedAt ?? 0}|${history.length}|${minuteBucket}|${agentSig}`;
     if (this.analysisCache && this.analysisCache.sys === sys && this.analysisCache.key === key) {
       return this.analysisCache.value;
     }
@@ -301,8 +296,6 @@ export default class Usage extends View {
       rollups,
       history,
       agentsList: agentsList ?? [],
-      usage: data,
-      usageCfg,
     });
     this.analysisCache = { sys, key, value };
     return value;
@@ -317,11 +310,9 @@ export default class Usage extends View {
   render(cx) {
     const t = theme();
     if (this.isPicker) return this.renderPicker(t);
-    const data = shared("hub.usage") ?? {};
     const sys = systemReading();
-    const usageCfg = shared("hub.settings")?.usage ?? { claude: true, grok: true, antigravity: true };
     if (this.isDashboard) {
-      const analysis = this.getAnalysis(sys, data, usageCfg, agents());
+      const analysis = this.getAnalysis(sys, agents());
       const reviewAgent = this.selectedReviewAgent();
       const overlayId = props()?.overlay ?? null;
       return renderInsightsDashboard({
@@ -329,6 +320,16 @@ export default class Usage extends View {
         analysis,
         scroll: this.scroll,
         handle: this.handle,
+        viewport: this.dashSize,
+        onResize: (sz, cx2) => {
+          const z = Number(settings()?.zoom) || 1;
+          const w = Math.round((sz?.width ?? 0) / z);
+          const h = Math.round((sz?.height ?? 0) / z);
+          if (w > 0 && h > 0 && (Math.abs(w - this.dashSize.width) > 6 || Math.abs(h - this.dashSize.height) > 6)) {
+            this.dashSize = { width: w, height: h };
+            cx2.notify();
+          }
+        },
         reviewAgent,
         onReset: (cx2) => { resetTelemetry(); this.analysisCache = null; cx2.notify(); },
         onReview: () => this.launchInsightsReview(analysis, sys),
@@ -336,6 +337,8 @@ export default class Usage extends View {
         onClose: overlayId ? () => closeOverlay(overlayId) : null,
       });
     }
+    const data = shared("hub.usage") ?? {};
+    const usageCfg = shared("hub.settings")?.usage ?? { claude: true, grok: true, antigravity: true };
     const collapsed = narrow();
     const shown = AGENTS.filter((a) => usageCfg[a.key] !== false && (visibleWindows(a.key, data[a.key]).length || data[a.key]?.error));
     const sysLevel = (hot, warm) => (hot ? t.blocked : warm ? t.working : t.muted);
@@ -387,19 +390,13 @@ export default class Usage extends View {
         + PAD_B
       : 0;
 
-    // In collapsed rail mode, Insights isn't rendered so skip bottleneck analysis and agents() subscription.
-    const liveAgents = collapsed
-      ? null
-      : (this.insightsOpen || this.closingInsights ? agents() : (lastTelemetryAgents() ?? []));
-    const analysis = collapsed ? null : this.getAnalysis(sys, data, usageCfg, liveAgents);
+    // In collapsed rail mode, Insights isn't rendered so skip bottleneck analysis.
+    const analysis = collapsed ? null : this.getAnalysis(sys, lastTelemetryAgents() ?? []);
 
     // Resize the layout slot: expand immediately (so inner drawer glides up inside the slot),
     // and shrink after the collapse animation finishes so the drawer glides smoothly down first.
-    const topFactors = analysis ? analysis.factors.slice(0, 3) : [];
-    const insightsBodyH = topFactors.length
-      ? 10 + 18 + topFactors.length * 26 + Math.max(0, topFactors.length - 1) * 6 + 22
-      : 42;
-    const insightsExpH = (this.insightsOpen ? INS_HEAD + insightsBodyH : INS_HEAD) + 1;
+    const insightsExpH = INS_HEAD + 1;
+    const perfExpH = this.hasPerf ? INS_HEAD + 1 : 0;
     const totalRailItems = meters.length + shown.length;
     const railSepH = sys && shown.length ? 5 : 0;
     const railHeight = totalRailItems
@@ -407,7 +404,7 @@ export default class Usage extends View {
       : 0;
     const sysExpH = sys ? SYS_H + 1 : 0;
     const usageExpH = (this.open && shown.length) ? HEADER + openBodyH + 4 : HEADER + 2;
-    const targetHeight = collapsed ? railHeight : sysExpH + insightsExpH + usageExpH;
+    const targetHeight = collapsed ? railHeight : sysExpH + insightsExpH + perfExpH + usageExpH;
     const modeChanged = this.wasCollapsed !== null && this.wasCollapsed !== collapsed;
     this.wasCollapsed = collapsed;
     if (targetHeight !== this.height) {
@@ -439,12 +436,7 @@ export default class Usage extends View {
           .items_center().justify_center().gap(2).cursor_pointer()
           .hover((s) => s.bg(t.hover))
           .tooltip(`${tip} · Click for Insights`)
-          .on_click((_e, cx) => {
-            this.insightsOpen = true;
-            this.saveUi();
-            expandSidebar();
-            cx.notify();
-          })
+          .on_click(() => this.openInsightsTab())
           .child(image(`mods/usage-meter/${id}.svg`).size(14).flex_none())
           .child(div().text_size(9.5).line_height(1).font_medium().text_color(color).child(text))))
         .when(Boolean(sys && shown.length), (el) => el.child(div().w(20).h(1).flex_none().bg(t.border)))
@@ -502,13 +494,6 @@ export default class Usage extends View {
     const insColor = (level) => (level === "hot" ? t.blocked : level === "warn" ? t.working : t.done);
     const topFactor = analysis.top;
     const insIconColor = topFactor ? insColor(topFactor.level) : t.dim;
-    const heavyConc = analysis.concurrency.find((c) => c.key === "3+") ?? analysis.concurrency.find((c) => c.key === "2") ?? analysis.concurrency.at(-1) ?? null;
-    const topDev = analysis.devTools?.topTool ?? null;
-    const insFoot = topDev && topDev.live && (topDev.liveCpu >= 5 || topDev.liveRamMb >= 256)
-      ? `${topDev.name}: ${Math.round(topDev.liveCpu)}% CPU · ${fmtRamMb(topDev.liveRamMb)}`
-      : heavyConc && heavyConc.key !== "0"
-        ? `${heavyConc.label}: ${heavyConc.avgCpu ?? 0}% CPU · ${heavyConc.avgRam ?? 0}% RAM`
-        : analysis.windowText;
 
     // Pin drawer to the bottom of the layout slot so border_t glides smoothly up/down on open/close.
     return v_flex().id("usage-meter").size_full().justify_end().overflow_hidden().bg(t.chrome)
@@ -520,46 +505,41 @@ export default class Usage extends View {
             .child(div().text_size(11).font_medium().text_color(color).child(text + unit))))
       ))
       .child(
-        v_flex().id("insights-section").w_full().border_t(1).border_color(t.border).bg(t.chrome)
-          .child(h_flex().id("insights-toggle").h(INS_HEAD).flex_none().px(12).gap(6).items_center().cursor_pointer()
-            .hover((s) => s.bg(t.hover))
-            .tooltip(this.insightsOpen ? "Collapse bottleneck insights" : `${analysis.headline} — expand bottleneck insights`)
-            .on_click((_e, cx) => this.toggleInsights(cx))
-            .child(svg(`mods/workspace-chrome/chevron-${this.insightsOpen ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
-            .child(svg("mods/usage-meter/insights.svg").size(12).flex_none().text_color(insIconColor))
-            .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Insights"))
-            .child(div().flex_1())
-            .child(
-              div().id("insights-open-tab").size(20).flex().items_center().justify_center().rounded(4)
-                .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
-                .tooltip("Open full Machine & Agent Insights tab")
-                .on_mouse_down("left", stop)
-                .on_click((_e, cx) => { cx.stop_propagation(); this.openInsightsTab(); })
-                .child(svg("mods/usage-meter/expand.svg").size(11)),
-            ))
+        h_flex().id("insights-section").w_full().h(INS_HEAD).flex_none().px(12).gap(6).items_center().cursor_pointer()
+          .border_t(1).border_color(t.border).bg(t.chrome)
+          .hover((s) => s.bg(t.hover))
+          .tooltip(`${analysis.headline} — open Machine & Agent Insights`)
+          .on_click(() => this.openInsightsTab())
+          .child(svg("mods/usage-meter/insights.svg").size(12).flex_none().text_color(insIconColor))
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Insights"))
+          .child(div().flex_1())
           .child(
-            div().id("insights-body").w_full().flex_none().overflow_hidden()
-              .h(this.insightsOpen ? insightsBodyH : 0)
-              .opacity(this.insightsOpen ? 1 : 0)
-              .transition("height", ANIM_H)
-              .transition("opacity", ANIM_O)
-              .when(this.insightsOpen || this.closingInsights, (body) => body.child(
-                v_flex().w_full().px(14).pb(10).gap(6)
-                  .child(div().h(16).text_size(11).font_medium().text_color(t.foreground).truncate().child(analysis.headline))
-                  .when(topFactors.length > 0, (el) => el.children(topFactors.map((f) => {
-                    const col = insColor(f.level);
-                    return v_flex().id(`ins-row-${f.id}`).h(26).flex_none().justify_center().gap(3)
-                      .tooltip(f.detail)
-                      .child(h_flex().justify_between().text_size(11)
-                        .child(div().text_color(t.muted).truncate().child(f.label))
-                        .child(div().font_medium().text_color(f.level === "ok" ? t.foreground : col).child(f.valueText)))
-                      .child(div().h(4).w_full().rounded(2).bg(t.raised).overflow_hidden()
-                        .child(div().h(4).rounded(2).bg(col).w(`${Math.max(2, f.score)}%`)));
-                  })))
-                  .child(div().h(16).w_full().truncate().text_size(10.5).text_color(t.dim).child(insFoot)),
-              )),
+            div().id("insights-open-tab").size(20).flex().items_center().justify_center().rounded(4)
+              .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
+              .tooltip("Open full Machine & Agent Insights")
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => { cx.stop_propagation(); this.openInsightsTab(); })
+              .child(svg("mods/usage-meter/expand.svg").size(11)),
           ),
       )
+      .when(this.hasPerf, (el) => el.child(
+        h_flex().id("perf-section").w_full().h(INS_HEAD).flex_none().px(12).gap(6).items_center().cursor_pointer()
+          .border_t(1).border_color(t.border).bg(t.chrome)
+          .hover((s) => s.bg(t.hover))
+          .tooltip("Open Herdr Performance telemetry")
+          .on_click(() => this.openPerfTab())
+          .child(svg("mods/usage-meter/perf.svg").size(12).flex_none().text_color(t.accent))
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Performance"))
+          .child(div().flex_1())
+          .child(
+            div().id("perf-open-tab").size(20).flex().items_center().justify_center().rounded(4)
+              .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
+              .tooltip("Open Herdr Performance telemetry")
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => { cx.stop_propagation(); this.openPerfTab(); })
+              .child(svg("mods/usage-meter/expand.svg").size(11)),
+          ),
+      ))
       .child(
         v_flex().w_full().border_t(1).border_color(t.border).bg(t.chrome)
           // Expandable section header

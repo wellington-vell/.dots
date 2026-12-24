@@ -9,5 +9,9 @@
     imports = [ inputs.luciole.nixosModules.default ];
     programs.luciole.enable = true;
     services.gvfs.enable = true;
+    # Prevent code.desktop (alphabetically first in mimeinfo.cache) from claiming directories.
+    xdg.mime.defaultApplications = {
+      "inode/directory" = "dev.noctalia.luciole.desktop";
+    };
   };
 }
