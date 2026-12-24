@@ -226,4 +226,11 @@ test("openTabOrSpace: opens a tab in an existing space, or starts a new space wh
     "space.new",
     { folder: "/tmp/repo", tab: "review", argv: ["claude"], task: "go" },
   ]);
+
+  // Antigravity (`agy`) rejects bare positional prompts and needs `--prompt-interactive`.
+  openTabOrSpace({ space: "sp0", name: "perf · fix herdr", folder: "/home/me/.dots", argv: ["agy", "--model", "gemini-4-neon-high"], task: "fix it" });
+  assert.deepEqual(log.run.at(-1), [
+    "tab.new",
+    { space: "sp0", name: "perf · fix herdr", folder: "/home/me/.dots", argv: ["agy", "--model", "gemini-4-neon-high", "--prompt-interactive", "fix it"] },
+  ]);
 });

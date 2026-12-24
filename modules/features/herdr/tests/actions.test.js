@@ -735,6 +735,30 @@ test("github-view agent-action-menu: creates a space via space.new when no space
   assert.ok(herdr.log.closedOverlays.includes("perf-dialog-1"));
 });
 
+test("github-view agent-action-menu: passes Antigravity task via --prompt-interactive instead of positional arg", async () => {
+  const agents = [{ key: "antigravity", name: "Antigravity", run: ["agy"] }];
+  const m = await mount("github-view", {
+    props: {
+      overlay: "popup-2",
+      parentOverlay: "perf-dialog-2",
+      role: "agent-action-menu",
+      menuTitle: "Fix Herdr Performance with…",
+      actionLabel: "Start fix",
+      agents,
+      selectedKey: "antigravity",
+      launch: { space: "sp0", name: "perf · fix herdr", folder: "/home/me/.dots", task: "fix it" },
+    },
+  });
+  await flush();
+  clickId(m.render(), "ghv-cap-go", m.cx);
+  await flush();
+  const [cmd, args] = herdr.log.run.at(-1);
+  assert.equal(cmd, "tab.new");
+  assert.equal(args.task, undefined);
+  assert.equal(args.argv.at(-2), "--prompt-interactive");
+  assert.equal(args.argv.at(-1), "fix it");
+});
+
 test("status-bar: hydrates GitHub list from local SQLite snapshot immediately while sync is running, and preserves it on sync error", async () => {
   let releaseSync;
   const syncGate = new Promise((r) => { releaseSync = r; });

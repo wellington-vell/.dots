@@ -195,16 +195,33 @@ export function wheelStep(last, e, px = 28) {
   return step;
 }
 
+// Antigravity CLI (`agy`) rejects bare positional prompts and requires `--prompt-interactive`.
+function normalizeAgentLaunch(argv, task) {
+  if (!Array.isArray(argv) || !argv.length || !task) return { argv, task };
+  const bin = String(argv[0] || "").replace(/^.*\//, "");
+  if (
+    bin === "agy"
+    && !argv.includes("-i")
+    && !argv.includes("--prompt-interactive")
+    && !argv.includes("-p")
+    && !argv.includes("--print")
+  ) {
+    return { argv: [...argv, "--prompt-interactive", task], task: undefined };
+  }
+  return { argv, task };
+}
+
 // Opens a tab in `spec.space`, or starts a new space when no space is open yet (or `spec.createSpace` is set).
 export function openTabOrSpace(spec) {
   if (!spec) return;
+  const { argv, task } = normalizeAgentLaunch(spec.argv, spec.task);
   if (spec.space) {
     run("tab.new", {
       space: spec.space,
       ...(spec.name ? { name: spec.name } : {}),
       ...(spec.folder ? { folder: spec.folder } : {}),
-      ...(spec.argv ? { argv: spec.argv } : {}),
-      ...(spec.task ? { task: spec.task } : {}),
+      ...(argv ? { argv } : {}),
+      ...(task ? { task } : {}),
     });
     return;
   }
@@ -213,8 +230,8 @@ export function openTabOrSpace(spec) {
       ...(spec.spaceName ? { name: spec.spaceName } : {}),
       ...(spec.folder ? { folder: spec.folder } : {}),
       ...(spec.name ? { tab: spec.name } : {}),
-      ...(spec.argv ? { argv: spec.argv } : {}),
-      ...(spec.task ? { task: spec.task } : {}),
+      ...(argv ? { argv } : {}),
+      ...(task ? { task } : {}),
       ...(spec.machine !== undefined ? { machine: spec.machine } : {}),
     });
     return;
@@ -222,8 +239,8 @@ export function openTabOrSpace(spec) {
   run("tab.new", {
     ...(spec.name ? { name: spec.name } : {}),
     ...(spec.folder ? { folder: spec.folder } : {}),
-    ...(spec.argv ? { argv: spec.argv } : {}),
-    ...(spec.task ? { task: spec.task } : {}),
+    ...(argv ? { argv } : {}),
+    ...(task ? { task } : {}),
   });
 }
 
