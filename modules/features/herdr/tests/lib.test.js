@@ -7,20 +7,34 @@ import { calls, log, state, resetCalls, setShared } from "./support/fake-herdr.j
 import { publish, published } from "../lib/published.js";
 import { nextReading, publishReading, systemReading } from "../lib/system-feed.js";
 import { cleanForMatch, extractNeedles } from "../lib/terminal-jump.js";
-import { location, narrow, openTabOrSpace, panelHidden, refreshDue, shortcuts } from "../lib/workspace.js";
+import { changesState, clearGitRoot, location, narrow, nextChanges, openTabOrSpace, panelHidden, publishChanges, refreshDue, resolveGitRoot, shortcuts } from "../lib/workspace.js";
+import { parsePorcelainV2 } from "../config/mods/changes-panel/main.js";
+import { parseTrackCounts } from "../config/mods/space-list/main.js";
 import { cleanImageLabel, fmtDur, hashStr, isLightHex } from "../lib/rich/util.js";
 import { parseMarkdownBlocks } from "../lib/rich/markdown.js";
 import { parseHtmlDocument } from "../lib/rich/html.js";
 
 beforeEach(() => setup());
 
-test("published: copies a value once per version", () => {
-  publish("big", { n: 1 });
+test("published: shares in-VM values without copying and skips unchanged publishes", () => {
+  assert.equal(publish("big", { n: 1 }), true);
+  const afterFirst = log.setShared.length;
+  // Unchanged publish is a no-op (no extra setShared writes or global redraws).
+  assert.equal(publish("big", { n: 1 }), false);
+  assert.equal(log.setShared.length, afterFirst);
   resetCalls();
+  // Same-VM readers get the published value without copying through shared().
   assert.deepEqual(published("big"), { n: 1 });
   assert.equal(published("big"), published("big"));
-  assert.equal(calls["shared:big"], 1);
-  publish("big", { n: 2 });
+  assert.equal(calls["shared:big"] ?? 0, 0);
+  // Persisted/externally stamped values copy once per version.
+  setShared("ext", { n: 7 });
+  setShared("ext.rev", "persisted-v1");
+  resetCalls();
+  assert.deepEqual(published("ext"), { n: 7 });
+  assert.equal(published("ext"), published("ext"));
+  assert.equal(calls["shared:ext"], 1);
+  assert.equal(publish("big", { n: 2 }), true);
   assert.deepEqual(published("big"), { n: 2 });
 });
 
@@ -233,4 +247,136 @@ test("openTabOrSpace: opens a tab in an existing space, or starts a new space wh
     "tab.new",
     { space: "sp0", name: "perf · fix herdr", folder: "/home/me/.dots", argv: ["agy", "--model", "gemini-4-neon-high", "--prompt-interactive", "fix it"] },
   ]);
+});
+
+test("changes feed: updates panel-rail in-VM without triggering global setShared redraws", async () => {
+  const before = log.setShared.length;
+  let woken = 0;
+  nextChanges().then(() => { woken++; });
+  publishChanges('{"cwd":"/repo/a","on":null}', "/repo/a", 3);
+  await flush();
+  assert.equal(woken, 1);
+  assert.deepEqual(changesState(), { key: '{"cwd":"/repo/a","on":null}', root: "/repo/a", count: 3 });
+  // Identical update does not wake listeners again.
+  nextChanges().then(() => { woken++; });
+  publishChanges('{"cwd":"/repo/a","on":null}', "/repo/a", 3);
+  await flush();
+  assert.equal(woken, 1);
+  assert.equal(log.setShared.length, before, "publishChanges never writes shared state");
+});
+
+test("resolveGitRoot: caches roots and non-repos across callers and invalidates on force", async () => {
+  let runs = 0;
+  clearGitRoot("/repo/cached", null);
+  clearGitRoot("/tmp/not-a-repo", null);
+  state.exec = async (cmd, args, opts) => {
+    runs++;
+    if (opts?.cwd === "/repo/cached") return { code: 0, stdout: "/repo/cached\n", stderr: "" };
+    return { code: 128, stdout: "", stderr: "fatal: not a git repository (or any of the parent directories): .git\n" };
+  };
+  assert.equal(await resolveGitRoot("/repo/cached"), "/repo/cached");
+  assert.equal(await resolveGitRoot("/repo/cached"), "/repo/cached");
+  assert.equal(runs, 1);
+  assert.equal(await resolveGitRoot("/tmp/not-a-repo"), null);
+  assert.equal(await resolveGitRoot("/tmp/not-a-repo"), null);
+  assert.equal(runs, 2);
+  assert.equal(await resolveGitRoot("/repo/cached", null, { force: true }), "/repo/cached");
+  assert.equal(runs, 3);
+});
+
+test("parsePorcelainV2: extracts branch metadata, staged/unstaged, renames, conflicts, and untracked", () => {
+  const out = [
+    "# branch.oid 0123456789abcdef0123456789abcdef01234567",
+    "# branch.head feat/perf",
+    "# branch.upstream origin/feat/perf",
+    "# branch.ab +2 -1",
+    "1 M. N... 100644 100644 100644 aaa bbb src/staged file.js",
+    "1 .M N... 100644 100644 100644 aaa bbb src/unstaged.js",
+    "1 AM N... 100644 100644 100644 aaa bbb src/both.js",
+    "2 R. N... 100644 100644 100644 aaa bbb R100 src/new name.js",
+    "src/old name.js",
+    "u UU N... 100644 100644 100644 100644 aaa bbb ccc src/conflict.js",
+    "? src/untracked.js",
+    "",
+  ].join("\0");
+  const parsed = parsePorcelainV2(out);
+  assert.equal(parsed.headHash, "0123456789abcdef0123456789abcdef01234567");
+  assert.equal(parsed.branch, "feat/perf");
+  assert.equal(parsed.upstream, "origin/feat/perf");
+  assert.deepEqual(parsed.staged.map((f) => [f.path, f.status, f.from]), [
+    ["src/both.js", "A", null],
+    ["src/new name.js", "R", "src/old name.js"],
+    ["src/staged file.js", "M", null],
+  ]);
+  assert.deepEqual(parsed.unstaged.map((f) => [f.path, f.status, Boolean(f.fresh), Boolean(f.conflict)]), [
+    ["src/both.js", "M", false, false],
+    ["src/conflict.js", "!", false, true],
+    ["src/unstaged.js", "M", false, false],
+    ["src/untracked.js", "U", true, false],
+  ]);
+
+  const initial = parsePorcelainV2("# branch.oid (initial)\0# branch.head (detached)\0");
+  assert.equal(initial.headHash, null);
+  assert.equal(initial.branch, null);
+  assert.equal(initial.upstream, null);
+});
+
+test("parseTrackCounts: parses git for-each-ref upstream:track strings without rev-list", () => {
+  assert.deepEqual(parseTrackCounts("ahead 3, behind 2\n"), [3, 2]);
+  assert.deepEqual(parseTrackCounts("ahead 4"), [4, 0]);
+  assert.deepEqual(parseTrackCounts("behind 1"), [0, 1]);
+  assert.deepEqual(parseTrackCounts("gone"), [0, 0]);
+  assert.deepEqual(parseTrackCounts(""), [0, 0]);
+});
+
+test("space-list: check() reuses cached repo root and avoids git rev-list", async () => {
+  const cmds = [];
+  const m = await mount("space-list", {
+    over: {
+      exec: async (cmd, args) => {
+        cmds.push([cmd, ...args]);
+        if (args.includes("--show-toplevel")) return { code: 0, stdout: "/repo/a\n", stderr: "" };
+        if (args.includes("--git-common-dir")) return { code: 0, stdout: "/repo/a/.git\n", stderr: "" };
+        if (args.includes("symbolic-ref")) return { code: 0, stdout: "refs/heads/main\n", stderr: "" };
+        if (args.includes("for-each-ref")) return { code: 0, stdout: "ahead 2\n", stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    },
+  });
+  const key = JSON.stringify([null, "/repo/a"]);
+  assert.equal(await m.view.check(key, m.cx), true);
+  assert.equal(m.view.git[key].branch, "main");
+  assert.equal(m.view.git[key].ahead, 2);
+  cmds.length = 0;
+  // Second check with unchanged state skips rev-parse and reports no change.
+  assert.equal(await m.view.check(key, m.cx), false);
+  assert.equal(cmds.some((c) => c.includes("rev-parse")), false, "cached root skips rev-parse");
+  assert.equal(cmds.some((c) => c.includes("rev-list")), false, "for-each-ref replaces rev-list");
+});
+
+test("usage-meter: collapsed rail skips agents() subscription and analysis", async () => {
+  publishReading(null);
+  const m = await mount("usage-meter", {
+    over: { shared: { "hub.sidebar.hiding": { narrow: true }, "hub.usage": {}, "hub.settings": {} } },
+  });
+  m.render();
+  resetCalls();
+  m.render();
+  assert.equal(calls.agents ?? 0, 0, "collapsed rail should not subscribe to agents()");
+});
+
+test("status-bar: slugOf skips gh repo view when repo has no origin remote", async () => {
+  const cmds = [];
+  const m = await mount("status-bar", {
+    over: {
+      exec: async (cmd, args) => {
+        cmds.push([cmd, ...args]);
+        if (cmd === "git" && args.includes("get-url")) return { code: 2, stdout: "", stderr: "error: No such remote 'origin'\n" };
+        return { code: 1, stdout: "", stderr: "unexpected" };
+      },
+    },
+  });
+  cmds.length = 0;
+  assert.equal(await m.view.slugOf("/tmp/local-only"), null);
+  assert.equal(cmds.some((c) => c[0] === "gh"), false, "must not spawn gh repo view when origin remote is absent");
 });

@@ -5,7 +5,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { agents, panes, spaces, shared, setShared, theme, run, props, openOverlay, closeOverlay, knownAgents, checking } from "herdr";
 import { narrow, openTabOrSpace } from "./lib/workspace.js";
-import { nextReading, resetTelemetry, systemReading, telemetrySnapshot } from "./lib/system-feed.js";
+import { lastTelemetryAgents, nextReading, resetTelemetry, systemReading, telemetrySnapshot } from "./lib/system-feed.js";
 import { analyzeBottlenecks, buildInsightsReviewTask, fmtRamMb, renderInsightsDashboard } from "./insights.js";
 
 const AGENTS = [
@@ -108,6 +108,9 @@ export default class Usage extends View {
     try { saved = JSON.parse(localStorage.getItem("ui") || "{}"); } catch {}
     this.open = saved.open !== false;
     this.insightsOpen = Boolean(saved.insightsOpen);
+    this.closingInsights = false;
+    this.insightsCloseSeq = 0;
+    this.analysisCache = null;
     this.collapsed = saved.collapsed && typeof saved.collapsed === "object" ? saved.collapsed : {};
     if (this.isPicker) return;
     cx.timer.every(60_000, (cx) => cx.notify());
@@ -269,7 +272,40 @@ export default class Usage extends View {
   toggleInsights(cx) {
     this.insightsOpen = !this.insightsOpen;
     this.saveUi();
+    const seq = ++this.insightsCloseSeq;
+    if (!this.insightsOpen) {
+      this.closingInsights = true;
+      cx.timer.after(ANIM_H.duration + 25, (cx2) => {
+        if (this.insightsCloseSeq !== seq) return;
+        this.closingInsights = false;
+        cx2.notify();
+      });
+    } else {
+      this.closingInsights = false;
+    }
     cx.notify();
+  }
+
+  getAnalysis(sys, data, usageCfg, agentsList) {
+    const { history, rollups } = telemetrySnapshot();
+    const minuteBucket = Math.floor(Date.now() / 60_000);
+    const agentSig = Array.isArray(agentsList)
+      ? `${agentsList.length}:${agentsList.map((a) => `${a.address}=${a.status}`).join(",")}`
+      : "";
+    const key = `${rollups?.samples ?? 0}|${rollups?.updatedAt ?? 0}|${history.length}|${minuteBucket}|${agentSig}|${JSON.stringify(data)}|${JSON.stringify(usageCfg)}`;
+    if (this.analysisCache && this.analysisCache.sys === sys && this.analysisCache.key === key) {
+      return this.analysisCache.value;
+    }
+    const value = analyzeBottlenecks({
+      reading: sys,
+      rollups,
+      history,
+      agentsList: agentsList ?? [],
+      usage: data,
+      usageCfg,
+    });
+    this.analysisCache = { sys, key, value };
+    return value;
   }
 
   toggleProvider(key, cx) {
@@ -284,16 +320,8 @@ export default class Usage extends View {
     const data = shared("hub.usage") ?? {};
     const sys = systemReading();
     const usageCfg = shared("hub.settings")?.usage ?? { claude: true, grok: true, antigravity: true };
-    const { history, rollups } = telemetrySnapshot();
-    const analysis = analyzeBottlenecks({
-      reading: sys,
-      rollups,
-      history,
-      agentsList: agents(),
-      usage: data,
-      usageCfg,
-    });
     if (this.isDashboard) {
+      const analysis = this.getAnalysis(sys, data, usageCfg, agents());
       const reviewAgent = this.selectedReviewAgent();
       const overlayId = props()?.overlay ?? null;
       return renderInsightsDashboard({
@@ -302,7 +330,7 @@ export default class Usage extends View {
         scroll: this.scroll,
         handle: this.handle,
         reviewAgent,
-        onReset: (cx2) => { resetTelemetry(); cx2.notify(); },
+        onReset: (cx2) => { resetTelemetry(); this.analysisCache = null; cx2.notify(); },
         onReview: () => this.launchInsightsReview(analysis, sys),
         onReviewMenu: this.reviewAgents.length ? () => this.openInsightsReviewMenu(analysis, sys) : null,
         onClose: overlayId ? () => closeOverlay(overlayId) : null,
@@ -359,9 +387,15 @@ export default class Usage extends View {
         + PAD_B
       : 0;
 
+    // In collapsed rail mode, Insights isn't rendered so skip bottleneck analysis and agents() subscription.
+    const liveAgents = collapsed
+      ? null
+      : (this.insightsOpen || this.closingInsights ? agents() : (lastTelemetryAgents() ?? []));
+    const analysis = collapsed ? null : this.getAnalysis(sys, data, usageCfg, liveAgents);
+
     // Resize the layout slot: expand immediately (so inner drawer glides up inside the slot),
     // and shrink after the collapse animation finishes so the drawer glides smoothly down first.
-    const topFactors = analysis.factors.slice(0, 3);
+    const topFactors = analysis ? analysis.factors.slice(0, 3) : [];
     const insightsBodyH = topFactors.length
       ? 10 + 18 + topFactors.length * 26 + Math.max(0, topFactors.length - 1) * 6 + 22
       : 42;
@@ -509,7 +543,7 @@ export default class Usage extends View {
               .opacity(this.insightsOpen ? 1 : 0)
               .transition("height", ANIM_H)
               .transition("opacity", ANIM_O)
-              .child(
+              .when(this.insightsOpen || this.closingInsights, (body) => body.child(
                 v_flex().w_full().px(14).pb(10).gap(6)
                   .child(div().h(16).text_size(11).font_medium().text_color(t.foreground).truncate().child(analysis.headline))
                   .when(topFactors.length > 0, (el) => el.children(topFactors.map((f) => {
@@ -523,7 +557,7 @@ export default class Usage extends View {
                         .child(div().h(4).rounded(2).bg(col).w(`${Math.max(2, f.score)}%`)));
                   })))
                   .child(div().h(16).w_full().truncate().text_size(10.5).text_color(t.dim).child(insFoot)),
-              ),
+              )),
           ),
       )
       .child(

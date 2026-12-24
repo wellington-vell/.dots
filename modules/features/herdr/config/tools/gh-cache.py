@@ -10,6 +10,7 @@ from both Herdr panels and coding agents.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import fcntl
 import io
@@ -865,18 +866,11 @@ def sync_repo_meta(conn: sqlite3.Connection, owner: str, name: str, cwd: str | N
     return meta_obj
 
 
-def fetch_all_open(
-    conn: sqlite3.Connection,
-    owner: str,
-    name: str,
-    cwd: str | None,
-    max_pages: int = 5,
-) -> tuple[int, int, set[int], set[int]]:
+def _fetch_open_prs(
+    owner: str, name: str, cwd: str | None, max_pages: int = 5
+) -> tuple[int, list[dict[str, Any]]]:
     open_prs: list[dict[str, Any]] = []
-    open_issues: list[dict[str, Any]] = []
     pr_total = 0
-    iss_total = 0
-
     cursor = None
     for _ in range(max_pages):
         parsed = run_graphql(
@@ -890,7 +884,14 @@ def fetch_all_open(
         if not pi.get("hasNextPage") or not pi.get("endCursor"):
             break
         cursor = pi["endCursor"]
+    return pr_total, open_prs
 
+
+def _fetch_open_issues(
+    owner: str, name: str, cwd: str | None, max_pages: int = 5
+) -> tuple[int, list[dict[str, Any]]]:
+    open_issues: list[dict[str, Any]] = []
+    iss_total = 0
     cursor = None
     for _ in range(max_pages):
         parsed = run_graphql(
@@ -904,6 +905,21 @@ def fetch_all_open(
         if not pi.get("hasNextPage") or not pi.get("endCursor"):
             break
         cursor = pi["endCursor"]
+    return iss_total, open_issues
+
+
+def fetch_all_open(
+    conn: sqlite3.Connection,
+    owner: str,
+    name: str,
+    cwd: str | None,
+    max_pages: int = 5,
+) -> tuple[int, int, set[int], set[int]]:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        pr_fut = pool.submit(_fetch_open_prs, owner, name, cwd, max_pages)
+        iss_fut = pool.submit(_fetch_open_issues, owner, name, cwd, max_pages)
+        pr_total, open_prs = pr_fut.result()
+        iss_total, open_issues = iss_fut.result()
 
     with conn:
         upsert_items(conn, open_prs)
@@ -914,18 +930,10 @@ def fetch_all_open(
     return pr_total, iss_total, {p["number"] for p in open_prs}, {i["number"] for i in open_issues}
 
 
-def sync_delta_since(
-    conn: sqlite3.Connection,
-    owner: str,
-    name: str,
-    since_iso: str,
-    cwd: str | None,
-    max_pages: int = 4,
-) -> tuple[int, int]:
-    since_ms = max(0, parse_iso_ms(since_iso) - 15_000)
+def _fetch_delta_prs(
+    owner: str, name: str, since_ms: int, cwd: str | None, max_pages: int = 4
+) -> list[dict[str, Any]]:
     pr_rows: list[dict[str, Any]] = []
-    iss_rows: list[dict[str, Any]] = []
-
     cursor = None
     for _ in range(max_pages):
         parsed = run_graphql(
@@ -943,7 +951,13 @@ def sync_delta_since(
         if stop or not pi.get("hasNextPage") or not pi.get("endCursor"):
             break
         cursor = pi["endCursor"]
+    return pr_rows
 
+
+def _fetch_delta_issues(
+    owner: str, name: str, since_ms: int, cwd: str | None, max_pages: int = 4
+) -> list[dict[str, Any]]:
+    iss_rows: list[dict[str, Any]] = []
     cursor = None
     for _ in range(max_pages):
         parsed = run_graphql(
@@ -961,12 +975,65 @@ def sync_delta_since(
         if stop or not pi.get("hasNextPage") or not pi.get("endCursor"):
             break
         cursor = pi["endCursor"]
+    return iss_rows
+
+
+def sync_delta_since(
+    conn: sqlite3.Connection,
+    owner: str,
+    name: str,
+    since_iso: str,
+    cwd: str | None,
+    max_pages: int = 4,
+) -> tuple[int, int]:
+    since_ms = max(0, parse_iso_ms(since_iso) - 15_000)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        pr_fut = pool.submit(_fetch_delta_prs, owner, name, since_ms, cwd, max_pages)
+        iss_fut = pool.submit(_fetch_delta_issues, owner, name, since_ms, cwd, max_pages)
+        pr_rows = pr_fut.result()
+        iss_rows = iss_fut.result()
 
     with conn:
         upsert_items(conn, pr_rows)
         upsert_items(conn, iss_rows)
 
     return len(pr_rows), len(iss_rows)
+
+
+def _fetch_comments_incremental(
+    owner: str, name: str, since_iso: str, cwd: str | None, max_pages: int = 3
+) -> tuple[list[dict[str, Any]], str]:
+    all_comments: list[dict[str, Any]] = []
+    max_updated = since_iso
+    for page in range(1, max_pages + 1):
+        endpoint = f"repos/{owner}/{name}/issues/comments?per_page=100&sort=updated&direction=asc&page={page}"
+        if since_iso:
+            endpoint += f"&since={since_iso}"
+        raw = run_gh(["api", endpoint], cwd=cwd, timeout=25)
+        batch = json.loads(raw or "[]")
+        if not isinstance(batch, list) or not batch:
+            break
+        for c in batch:
+            issue_url = str(c.get("issue_url") or "")
+            m = re.search(r"/issues/(\d+)$", issue_url)
+            if not m:
+                continue
+            upd = str(c.get("updated_at") or c.get("created_at") or "")
+            if upd > max_updated:
+                max_updated = upd
+            all_comments.append(
+                {
+                    "id": str(c.get("node_id") or c.get("id")),
+                    "item_number": int(m.group(1)),
+                    "author": (c.get("user") or {}).get("login") or "",
+                    "body": c.get("body") or "",
+                    "created_at": c.get("created_at") or "",
+                    "updated_at": upd,
+                }
+            )
+        if len(batch) < 100:
+            break
+    return all_comments, max_updated
 
 
 def sync_comments_incremental(
@@ -977,44 +1044,13 @@ def sync_comments_incremental(
     cwd: str | None,
     max_pages: int = 3,
 ) -> int:
-    total = 0
-    max_updated = since_iso
-    for page in range(1, max_pages + 1):
-        endpoint = f"repos/{owner}/{name}/issues/comments?per_page=100&sort=updated&direction=asc&page={page}"
-        if since_iso:
-            endpoint += f"&since={since_iso}"
-        raw = run_gh(["api", endpoint], cwd=cwd, timeout=25)
-        batch = json.loads(raw or "[]")
-        if not isinstance(batch, list) or not batch:
-            break
-        parsed_comments: list[dict[str, Any]] = []
-        for c in batch:
-            issue_url = str(c.get("issue_url") or "")
-            m = re.search(r"/issues/(\d+)$", issue_url)
-            if not m:
-                continue
-            upd = str(c.get("updated_at") or c.get("created_at") or "")
-            if upd > max_updated:
-                max_updated = upd
-            parsed_comments.append(
-                {
-                    "id": str(c.get("node_id") or c.get("id")),
-                    "item_number": int(m.group(1)),
-                    "author": (c.get("user") or {}).get("login") or "",
-                    "body": c.get("body") or "",
-                    "created_at": c.get("created_at") or "",
-                    "updated_at": upd,
-                }
-            )
-        with conn:
-            upsert_comments(conn, parsed_comments)
-        total += len(parsed_comments)
-        if len(batch) < 100:
-            break
-    if max_updated:
-        with conn:
+    comments, max_updated = _fetch_comments_incremental(owner, name, since_iso, cwd, max_pages)
+    with conn:
+        if comments:
+            upsert_comments(conn, comments)
+        if max_updated:
             set_meta(conn, "last_comments_sync_at", max_updated)
-    return total
+    return len(comments)
 
 
 def reconcile_stale_open(
@@ -1844,20 +1880,51 @@ def cmd_sync(args: argparse.Namespace) -> int:
                     sync_repo_meta(conn, owner, name, cwd=args.cwd)
 
             sync_started_iso = iso_now()
-            pr_total, iss_total, open_pr_nums, open_iss_nums = fetch_all_open(
-                conn, owner, name, cwd=args.cwd
-            )
+            last_c = (get_meta(conn, "last_comments_sync_at") or prev_sync_iso) if prev_sync_iso else ""
+            since_ms = max(0, parse_iso_ms(prev_sync_iso) - 15_000) if prev_sync_iso else 0
+
+            # Run independent GitHub API queries concurrently; keep all SQLite writes on the main thread.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+                open_pr_fut = pool.submit(_fetch_open_prs, owner, name, args.cwd)
+                open_iss_fut = pool.submit(_fetch_open_issues, owner, name, args.cwd)
+                delta_pr_fut = pool.submit(_fetch_delta_prs, owner, name, since_ms, args.cwd) if prev_sync_iso else None
+                delta_iss_fut = pool.submit(_fetch_delta_issues, owner, name, since_ms, args.cwd) if prev_sync_iso else None
+                comments_fut = pool.submit(_fetch_comments_incremental, owner, name, last_c, args.cwd) if prev_sync_iso else None
+
+                pr_total, open_prs = open_pr_fut.result()
+                iss_total, open_issues = open_iss_fut.result()
+                delta_prs = delta_pr_fut.result() if delta_pr_fut else []
+                delta_issues = delta_iss_fut.result() if delta_iss_fut else []
+                comments_res: tuple[list[dict[str, Any]], str] | None = None
+                if comments_fut is not None:
+                    with contextlib.suppress(Exception):
+                        comments_res = comments_fut.result()
+
+            open_pr_nums = {p["number"] for p in open_prs}
+            open_iss_nums = {i["number"] for i in open_issues}
+
+            with conn:
+                upsert_items(conn, open_prs)
+                upsert_items(conn, open_issues)
+                set_meta(conn, "pr_open_total", pr_total)
+                set_meta(conn, "issue_open_total", iss_total)
+                if prev_sync_iso:
+                    if delta_prs:
+                        upsert_items(conn, delta_prs)
+                    if delta_issues:
+                        upsert_items(conn, delta_issues)
+                    if comments_res is not None:
+                        comments, max_updated = comments_res
+                        if comments:
+                            upsert_comments(conn, comments)
+                        if max_updated:
+                            set_meta(conn, "last_comments_sync_at", max_updated)
+                else:
+                    set_meta(conn, "last_comments_sync_at", sync_started_iso)
 
             if prev_sync_iso:
-                sync_delta_since(conn, owner, name, prev_sync_iso, cwd=args.cwd)
                 reconcile_stale_open(conn, "pr", open_pr_nums, pr_total, owner, name, args.cwd)
                 reconcile_stale_open(conn, "issue", open_iss_nums, iss_total, owner, name, args.cwd)
-                last_c = get_meta(conn, "last_comments_sync_at") or prev_sync_iso
-                with contextlib.suppress(Exception):
-                    sync_comments_incremental(conn, owner, name, last_c, cwd=args.cwd)
-            else:
-                with conn:
-                    set_meta(conn, "last_comments_sync_at", sync_started_iso)
 
             with conn:
                 set_meta(conn, "last_sync_at", sync_started_iso)

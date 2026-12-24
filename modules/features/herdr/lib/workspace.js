@@ -1,6 +1,6 @@
 // What several mods ask about the workspace: where the user is, what a shortcut is called,
 // and whether the sidebar is down to its rail.
-import { spaces, panes, terminals, focused, layout, keys, window, home, shared, setShared, run, watchFolder } from "herdr";
+import { spaces, panes, terminals, focused, layout, keys, window, home, shared, setShared, run, exec, watchFolder } from "herdr";
 
 // The last directory seen in each space, for when nothing in it is focused.
 export const spaceCwd = globalThis[Symbol.for("herdr.spaceCwd.v1")] ??= new Map();
@@ -270,8 +270,68 @@ export const cleanAgentTitle = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳
 // the folder watch would see it, and every refresh would start the next one.
 export const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 
+// In-VM cache of git toplevel roots so panel-rail, changes-panel, files-panel, and status-bar
+// don't re-spawn `git rev-parse --show-toplevel` on every poll or folder-watch tick.
+const GIT_ROOT_TTL = 5 * 60_000;
+const gitRootCache = globalThis[Symbol.for("herdr.gitRoots.v1")] ??= new Map();
+const gitRootPending = globalThis[Symbol.for("herdr.gitRootsPending.v1")] ??= new Map();
+
+export function clearGitRoot(cwd, on = null) {
+  if (!cwd) return;
+  gitRootCache.delete(JSON.stringify([on ?? null, cwd]));
+}
+
+export async function resolveGitRoot(cwd, on = null, { force = false, timeout = 8_000 } = {}) {
+  if (!cwd) return null;
+  const cacheKey = JSON.stringify([on ?? null, cwd]);
+  const now = Date.now();
+  if (!force) {
+    const cached = gitRootCache.get(cacheKey);
+    if (cached && now - cached.at < GIT_ROOT_TTL) return cached.root;
+    const inflight = gitRootPending.get(cacheKey);
+    if (inflight) return inflight;
+  } else {
+    gitRootCache.delete(cacheKey);
+  }
+  const p = (async () => {
+    try {
+      const r = await exec("git", ["--no-optional-locks", "rev-parse", "--show-toplevel"], { cwd, on, timeout });
+      if (r?.code === 0) {
+        const root = r.stdout.trim() || null;
+        if (gitRootCache.size > 256) gitRootCache.clear();
+        gitRootCache.set(cacheKey, { root, at: Date.now() });
+        return root;
+      }
+      if (/not a git repository/i.test(r?.stderr ?? "")) {
+        if (gitRootCache.size > 256) gitRootCache.clear();
+        gitRootCache.set(cacheKey, { root: null, at: Date.now() });
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (gitRootPending.get(cacheKey) === p) gitRootPending.delete(cacheKey);
+    }
+  })();
+  gitRootPending.set(cacheKey, p);
+  return p;
+}
+
 // How many files changed in the folder at `key`, for the badge on the Changes button.
+// Handed over in-VM (like system-feed) so count updates only redraw panel-rail, not every mod.
+const changesFeed = globalThis[Symbol.for("herdr.changesFeed.v1")] ??= { value: undefined, waiting: [] };
+
 export function publishChanges(key, root, count) {
-  const prev = shared("hub.changes");
-  if (prev?.key !== key || prev?.count !== count) setShared("hub.changes", { key, root, count });
+  const prev = changesFeed.value;
+  if (prev?.key === key && prev?.root === root && prev?.count === count) return;
+  changesFeed.value = { key, root, count };
+  for (const wake of changesFeed.waiting.splice(0)) wake();
+}
+
+export function changesState() {
+  return changesFeed.value !== undefined ? changesFeed.value : shared("hub.changes");
+}
+
+export function nextChanges() {
+  return new Promise((resolve) => { changesFeed.waiting.push(resolve); });
 }

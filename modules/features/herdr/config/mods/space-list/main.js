@@ -57,10 +57,27 @@ const repoName = (common) => {
 // Changes made outside Herdr (an editor's save, a commit in another app): looked
 // for this often, in repos the list shows, while the window is in front.
 const FALLBACK = 60000;
+const FALLBACK_WATCHED = 120000;
+const WATCH_DEBOUNCE = 1500;
+const MACHINES_IDLE_MS = 60000;
 // Places looked at together (two git runs each). All at once, a few hundred spaces
 // run out of the app's open files (256 when started from the Dock on macOS) or
 // past a machine core's 16 running execs, and those spaces wait for FALLBACK.
 const AT_ONCE = 6;
+
+export function parseTrackCounts(stdout) {
+  const s = String(stdout ?? "");
+  const ahead = Number(/ahead\s+(\d+)/.exec(s)?.[1] ?? 0);
+  const behind = Number(/behind\s+(\d+)/.exec(s)?.[1] ?? 0);
+  return [ahead, behind];
+}
+
+function sameGitInfo(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.name === b.name && a.branch === b.branch && a.ahead === b.ahead
+    && a.behind === b.behind && a.repo === b.repo && a.linked === b.linked;
+}
 
 // Both runs, finished: a place isn't done while one of its runs still holds a slot.
 async function both(a, b) {
@@ -267,6 +284,10 @@ export default class Spaces extends View {
     this._listHeight = 0;
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
+    this.machinesAt = 0;
+    this.machinesLoaded = false;
+    this.lastAgentOrder = null;
+    this.watchTimers = new Map(); // repo -> debounce seq
     this.foldedAgents = new Set();
     try {
       this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
@@ -283,7 +304,11 @@ export default class Spaces extends View {
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
-    cx.timer.every(30000, (cx) => cx.notify());
+    cx.timer.every(30000, (cx) => {
+      if (window()?.visible === false) return;
+      if (narrow() && !this.hoveredStackCard && !this.hoveredStackTrigger) return;
+      if (Object.keys(this.changed).length > 0) cx.notify();
+    });
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, (cx) => this.checkNew(cx));
     if (!checking()) {
@@ -349,21 +374,29 @@ export default class Spaces extends View {
         while (this.iconQueue.size) {
           const batch = [...this.iconQueue].slice(0, 3);
           for (const k of batch) this.iconQueue.delete(k);
+          let anyIconChanged = false;
           await Promise.all(batch.map(async (k) => {
             this.iconScanned[k] = Date.now();
             const [machine, folder] = JSON.parse(k);
             if (!folder) return;
             const scan = await scanProjectIcons(folder, machine);
             const best = scan.list[0] ?? null;
+            const prev = getAutoIcons()[k];
             if (!best) {
-              if (getAutoIcons()[k]?.path) setAutoIcon(k, { path: null, at: Date.now() });
-              else setAutoIcon(k, { path: null, at: Date.now() });
+              if (prev?.path) {
+                setAutoIcon(k, { path: null, at: Date.now() });
+                anyIconChanged = true;
+              }
               return;
             }
             const cached = await materializeIcon(machine, best.abs, best.stamp);
-            setAutoIcon(k, cached ? { path: cached, name: best.name, source: best.abs, at: Date.now() } : { path: null, at: Date.now() });
+            const nextPath = cached || null;
+            if ((prev?.path ?? null) !== nextPath || (nextPath && prev?.source !== best.abs)) {
+              setAutoIcon(k, nextPath ? { path: nextPath, name: best.name, source: best.abs, at: Date.now() } : { path: null, at: Date.now() });
+              anyIconChanged = true;
+            }
           }));
-          cx.notify();
+          if (anyIconChanged) cx.notify();
         }
       } finally {
         this.iconScanning = false;
@@ -384,7 +417,7 @@ export default class Spaces extends View {
   }
 
   markForSpace(w, g, ps, colors, { size = 18, radius = 5, fontSize = 10.5 } = {}, t) {
-    const key = appearanceKey(w.machine, place(w, ps));
+    const key = this.whereOf(w, ps);
     const repoKey = this.repoAppearanceKey(w, g);
     const appearance = getSpaceAppearance(key, repoKey, this.reads?.appearances);
     const auto = this.reads?.autoIcons ?? getAutoIcons();
@@ -408,7 +441,7 @@ export default class Spaces extends View {
   }
 
   pinForSpace(w, ps) {
-    const key = where(w, ps);
+    const key = this.whereOf(w, ps);
     const list = this.pinnedList();
     return list.find((p) => pinKey(p.machine, p.folder) === key)
       ?? list.find((p) => (p.machine ?? null) === (w.machine ?? null) && p.name === w.name)
@@ -468,7 +501,7 @@ export default class Spaces extends View {
   // The other machines with a group in the list, by name, and the pinned spaces of a machine that are not open.
   machineGroups(rows, ps) {
     const pinned = this.pinnedList();
-    const openKeys = new Set(rows.map((r) => where(r.w, ps)));
+    const openKeys = new Set(rows.map((r) => this.whereOf(r.w, ps)));
     const openNames = new Set(rows.map((r) => `${r.w.machine ?? ""}|${r.w.name}`));
     return {
       sleepingFor: (m) => pinned.filter((p) =>
@@ -567,8 +600,11 @@ export default class Spaces extends View {
     }
     if (window().active) {
       for (const k of keys) {
-        const asks = this.git[k] || this.unsure.has(k);
-        if (asks && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
+        const g = this.git[k];
+        const asks = g || this.unsure.has(k);
+        if (!asks || this.folded.has(JSON.parse(k)[0])) continue;
+        const watched = Boolean(g?._repo && !JSON.parse(k)[0] && this.watching.has(g._repo));
+        if (now - (this.checked[k] ?? 0) > (watched ? FALLBACK_WATCHED : FALLBACK)) due.add(k);
       }
     }
     return due;
@@ -580,10 +616,27 @@ export default class Spaces extends View {
     return [key, ...(repo ? [...keys].filter((k) => this.git[k]?.repo === repo) : [])];
   }
 
-  refreshMachines(cx) {
+  refreshMachines(cx, force = false) {
+    const now = Date.now();
+    if (!force && this.machinesLoaded) {
+      if (window()?.visible === false) return;
+      const hasRemote = this.machines.length > 0 || Object.keys(this.reconnecting).length > 0
+        || machines().some((m) => m.name);
+      if (!hasRemote && now - this.machinesAt < MACHINES_IDLE_MS) return;
+    }
+    this.machinesAt = now;
     cx.spawn(async cx => {
-      try { const r = await hc(["machine", "ls", "--json"]); if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary); } catch {}
-      cx.notify();
+      try {
+        const r = await hc(["machine", "ls", "--json"]);
+        if (r.code === 0) {
+          this.machinesLoaded = true;
+          const next = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary);
+          if (JSON.stringify(next) !== JSON.stringify(this.machines)) {
+            this.machines = next;
+            cx.notify();
+          }
+        }
+      } catch {}
     });
   }
 
@@ -629,7 +682,7 @@ export default class Spaces extends View {
         state.busy = false;
       }
       localStorage.setItem("machines.reconnecting", JSON.stringify(this.reconnecting));
-      this.refreshMachines(cx);
+      this.refreshMachines(cx, true);
       cx.notify();
     });
   }
@@ -640,54 +693,92 @@ export default class Spaces extends View {
     if (this.refreshing) return;
     this.refreshing = true;
     cx.spawn(async (cx) => {
+      let anyChanged = false;
       while (this.pending.size) {
         const keys = [...this.pending];
         this.pending.clear();
         let next = 0;
         await Promise.all(Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
-          while (next < keys.length) await this.check(keys[next++], cx);
+          while (next < keys.length) {
+            if (await this.check(keys[next++], cx)) anyChanged = true;
+          }
         }));
       }
       this.refreshing = false;
-      cx.notify();
+      if (anyChanged) cx.notify();
     });
   }
 
   // One place's git: branch, ahead/behind, its repo.
   async check(key, cx) {
     const [on, cwd] = JSON.parse(key);
+    const hadKey = key in this.git;
+    const prev = this.git[key] ?? null;
     this.checked[key] = Date.now();
     this.unsure.delete(key);
     try {
-      // Ref-only reads avoid scanning the worktree or waking its index watch.
-      // Two reads: a folder name may itself contain a newline.
-      const [r, common] = await both(
-        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
-        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
-      );
-      if (r.code !== 0 || common.code !== 0) {
-        // Only git's own "no" is remembered as no repo; anything else is asked again.
-        if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
-          this.unsure.add(key);
-          this.git[key] ??= null;
-        } else this.git[key] = null;
-        return;
+      let top = prev?._top ?? null;
+      let repo = prev?._repo ?? null;
+      let branchRes = null;
+
+      if (top && repo) {
+        branchRes = await exec("git", ["--no-optional-locks", "symbolic-ref", "-q", "HEAD"], { cwd, on });
+        // Exit code 1 means detached HEAD (still a git repo); anything else (e.g. 128) re-verifies repo root.
+        if (branchRes.code !== 0 && branchRes.code !== 1) {
+          top = null;
+          repo = null;
+          branchRes = null;
+        }
       }
-      // The repo's own .git folder names it; a worktree's top differs from it.
-      const top = r.stdout.replace(/\n$/, ""), repo = common.stdout.replace(/\n$/, "");
-      const [branch, counts] = await both(
-        exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
-        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
-      );
+
+      if (!top || !repo) {
+        // Ref-only reads avoid scanning the worktree or waking its index watch.
+        // Two reads: a folder name may itself contain a newline.
+        const [r, common] = await both(
+          exec("git", ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
+          exec("git", ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+        );
+        if (r.code !== 0 || common.code !== 0) {
+          // Only git's own "no" is remembered as no repo; anything else is asked again.
+          if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+            this.unsure.add(key);
+            this.git[key] ??= null;
+          } else this.git[key] = null;
+          return !hadKey || prev !== this.git[key];
+        }
+        // The repo's own .git folder names it; a worktree's top differs from it.
+        top = r.stdout.replace(/\n$/, "");
+        repo = common.stdout.replace(/\n$/, "");
+      }
+
+      if (!branchRes) {
+        branchRes = await exec("git", ["--no-optional-locks", "symbolic-ref", "-q", "HEAD"], { cwd, on });
+      }
+      const fullRef = branchRes.code === 0 ? branchRes.stdout.trim() : "";
+      let ahead = 0, behind = 0;
+      if (fullRef) {
+        const track = await exec("git", ["--no-optional-locks", "for-each-ref", "--format=%(upstream:track,nobracket)", fullRef], { cwd, on });
+        if (track.code === 0) [ahead, behind] = parseTrackCounts(track.stdout);
+      }
       const name = repoName(repo);
-      const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];
-      const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git` };
+      const info = {
+        name,
+        branch: fullRef ? fullRef.replace(/^refs\/heads\//, "") : "(detached)",
+        ahead,
+        behind,
+        repo: JSON.stringify([on, repo]),
+        linked: repo !== `${top}/.git`,
+        _top: top,
+        _repo: repo,
+      };
       this.git[key] = info;
       if (!on) this.watch(repo, cx);
+      return !hadKey || !sameGitInfo(prev, info);
     } catch {
       // Couldn't ask (the machine is away): keep what it showed, look again later.
       this.git[key] ??= null;
       this.unsure.add(key);
+      return !hadKey;
     }
   }
 
@@ -702,9 +793,15 @@ export default class Spaces extends View {
           await current;
           if (this.watching.get(repo) !== current) return;
           const mine = JSON.stringify([null, repo]);
-          const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);
-          if (!keys.length) break;
-          this.refreshGit(keys, cx);
+          const hasKeys = Object.keys(this.git).some((k) => this.git[k]?.repo === mine);
+          if (!hasKeys) break;
+          const seq = (this.watchTimers.get(repo) ?? 0) + 1;
+          this.watchTimers.set(repo, seq);
+          cx.timer.after(WATCH_DEBOUNCE, (cx2) => {
+            if (this.watchTimers.get(repo) !== seq) return;
+            const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);
+            if (keys.length) this.refreshGit(keys, cx2);
+          });
           current = watchFolder(repo);
           this.watching.set(repo, current);
         }
@@ -740,11 +837,28 @@ export default class Spaces extends View {
       && this.ordering.machines.every(name => machines().some(m => m.name === name && m.layout === "ready"));
   }
 
+  whereOf(s, ps) {
+    const cache = this.reads?.whereBySpace;
+    if (cache) {
+      let key = cache.get(s.id);
+      if (key === undefined) cache.set(s.id, key = where(s, ps));
+      return key;
+    }
+    return where(s, ps);
+  }
+
+  publishAgentOrder(order) {
+    const sig = order.join("\0");
+    if (sig === this.lastAgentOrder) return;
+    this.lastAgentOrder = sig;
+    setAgentOrder(order);
+  }
+
   // Spaces in order, each worktree space moved under its main checkout's.
-  ordered(sp = spaces(), ps = panes()) {
-    const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
+  ordered(sp = spaces(), ps = panes(), ms = this.reads?.machines ?? machines()) {
+    const ready = (w) => this.shown.has(w.id) || this.whereOf(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
-    const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));
+    const list = sp.map((w, i) => ({ w, i, g: this.git[this.whereOf(w, ps)] ?? null }));
     const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
     const nested = (r) => r.g?.linked && mains.has(r.g.repo);
     const out = [];
@@ -761,7 +875,7 @@ export default class Spaces extends View {
     // write can lose a sync conflict: allow the echo to settle before retrying.
     const order = sp.map(w => w.id);
     const target = out.map(r => r.w.id);
-    const key = JSON.stringify([order, target, machines()]);
+    const key = JSON.stringify([order, target, ms]);
     if (order.every((id, i) => id === target[i])) {
       this.ordering = null;
     } else if (this.ordering?.key !== key || this.orderingDue(Date.now())) {
@@ -814,7 +928,16 @@ export default class Spaces extends View {
     const children = liveChildren(related);
     const records = liveRecordChildren(related);
     const shownAgent = focused()?.agent ?? null;
-    const nested = new Set(rawAgents.flatMap((a) => subAgentTree(children, records, a.address).filter((s) => s.t.kind !== "record").map((s) => s.t.address)));
+    const subsByAddr = new Map();
+    const subsOf = (addr) => {
+      let s = subsByAddr.get(addr);
+      if (!s) subsByAddr.set(addr, s = subAgentTree(children, records, addr));
+      return s;
+    };
+    const nested = new Set();
+    for (const a of rawAgents) {
+      for (const s of subsOf(a.address)) if (s.t.kind !== "record") nested.add(s.t.address);
+    }
     const topAgents = rawAgents.filter((a) => a.pinned || !nested.has(a.address));
     const orderIdx = new Map(this.pinnedAgentOrder.map((addr, idx) => [addr, idx]));
     const pinnedAgents = topAgents
@@ -846,7 +969,7 @@ export default class Spaces extends View {
       return /^\d+$/.test(raw) ? (a.program?.name || raw) : raw;
     };
 
-    return { listed, children, records, shownAgent, pinnedAgents, bySpace, machineBySpace, labelOf };
+    return { listed, children, records, subsOf, shownAgent, pinnedAgents, bySpace, machineBySpace, labelOf };
   }
 
   clearDragState(cx) {
@@ -1050,7 +1173,7 @@ export default class Spaces extends View {
   }
 
   agentRowsWithSubs(a, indentPx, showSpace, visualIdx, ctx, t, now) {
-    const subs = subAgentTree(ctx.children, ctx.records, a.address);
+    const subs = ctx.subsOf(a.address);
     const open = !this.foldedAgents.has(a.address);
     const label = ctx.labelOf(a);
     const when = this.since(a);
@@ -1292,7 +1415,7 @@ export default class Spaces extends View {
           ? [...spaceAgents, ...worktrees.flatMap((wt) => ctx.bySpace.get(wt.w.id) ?? [])]
           : [];
         const hiddenStatuses = folded
-          ? hiddenAgents.flatMap((a) => [a.status, ...subAgentTree(ctx.children, ctx.records, a.address).map((s) => kidStatus(s.t, ctx.listed))])
+          ? hiddenAgents.flatMap((a) => [a.status, ...ctx.subsOf(a.address).map((s) => kidStatus(s.t, ctx.listed))])
           : [];
         const hasChildren = spaceAgents.length > 0 || worktrees.length > 0;
 
@@ -1318,8 +1441,9 @@ export default class Spaces extends View {
 
     this.activeAt = -1;
     let before = pinnedAgentItems.length;
+    const ms = this.reads?.machines ?? machines();
     const loading = m => {
-      const ml = machines().find(k => k.name === m)?.layout;
+      const ml = ms.find(k => k.name === m)?.layout;
       return ml === "loading" || (!ml && this.machines.some(k => k.name === m && k.state === "connected"))
         || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
@@ -1327,13 +1451,13 @@ export default class Spaces extends View {
 
     if (!remote.length) {
       if (loading(null) && !rows.length) {
-        setAgentOrder(agentOrder);
+        this.publishAgentOrder(agentOrder);
         return [...pinnedAgentItems, loadingRow(null)];
       }
       const { out, activeIdx } = emitSpaces(rows, before);
       this.activeAt = activeIdx;
       const sleeping = sleepingFor(null);
-      setAgentOrder(agentOrder);
+      this.publishAgentOrder(agentOrder);
       return [
         ...pinnedAgentItems,
         ...out,
@@ -1412,7 +1536,7 @@ export default class Spaces extends View {
       return items;
     });
 
-    setAgentOrder(agentOrder);
+    this.publishAgentOrder(agentOrder);
     return [...pinnedAgentItems, ...machineItems];
   }
 
@@ -1606,7 +1730,7 @@ export default class Spaces extends View {
           .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
           .when(!tree, el => el.child(this.markForSpace(w, g, ps, colors, { size: 18, radius: 5, fontSize: 10.5 }, t)))
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t, where(w, ps), w.id) : div().flex_1())
+          .child(g ? this.gitTail(g, tree, w.name, t, this.whereOf(w, ps), w.id) : div().flex_1())
           .when(Boolean(look), (el) => el.child(
             div()
               .id(`space-pr-${w.id}`)
@@ -2253,7 +2377,7 @@ export default class Spaces extends View {
           .child(this.agentStatusBadge(t, a.status, true)),
       );
 
-      for (const s of subAgentTree(ctx.children, ctx.records, a.address)) {
+      for (const s of ctx.subsOf(a.address)) {
         const k = s.t;
         const isRecord = k.kind === "record";
         const st = kidStatus(k, ctx.listed);
@@ -2396,7 +2520,7 @@ export default class Spaces extends View {
           label: ctx.labelOf(a),
           agent: a,
         });
-        for (const s of subAgentTree(ctx.children, ctx.records, a.address)) {
+        for (const s of ctx.subsOf(a.address)) {
           const k = s.t;
           const isRecord = k.kind === "record";
           flat.push({
@@ -2418,8 +2542,9 @@ export default class Spaces extends View {
     const { sleepingFor, remote } = this.machineGroups(rows, ps);
 
     const machineNames = [null, ...remote];
+    const ms = this.reads?.machines ?? machines();
     const loading = (m) => {
-      const ml = machines().find((k) => k.name === m)?.layout;
+      const ml = ms.find((k) => k.name === m)?.layout;
       return ml === "loading" || (!ml && this.machines.some((k) => k.name === m && k.state === "connected"))
         || sp.some((s) => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
@@ -2501,7 +2626,7 @@ export default class Spaces extends View {
       cards.push(this.railCard(t, m ?? "local", head, items, connected));
     }
 
-    setAgentOrder(order);
+    this.publishAgentOrder(order);
 
     const { tipWithKey, sidebarKey } = shortcuts();
     const railBtn = (id, iconName, tip, action) => div()
@@ -2575,7 +2700,13 @@ export default class Spaces extends View {
   render() {
     if (this.overlay) return this.overlay.render();
     // Read once here; handlers and timers, which run later, read afresh.
-    this.reads = { pinned: this.pinnedList(), appearances: loadAppearances(), autoIcons: getAutoIcons() };
+    this.reads = {
+      pinned: this.pinnedList(),
+      appearances: loadAppearances(),
+      autoIcons: getAutoIcons(),
+      machines: machines(),
+      whereBySpace: new Map(),
+    };
     try { return this.draw(); }
     finally { this.reads = null; }
   }
@@ -2594,7 +2725,7 @@ export default class Spaces extends View {
     let changed = Object.keys(kept).length !== saved.length;
     for (const p of sp) {
       if (kept[p.id] || p.name === "~") continue;
-      const key = where(p, ps);
+      const key = this.whereOf(p, ps);
       const savedPinColor = this.pendingColors.get(key) ?? this.pinForSpace(p, ps)?.color;
       if (savedPinColor) {
         kept[p.id] = savedPinColor;

@@ -6,7 +6,7 @@ import { spaces, agents, panes, focused, theme, run, exec, hc, keys, window, sha
 import { USAGE_EVERY, claudeCredsSnapshot, claudeUsage, grokUsage, antigravityUsage, backoff } from "./usage.js";
 import { WINDOW, sample } from "./system.js";
 import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
-import { publishTerminals, rebuildNixos, spaceCwd } from "./lib/workspace.js";
+import { publishTerminals, rebuildNixos, resolveGitRoot, spaceCwd } from "./lib/workspace.js";
 import { hydrateTelemetry, publishReading, recordTelemetry, serializeTelemetry } from "./lib/system-feed.js";
 import { publish } from "./lib/published.js";
 import { ghCacheSnapshot, ghCacheSync, ghCacheBackfill, ghCacheUpsert } from "./lib/gh-cache.js";
@@ -15,6 +15,26 @@ import { runSmoothTerminalJump } from "./lib/terminal-jump.js";
 
 const REVIEWS_EVERY = 5 * 60_000;
 const GH_PAGE_SIZE = 30;
+const SYSTEM_ACTIVE_MS = 10_000;
+const SYSTEM_INACTIVE_MS = 30_000;
+
+function stableRepoSnapshot(entry) {
+  if (!entry) return null;
+  const { syncedAt: _s, ...rest } = entry;
+  return rest;
+}
+
+function reposContentSame(prevRepos, nextRepos) {
+  const prevKeys = Object.keys(prevRepos ?? {}).sort();
+  const nextKeys = Object.keys(nextRepos ?? {}).sort();
+  if (prevKeys.length !== nextKeys.length) return false;
+  for (let i = 0; i < prevKeys.length; i++) {
+    const k = prevKeys[i];
+    if (k !== nextKeys[i]) return false;
+    if (!same(stableRepoSnapshot(prevRepos[k]), stableRepoSnapshot(nextRepos[k]))) return false;
+  }
+  return true;
+}
 
 function parseGithubSlug(remoteUrl) {
   const m = String(remoteUrl || "").trim().match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?\/?$/i);
@@ -65,6 +85,7 @@ export default class CcStatus extends View {
     this.settings = withDefaults({});
     this.settingsPath = `${appHome()}/hub.json`;
     this.telemetrySavedAt = 0;
+    this.lastSystemAt = 0;
     try {
       const saved = JSON.parse(localStorage.getItem("telemetry.v1") || "null");
       if (saved) hydrateTelemetry(saved);
@@ -77,7 +98,7 @@ export default class CcStatus extends View {
     });
     cx.timer.every(60_000, (cx) => this.tick(cx));
     cx.timer.every(10_000, (cx) => this.checkClaudeCreds(cx));
-    cx.timer.every((WINDOW + 1) * 1000, (cx) => this.readSystem(cx));
+    cx.timer.every(SYSTEM_ACTIVE_MS, (cx) => this.readSystem(cx));
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -253,6 +274,7 @@ export default class CcStatus extends View {
     if (!toRun.length) return;
 
     cx.spawn(async (cx) => {
+      await cx.sleep(0);
       const results = await Promise.all(toRun.map(async ([key, fetchFn, p]) => {
         try {
           const windows = await fetchFn();
@@ -284,7 +306,10 @@ export default class CcStatus extends View {
         if (res.isError) {
           out[key] = { ...(latest[key] ?? {}), error: res.error, errorTip: res.errorTip, errorSoft: res.errorSoft };
         } else {
-          out[key] = res;
+          const prevEntry = latest[key];
+          const unchanged = prevEntry && !prevEntry.error && !prevEntry.errorTip && !prevEntry.errorSoft
+            && same(prevEntry.windows, res.windows);
+          out[key] = unchanged ? prevEntry : res;
         }
       }
       if (!same(out, latest)) setShared("hub.usage", out);
@@ -293,22 +318,27 @@ export default class CcStatus extends View {
   }
 
   readSystem(cx) {
-    if (this.sampling || checking() || window()?.visible === false) return;
+    const win = window();
+    if (this.sampling || checking() || win?.visible === false) return;
+    const now = Date.now();
+    if (win?.active === false && this.lastSystemAt && now - this.lastSystemAt < SYSTEM_INACTIVE_MS) return;
     this.sampling = true;
+    this.lastSystemAt = now;
     cx.spawn(async () => {
       const next = await sample().catch(() => null);
       this.sampling = false;
       const published = next ? { ...next, window: WINDOW } : null;
+      const readingChanged = !same(published, this.system ?? null);
+      if (readingChanged) {
+        this.system = published;
+        publishReading(published, { notify: !published });
+      }
       if (published) {
         recordTelemetry(published, agents());
         if (Date.now() - this.telemetrySavedAt >= 60_000) {
           this.telemetrySavedAt = Date.now();
           try { localStorage.setItem("telemetry.v1", JSON.stringify(serializeTelemetry())); } catch {}
         }
-      }
-      if (!same(published, this.system ?? null)) {
-        this.system = published;
-        publishReading(published);
       }
     });
   }
@@ -336,14 +366,16 @@ export default class CcStatus extends View {
   }
 
   // Linear's issues are kept in a local cache; what that has is shown while Linear is asked for the rest.
-  linear(cx, _forced = false) {
+  linear(cx, forced = false) {
     if (this.linearBusy) return;
     this.linearBusy = true;
     this.linearStarted = Date.now();
     cx.spawn(async (cx) => {
+      await cx.sleep(0);
       let last = shared("hub.linear") ?? {};
       const read = (res) => ({ teams: res.teams, issues: res.issues, at: res.syncedAt, notConnected: false, error: null });
-      publish("hub.linear", { ...last, running: true, error: null });
+      const announceRunning = forced || !last.at || !Array.isArray(last.teams);
+      if (announceRunning) publish("hub.linear", { ...last, running: true, error: null });
       try {
         if (!last.at) {
           const cached = await linearCacheSnapshot();
@@ -356,7 +388,10 @@ export default class CcStatus extends View {
         }
         if (!res.ok) throw new Error(res.error);
         if (res.notInitialized) throw new Error("another sync is under way");
-        publish("hub.linear", { ...read(res), running: false });
+        const fresh = read(res);
+        const unchanged = !announceRunning && !last.error && !last.notConnected
+          && same(last.teams, fresh.teams) && same(last.issues, fresh.issues);
+        if (!unchanged) publish("hub.linear", { ...fresh, running: false });
       } catch (e) {
         publish("hub.linear", { ...last, running: false, error: String(e?.message ?? e).slice(0, 160), failedAt: Date.now() });
       } finally {
@@ -378,6 +413,7 @@ export default class CcStatus extends View {
     if (waiting) return;
     this.edited.set(key, batch);
     cx.spawn(async () => {
+      await cx.sleep(0);
       try {
         while (batch.numbers.size) {
           const nums = [...batch.numbers];
@@ -461,8 +497,7 @@ export default class CcStatus extends View {
   async repoOf(cwd) {
     if (!cwd) return null;
     if (!(cwd in this.roots)) {
-      const r = await exec("git", ["--no-optional-locks", "rev-parse", "--show-toplevel"], { cwd, timeout: 8_000 }).catch(() => null);
-      this.roots[cwd] = r?.code === 0 ? r.stdout.trim() : null;
+      this.roots[cwd] = await resolveGitRoot(cwd, null, { timeout: 8_000 });
     }
     return this.roots[cwd];
   }
@@ -471,7 +506,9 @@ export default class CcStatus extends View {
     if (!(repo in this.slugs)) {
       const r = await exec("git", ["--no-optional-locks", "remote", "get-url", "origin"], { cwd: repo, timeout: 8_000 }).catch(() => null);
       let slug = r?.code === 0 ? parseGithubSlug(r.stdout) : null;
-      if (!slug) {
+      if (!slug && r?.code === 0 && r.stdout.trim()) {
+        // Only fall back to `gh repo view` when an origin remote exists (e.g. GHE or SSH alias),
+        // skipping pure local repos that have no origin remote at all.
         const rv = await exec("gh", ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], { cwd: repo, timeout: 15_000 }).catch(() => null);
         if (rv?.code === 0 && rv.stdout.trim()) slug = rv.stdout.trim();
       }
@@ -609,8 +646,10 @@ export default class CcStatus extends View {
     const gen = ++this.ghGen;
     const started = this.lastRun = Date.now();
     cx.spawn(async (cx) => {
+      await cx.sleep(0);
       const prev = shared("hub.github") ?? {};
-      publish("hub.github", { ...prev, running: true });
+      const announceRunning = Boolean(forceReviews) || !prev.at || Object.keys(prev.repos ?? {}).length === 0;
+      if (announceRunning) publish("hub.github", { ...prev, running: true });
       try {
         const { spaceRepos, targets } = await this.repoTargets();
         if (gen !== this.ghGen) return;
@@ -781,9 +820,17 @@ export default class CcStatus extends View {
           this.reviewsLoaded = true;
           this.reviewsAt = Date.now();
         }
-        const nextAt = Math.max(Date.now(), (shared("hub.github")?.at ?? 0) + 1);
-        const next = { repos, spaceRepos, prs: this.dedupedPrs(repos), reviews, at: nextAt, running: false, error: reviewsError };
-        publish("hub.github", next);
+        const curGh = shared("hub.github") ?? prev;
+        const dataUnchanged = !curGh.running
+          && (curGh.error ?? null) === (reviewsError ?? null)
+          && same(curGh.spaceRepos ?? {}, spaceRepos)
+          && same(curGh.reviews ?? [], reviews)
+          && reposContentSame(curGh.repos, repos);
+        if (!dataUnchanged) {
+          const nextAt = Math.max(Date.now(), (curGh.at ?? 0) + 1);
+          const next = { repos, spaceRepos, prs: this.dedupedPrs(repos), reviews, at: nextAt, running: false, error: reviewsError };
+          publish("hub.github", next);
+        }
         // An edit may have reached the cache after this sync read it.
         for (const [slug, at] of this.wrote) if (at >= started) await this.redrawRepo(slug);
         this.wrote.clear();
@@ -818,6 +865,7 @@ export default class CcStatus extends View {
       if (address in kept || this.reading.has(address)) continue;
       this.reading.add(address);
       cx.spawn(async () => {
+        await cx.sleep(0);
         const r = await hc(["read", address, "--lines", "0"]).catch(() => null);
         this.reading.delete(address);
         if (r?.code === 0) setShared("hub.snippets", { ...(shared("hub.snippets") ?? {}), [address]: snippet(r.stdout) });

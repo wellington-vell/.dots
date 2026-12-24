@@ -9,7 +9,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex } from "gpui-base";
 import { agents, appHome, exec, checking, home, readTextFile, run, theme, shared } from "herdr";
 import { published } from "./lib/published.js";
-import { GIT_READ, location, publishChanges, shortcuts, layoutNow, refreshDue, watchRoot } from "./lib/workspace.js";
+import { GIT_READ, changesState, location, nextChanges, publishChanges, resolveGitRoot, shortcuts, layoutNow, refreshDue, watchRoot } from "./lib/workspace.js";
 
 const PANELS = [
   { id: "inbox", label: "Inbox", action: "tab-bar.inbox", icon: "mods/panel-rail/inbox.svg" },
@@ -87,12 +87,19 @@ export default class Rail extends View {
     this.extra = [];
     this.context = null;
     this.loading = false;
+    this.refreshQueued = false;
     this.windowActive = true;
     if (checking()) return;
-    this.refreshChanges(cx);
+    this.scheduleRefresh(cx, true);
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
     this.refreshExtra(cx);
     cx.timer.every(5000, (cx) => this.refreshExtra(cx));
+    cx.spawn(async (cx) => {
+      for (;;) {
+        await nextChanges();
+        cx.notify();
+      }
+    });
   }
 
   refreshExtra(cx) {
@@ -108,24 +115,44 @@ export default class Rail extends View {
     return this.context === context && locKey() === context.key;
   }
 
+  scheduleRefresh(cx, force = false) {
+    if (this.refreshQueued && !force) return;
+    this.refreshQueued = true;
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      this.refreshQueued = false;
+      if (force) this.refreshChanges(cx);
+      else this.refreshIfDue(cx);
+    });
+  }
+
   refreshIfDue(cx) {
     if (refreshDue(this)) this.refreshChanges(cx);
   }
 
   refreshChanges(cx) {
     const { cwd, on } = location(), next = locKey();
+    const prevWatch = next !== this.context?.key ? this.context?.watch : null;
     if (next !== this.context?.key) {
-      this.context?.watch?.pending?.cancel();
       this.context = { key: next, on, dirtyAt: 0 };
       this.loading = false;
     }
     const context = this.context;
     const now = Date.now();
     if (!cwd) {
+      prevWatch?.pending?.cancel();
       context.catchUp = false;
       context.dirtyAt = 0;
       context.pollAt = now + 10000;
       publishChanges(context.key, null, 0);
+      return;
+    }
+    const { panels, panelOpen, panel } = layoutNow();
+    if (panelOpen && panel === "changes" && panels.includes("changes")) {
+      prevWatch?.pending?.cancel();
+      context.catchUp = false;
+      context.dirtyAt = 0;
+      context.pollAt = context.watchAt = now + 10000;
       return;
     }
     if (this.loading) return;
@@ -135,28 +162,29 @@ export default class Rail extends View {
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
-        const started = Date.now();
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+        await cx.sleep(0);
+        prevWatch?.pending?.cancel();
         if (!this.current(context)) return;
-        if (top.code !== 0) {
+        const started = Date.now();
+        const root = await resolveGitRoot(cwd, on);
+        if (!this.current(context)) return;
+        if (!root) {
           publishChanges(context.key, null, 0);
           return;
         }
-        const root = top.stdout.trim();
         watchRoot(this, root, context, cx);
         const statusRes = await exec("git", [...GIT_READ, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd: root, on });
         if (!this.current(context)) return;
         const finished = Date.now(), duration = finished - started;
         const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
-        context.watchAt = finished + delay;
-        context.pollAt = finished + Math.max(10000, delay);
+        context.watchAt = finished + Math.max(1500, delay);
+        context.pollAt = finished + Math.max(context.watch ? 30000 : 10000, delay);
         if (context.dirtyAt <= started) context.dirtyAt = 0;
         if (statusRes.code !== 0) return;
         publishChanges(context.key, root, countPorcelain(statusRes.stdout));
       } catch {
       } finally {
         if (this.context === context) this.loading = false;
-        cx.notify();
       }
     });
   }
@@ -165,8 +193,8 @@ export default class Rail extends View {
     const loc = location();
     const here = JSON.stringify({ cwd: loc.cwd, on: loc.on });
     if (!checking()) {
-      if (here !== this.context?.key) this.refreshChanges(cx);
-      else this.refreshIfDue(cx);
+      if (here !== this.context?.key) this.scheduleRefresh(cx, true);
+      else if (refreshDue(this)) this.scheduleRefresh(cx, false);
     }
     const t = theme();
     const { panelOpen, panel } = layoutNow();
@@ -175,7 +203,7 @@ export default class Rail extends View {
     const count = inboxCount(gh);
     const ghCount = githubCounts(gh, loc);
     const linearCount = (lin?.issues ?? []).length;
-    const ch = shared("hub.changes");
+    const ch = changesState();
     const changesCount = ch?.key === here ? (ch.count ?? 0) : 0;
     const st = shared("hub.settings") ?? {};
     const { keyFor } = shortcuts();

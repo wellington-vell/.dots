@@ -292,6 +292,7 @@ const feed = globalThis[Symbol.for("herdr.systemFeed.v1")] ??= {
   history: [],
   rollups: emptyRollups(),
   hydrated: false,
+  lastAgents: null,
 };
 if (!Array.isArray(feed.history)) feed.history = [];
 if (!feed.rollups || feed.rollups.v !== 1) feed.rollups = emptyRollups();
@@ -301,16 +302,17 @@ function wakeAll() {
 }
 
 // null: this computer gives no readings.
-export function publishReading(reading) {
+export function publishReading(reading, { notify = true } = {}) {
   feed.reading = reading;
   if (!reading || Date.now() - feed.savedAt >= SAVE_EVERY) {
     feed.savedAt = Date.now();
     setShared(KEY, reading);
   }
-  wakeAll();
+  if (notify) wakeAll();
 }
 
 export const systemReading = () => (feed.reading === undefined ? shared(KEY) : feed.reading);
+export const lastTelemetryAgents = () => feed.lastAgents;
 export const nextReading = () => new Promise((resolve) => { feed.waiting.push(resolve); });
 
 export function summarizeAgents(agentList) {
@@ -340,8 +342,9 @@ export function summarizeAgents(agentList) {
 const bucketOf = (n) => (n <= 0 ? "0" : n === 1 ? "1" : n === 2 ? "2" : "3+");
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
-export function recordTelemetry(reading, agentList, now = Date.now()) {
+export function recordTelemetry(reading, agentList, now = Date.now(), { notify = true } = {}) {
   if (!reading || typeof reading !== "object") return null;
+  feed.lastAgents = Array.isArray(agentList) ? agentList : [];
   const ag = summarizeAgents(agentList);
   const cpu = num(reading.cpu);
   const ram = num(reading.ram);
@@ -568,7 +571,7 @@ export function recordTelemetry(reading, agentList, now = Date.now()) {
     }
   }
 
-  wakeAll();
+  if (notify) wakeAll();
   return sample;
 }
 

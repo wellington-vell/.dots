@@ -6,7 +6,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { exec, readTextFile, theme, settings, window, props, home } from "herdr";
 import { isLightTheme, folderIcon, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
-import { location, refreshDue, watchRoot } from "./lib/workspace.js";
+import { location, refreshDue, resolveGitRoot, watchRoot } from "./lib/workspace.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -257,7 +257,7 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
         } finally {
           const finished = Date.now(), duration = finished - next.started;
           const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
-          next.watchAt = finished + delay;
+          next.watchAt = finished + Math.max(1500, delay);
           next.pollAt = finished + Math.max(10000, delay);
           if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
         }
@@ -308,9 +308,23 @@ export default class Files extends View {
     this.nestedToggled = new Map(); // path -> boolean (explicit user expand/collapse override)
     this.pending = new Set();
     this.marks = {};
+    this.marksSig = "";
+    this.nestedCache = new Map(); // prefix -> { raw, sig, entries }
     this.nesting = { enabled: false, expand: true, rules: [], sig: "" };
+    this.refreshQueued = false;
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
+  }
+
+  scheduleRefresh(cx, force = false) {
+    if (this.refreshQueued && !force) return;
+    this.refreshQueued = true;
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      this.refreshQueued = false;
+      if (force) this.refresh(cx);
+      else this.refreshIfDue(cx);
+    });
   }
 
   refreshIfDue(cx) {
@@ -324,29 +338,38 @@ export default class Files extends View {
   async loadFolder(path, context) {
     const { on, cwd: root } = context;
     const entries = await directory(path ? under(root, path) : root, on);
-    if (!this.current(context) || (path && !this.folders.has(path))) return;
+    if (!this.current(context) || (path && !this.folders.has(path))) return false;
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
-    this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
+    const next = entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
+    const prev = this.entries.get(path);
+    if (prev && prev.length === next.length && prev.every((e, i) => e.name === next[i].name && e.dir === next[i].dir)) {
+      return false;
+    }
+    this.entries.set(path, next);
+    this.nestedCache.delete(path);
+    return true;
   }
 
   refresh(cx, force = false) {
     const { cwd, on } = location(), next = key();
     const visiting = next !== this.context?.key;
+    const prevWatch = visiting ? this.context?.watch : null;
     if (visiting) {
       if (this.context) {
         this.saved.set(this.context.key, { folders: this.folders, nestedToggled: this.nestedToggled });
-        this.context.watch?.pending?.cancel();
       }
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on, dirtyAt: 0 };
       this.root = cwd;
       this.on = on;
       this.entries = new Map();
+      this.nestedCache = new Map();
       this.folders = new Set(saved?.folders);
       this.nestedToggled = new Map(saved?.nestedToggled);
       this.pending = new Set();
       this.marks = {};
+      this.marksSig = "";
       this.nesting = { enabled: false, expand: true, rules: [], sig: "" };
       this.error = null;
       this.limited = false;
@@ -356,6 +379,7 @@ export default class Files extends View {
     const context = this.context;
     const now = Date.now();
     if (!cwd) {
+      prevWatch?.pending?.cancel();
       context.catchUp = false;
       context.dirtyAt = 0;
       context.pollAt = now + 10000;
@@ -384,60 +408,84 @@ export default class Files extends View {
       cx.notify();
     }
     cx.spawn(async cx => {
+      let changed = visiting || force;
       try {
+        await cx.sleep(0);
+        prevWatch?.pending?.cancel();
+        if (!this.current(context)) return;
         watchRoot(this, cwd, context, cx);
         const dirtyAtListing = context.dirtyAt;
-        const topPromise = exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+        const topPromise = resolveGitRoot(cwd, on, { force });
+        let listingChanged = false;
         for (const path of ["", ...this.folders]) {
           if (!this.current(context)) return;
           if (!path) {
-            await this.loadFolder(path, context);
+            if (await this.loadFolder(path, context)) listingChanged = true;
           } else {
             try {
-              await this.loadFolder(path, context);
+              if (await this.loadFolder(path, context)) listingChanged = true;
             } catch {
               this.folders.delete(path);
               this.entries.delete(path);
+              this.nestedCache.delete(path);
+              listingChanged = true;
             }
           }
         }
-        const top = await topPromise;
+        const repoRoot = await topPromise;
         if (!this.current(context)) return;
-        const repoRoot = top?.code === 0 ? top.stdout.trim() : null;
         const nextNesting = await loadNestingConfig(cwd, repoRoot, on);
         if (!this.current(context)) return;
         if (nextNesting.sig !== this.nesting.sig) {
           this.nesting = nextNesting;
+          this.nestedCache.clear();
+          listingChanged = true;
         }
-        cx.notify();
+        if (listingChanged) {
+          changed = true;
+          cx.notify();
+        }
         const marks = {};
         let covered = dirtyAtListing;
+        let nextMarksSig = "";
         if (repoRoot) {
           const scan = await repoStatus(repoRoot, on, request, cx, () => this.context === context);
           if (!scan || !this.current(context)) return;
           const { status, started, pollAt, watchAt } = scan;
           context.lastStatus = started;
-          context.pollAt = pollAt;
+          context.pollAt = context.watch ? Math.max(pollAt, started + 30000) : pollAt;
           context.watchAt = watchAt;
           covered = Math.min(dirtyAtListing, started);
           if (request.urgent && request.after > started) context.catchUp = true;
+          nextMarksSig = status?.code === 0 ? `${repoRoot}\0${status.stdout}` : "";
           if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
             const xy = entry.slice(0, 2);
             marks[under(repoRoot, entry.slice(3))] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
           }
         } else {
-          context.watchAt = Date.now();
+          context.watchAt = Date.now() + 1500;
+          if (context.watch) context.pollAt = Date.now() + 30000;
         }
         if (!this.current(context)) return;
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
-        this.marks = marks; this.error = null;
-      } catch (e) { if (this.current(context)) this.error = String(e); }
-      finally {
+        if (nextMarksSig !== this.marksSig || this.error) {
+          this.marksSig = nextMarksSig;
+          this.marks = marks;
+          this.error = null;
+          changed = true;
+        }
+      } catch (e) {
+        if (this.current(context)) {
+          this.error = String(e);
+          changed = true;
+        }
+      } finally {
+        const wasRefreshing = this.refreshing;
         if (this.context === context) {
           this.loading = false;
           this.refreshing = false;
         }
-        cx.notify();
+        if (changed || wasRefreshing) cx.notify();
       }
     });
   }
@@ -447,6 +495,7 @@ export default class Files extends View {
       for (const folder of [...this.folders]) if (folder === path || folder.startsWith(path + "/")) {
         this.folders.delete(folder);
         this.entries.delete(folder);
+        this.nestedCache.delete(folder);
       }
     } else {
       this.folders.add(path);
@@ -465,8 +514,13 @@ export default class Files extends View {
 
   entriesFor(prefix) {
     const raw = this.entries.get(prefix) ?? [];
+    const sig = this.nesting?.sig ?? "";
+    const cached = this.nestedCache.get(prefix);
+    if (cached && cached.raw === raw && cached.sig === sig) return cached.entries;
     const dirName = prefix ? prefix.split("/").pop() : (this.root?.split(/[\\/]/).pop() ?? "");
-    return nestEntries(raw, dirName, this.nesting);
+    const entries = nestEntries(raw, dirName, this.nesting);
+    this.nestedCache.set(prefix, { raw, sig, entries });
+    return entries;
   }
 
   openNestedPaths() {
@@ -495,6 +549,7 @@ export default class Files extends View {
     for (const folder of [...this.folders]) {
       this.folders.delete(folder);
       this.entries.delete(folder);
+      this.nestedCache.delete(folder);
     }
     cx.notify();
   }
@@ -575,8 +630,8 @@ export default class Files extends View {
   }
 
   render(cx) {
-    if (key() !== this.context?.key) this.refresh(cx);
-    else this.refreshIfDue(cx);
+    if (key() !== this.context?.key) this.scheduleRefresh(cx, true);
+    else if (refreshDue(this)) this.scheduleRefresh(cx, false);
     const t = theme();
     const light = isLightTheme(t);
     const bare = props()?.bare === true;

@@ -3,13 +3,15 @@
 import { exec } from "herdr";
 import { summarizeDevTools } from "./lib/system-feed.js";
 
-// Seconds each CPU reading averages over; the status bar samples a little less often than this.
-export const WINDOW = 4;
-// Disk changes slowly; avoid spawning df on every 5s sample.
+// Seconds each CPU reading averages over; the status bar samples less often than this.
+export const WINDOW = 2;
+// Disk changes slowly; avoid spawning df on every sample.
 const DISK_EVERY = 60_000;
 let diskCache = { at: 0, disk: null, usedGb: 0, totalGb: 0 };
-// Cache GPU probe misses so hosts without nvidia-smi/sysfs don't shell out every 5s.
+// Cache GPU telemetry (nvidia-smi is heavy) and probe misses so we don't shell out on every sample.
+const GPU_EVERY = 15_000;
 const GPU_RETRY_MISS = 60_000;
+let gpuCache = { at: 0, value: null };
 let gpuMissAt = 0;
 
 async function readDisk() {
@@ -47,7 +49,9 @@ exit 1
 `;
 
 async function readGpu() {
-  if (gpuMissAt && Date.now() - gpuMissAt < GPU_RETRY_MISS) return null;
+  const now = Date.now();
+  if (gpuCache.value && now - gpuCache.at < GPU_EVERY) return gpuCache.value;
+  if (gpuMissAt && now - gpuMissAt < GPU_RETRY_MISS) return null;
   const nv = await exec(
     "nvidia-smi",
     ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
@@ -62,7 +66,7 @@ async function readGpu() {
       const totalMb = Number(parts[3]) || 0;
       const temp = Number(parts[4]);
       gpuMissAt = 0;
-      return {
+      const val = {
         gpu: Math.max(0, Math.min(100, Math.round(util))),
         gpuName: parts[0] || "GPU",
         gpuTemp: Number.isFinite(temp) && temp > 0 ? Math.round(temp) : null,
@@ -70,6 +74,8 @@ async function readGpu() {
         vramTotalGb: totalMb > 0 ? totalMb / 1024 : null,
         vramPct: totalMb > 0 ? Math.max(0, Math.min(100, Math.round((usedMb / totalMb) * 100))) : null,
       };
+      gpuCache = { at: Date.now(), value: val };
+      return val;
     }
   }
   const sysfs = await exec("sh", ["-c", GPU_SYSFS_SCRIPT], { timeout: 2_000 }).catch(() => null);
@@ -81,7 +87,7 @@ async function readGpu() {
       const vTot = Number(vTotRaw) || 0;
       const gTempMilli = Number(gTempRaw) || 0;
       gpuMissAt = 0;
-      return {
+      const val = {
         gpu: Math.max(0, Math.min(100, Math.round(util))),
         gpuName: "GPU",
         gpuTemp: gTempMilli > 0 ? Math.round(gTempMilli / 1000) : null,
@@ -89,9 +95,12 @@ async function readGpu() {
         vramTotalGb: vTot > 0 ? vTot / (1024 ** 3) : null,
         vramPct: vTot > 0 ? Math.max(0, Math.min(100, Math.round((vUsed / vTot) * 100))) : null,
       };
+      gpuCache = { at: Date.now(), value: val };
+      return val;
     }
   }
   gpuMissAt = Date.now();
+  gpuCache = { at: 0, value: null };
   return null;
 }
 

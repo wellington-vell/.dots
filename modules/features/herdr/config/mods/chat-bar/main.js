@@ -420,6 +420,8 @@ export default class ChatBar extends View {
     const id = ++this.reads;
     this.screens[address] = { loading: id, status, summary: "", lines: [], options: [] };
     cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      if (this.screens[address]?.loading !== id) return;
       let next;
       try {
         const r = await hc(["read", address, "--json"]);

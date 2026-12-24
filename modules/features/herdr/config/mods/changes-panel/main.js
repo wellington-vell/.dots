@@ -11,40 +11,64 @@ const ANIM_O = { duration: 150, easing: "ease-out" };
 
 import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
-import { GIT_READ, location, publishChanges, refreshDue, watchRoot } from "./lib/workspace.js";
+import { GIT_READ, location, publishChanges, refreshDue, resolveGitRoot, watchRoot } from "./lib/workspace.js";
 
 const repoScans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
 
 const key = () => { const { cwd, on } = location(); return JSON.stringify({ cwd, on }); };
 
-function parsePorcelain(stdout) {
+export function parsePorcelainV2(stdout) {
   const tokens = stdout.split("\0");
   const staged = [], unstaged = [];
+  let headHash = null, branch = null, upstream = null;
+  const fieldAfter = (line, spaces) => {
+    let pos = 0;
+    for (let s = 0; s < spaces; s++) {
+      pos = line.indexOf(" ", pos);
+      if (pos < 0) return "";
+      pos++;
+    }
+    return line.slice(pos);
+  };
   for (let i = 0; i < tokens.length; i++) {
     const entry = tokens[i];
-    if (!entry || entry.length < 4) continue;
-    const x = entry[0], y = entry[1], path = entry.slice(3);
-    let from = null;
-    if (x === "R" || x === "C" || y === "R" || y === "C") {
-      from = tokens[++i] ?? null;
-    }
-    if (x === "?" && y === "?") {
-      unstaged.push({ path, status: "U", fresh: true, staged: false });
+    if (!entry) continue;
+    if (entry.startsWith("# ")) {
+      if (entry.startsWith("# branch.oid ")) {
+        const oid = entry.slice(13).trim();
+        headHash = oid && oid !== "(initial)" ? oid : null;
+      } else if (entry.startsWith("# branch.head ")) {
+        const h = entry.slice(14).trim();
+        branch = h && h !== "(detached)" ? h : null;
+      } else if (entry.startsWith("# branch.upstream ")) {
+        upstream = entry.slice(18).trim() || null;
+      }
       continue;
     }
-    if (x === "U" || y === "U" || (x === "A" && y === "A") || (x === "D" && y === "D")) {
-      unstaged.push({ path, status: "!", conflict: true, staged: false });
-      continue;
-    }
-    if (x !== " ") {
-      staged.push({ path, from, status: x, fresh: false, staged: true });
-    }
-    if (y !== " ") {
-      unstaged.push({ path, from, status: y, fresh: y === "A", staged: false });
+    const kind = entry[0];
+    if (kind === "?") {
+      const path = entry.slice(2);
+      if (path) unstaged.push({ path, status: "U", fresh: true, staged: false });
+    } else if (kind === "u") {
+      const path = fieldAfter(entry, 10);
+      if (path) unstaged.push({ path, status: "!", conflict: true, staged: false });
+    } else if (kind === "1") {
+      const x = entry[2], y = entry[3];
+      const path = fieldAfter(entry, 8);
+      if (!path) continue;
+      if (x && x !== ".") staged.push({ path, from: null, status: x, fresh: false, staged: true });
+      if (y && y !== ".") unstaged.push({ path, from: null, status: y, fresh: y === "A", staged: false });
+    } else if (kind === "2") {
+      const x = entry[2], y = entry[3];
+      const path = fieldAfter(entry, 9);
+      const from = tokens[++i] ?? null;
+      if (!path) continue;
+      if (x && x !== ".") staged.push({ path, from, status: x, fresh: false, staged: true });
+      if (y && y !== ".") unstaged.push({ path, from, status: y, fresh: y === "A", staged: false });
     }
   }
   const byName = (a, b) => a.path.localeCompare(b.path);
-  return { staged: staged.sort(byName), unstaged: unstaged.sort(byName) };
+  return { staged: staged.sort(byName), unstaged: unstaged.sort(byName), headHash, branch, upstream };
 }
 
 const STATUS_NAME = { M: "Modified", A: "Added", D: "Deleted", R: "Renamed", C: "Copied", U: "Untracked", "!": "Conflict" };
@@ -190,6 +214,8 @@ export default class Changes extends View {
     this.input.on("submit", (_e, cx) => this.commit(cx));
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    this.refreshQueued = false;
+    this.statusSig = "";
     this.refresh(cx);
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
   }
@@ -213,6 +239,17 @@ export default class Changes extends View {
     } catch {}
   }
 
+  scheduleRefresh(cx, force = false) {
+    if (this.refreshQueued && !force) return;
+    this.refreshQueued = true;
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      this.refreshQueued = false;
+      if (force) this.refresh(cx);
+      else this.refreshIfDue(cx);
+    });
+  }
+
   refreshIfDue(cx) {
     if (refreshDue(this)) this.refresh(cx);
   }
@@ -224,8 +261,8 @@ export default class Changes extends View {
   refresh(cx, force = false) {
     const { cwd, on } = location(), next = key();
     const visiting = next !== this.context?.key;
+    const prevWatch = visiting ? this.context?.watch : null;
     if (visiting) {
-      this.context?.watch?.pending?.cancel();
       this.context = { key: next, on, dirtyAt: 0 };
       this.root = null;
       this.branch = null;
@@ -250,10 +287,12 @@ export default class Changes extends View {
       this.graphLoadingMore = false;
       this.loading = false;
       this.refreshing = false;
+      this.statusSig = "";
     }
     const context = this.context;
     const now = Date.now();
     if (!cwd) {
+      prevWatch?.pending?.cancel();
       context.catchUp = false;
       context.dirtyAt = 0;
       context.pollAt = now + 10000;
@@ -275,65 +314,78 @@ export default class Changes extends View {
       cx.notify();
     }
     cx.spawn(async (cx) => {
+      let changed = visiting || force;
       try {
-        const started = Date.now();
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+        await cx.sleep(0);
+        prevWatch?.pending?.cancel();
         if (!this.current(context)) return;
-        if (top.code !== 0) {
+        const started = Date.now();
+        const root = await resolveGitRoot(cwd, on, { force });
+        if (!this.current(context)) return;
+        if (!root) {
           this.root = null; this.branch = null; this.upstream = null; this.headHash = null; this.staged = []; this.unstaged = [];
           this.error = "Not a git repository";
+          this.statusSig = "";
+          changed = true;
           publishChanges(context.key, null, 0);
           return;
         }
-        const root = top.stdout.trim();
         if (force) repoScans.delete(JSON.stringify([on, root]));
         const git = (args) => exec("git", [...GIT_READ, ...args], { cwd: root, on });
         watchRoot(this, root, context, cx);
 
-        const [statusRes, branchRes, upstreamRes, headRes] = await Promise.all([
-          git(["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
-          git(["symbolic-ref", "--short", "HEAD"]).catch(() => null),
-          git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]).catch(() => null),
-          git(["rev-parse", "--verify", "HEAD"]).catch(() => null),
-        ]);
+        const statusRes = await git(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]);
         if (!this.current(context)) return;
         const finished = Date.now(), duration = finished - started;
         const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
-        context.watchAt = finished + delay;
-        context.pollAt = finished + Math.max(10000, delay);
+        context.watchAt = finished + Math.max(1500, delay);
+        context.pollAt = finished + Math.max(context.watch ? 30000 : 10000, delay);
         if (context.dirtyAt <= started) context.dirtyAt = 0;
         if (statusRes.code !== 0) throw new Error(statusRes.stderr);
 
-        const branch = branchRes?.code === 0 ? branchRes.stdout.trim() : null;
-        const upstream = upstreamRes?.code === 0 ? upstreamRes.stdout.trim() : null;
-        const headHash = headRes?.code === 0 ? headRes.stdout.trim() : null;
-        const hasHead = Boolean(headHash);
-        const { staged, unstaged } = parsePorcelain(statusRes.stdout);
+        const nextSig = `${root}\0${statusRes.stdout}`;
+        const statusChanged = nextSig !== this.statusSig;
+        if (statusChanged || !this.root) {
+          this.statusSig = nextSig;
+          changed = true;
+          const { staged, unstaged, headHash, branch, upstream } = parsePorcelainV2(statusRes.stdout);
+          this.root = root;
+          this.on = on;
+          this.hasHead = Boolean(headHash);
+          this.headHash = headHash;
+          this.branch = branch;
+          this.upstream = upstream;
+          this.staged = staged.slice(0, 1000);
+          this.unstaged = unstaged.slice(0, 1000);
+          this.limited = staged.length > 1000 || unstaged.length > 1000;
+          this.error = null;
+          publishChanges(context.key, root, staged.length + unstaged.length);
+          cx.notify();
+        } else if (this.error) {
+          this.error = null;
+          changed = true;
+        }
 
-        this.root = root;
-        this.on = on;
-        this.hasHead = hasHead;
-        this.headHash = headHash;
-        this.branch = branch;
-        this.upstream = upstream;
-        this.staged = staged.slice(0, 1000);
-        this.unstaged = unstaged.slice(0, 1000);
-        this.limited = staged.length > 1000 || unstaged.length > 1000;
-        this.error = null;
-        publishChanges(context.key, root, staged.length + unstaged.length);
-        cx.notify();
-
-        for (const sec of ["graph", "branches", "remotes", "stashes"]) {
-          if (!this.collapsed[sec]) await this.loadSection(sec, context);
+        if (statusChanged || force || visiting || !this.extra.graph.length) {
+          for (const sec of ["graph", "branches", "remotes", "stashes"]) {
+            if (!this.collapsed[sec]) {
+              await this.loadSection(sec, context);
+              changed = true;
+            }
+          }
         }
       } catch (e) {
-        if (this.current(context)) this.error = String(e);
+        if (this.current(context)) {
+          this.error = String(e);
+          changed = true;
+        }
       } finally {
+        const wasRefreshing = this.refreshing;
         if (this.context === context) {
           this.loading = false;
           this.refreshing = false;
         }
-        cx.notify();
+        if (changed || wasRefreshing) cx.notify();
       }
     });
   }
@@ -1223,8 +1275,8 @@ export default class Changes extends View {
   }
 
   render(cx) {
-    if (key() !== this.context?.key) this.refresh(cx);
-    else this.refreshIfDue(cx);
+    if (key() !== this.context?.key) this.scheduleRefresh(cx, true);
+    else if (refreshDue(this)) this.scheduleRefresh(cx, false);
     const t = theme(), light = isLightTheme(t);
     const bare = props()?.bare === true;
 
