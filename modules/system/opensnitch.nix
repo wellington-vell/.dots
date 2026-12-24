@@ -24,6 +24,9 @@
           ExecStart = "${pkgs.opensnitch-ui}/bin/opensnitch-ui";
           Restart = "on-failure";
           RestartSec = "5s";
+          # Guard against unbounded Qt/in-memory DB growth eating RAM + zram.
+          MemoryHigh = "256M";
+          MemoryMax = "512M";
         };
       };
     };
