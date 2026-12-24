@@ -16,6 +16,8 @@ import Lightbox from "./lib/rich/lightbox.js";
 import { RichView } from "./lib/rich/view.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
 import { ghTabs, ghTabKey, ghOpenRequests, ghItemOpenKey, openGhTab, openGhInsightsTab, openLinearTab } from "./lib/issue-tabs.js";
+import { openViewerTab } from "./lib/viewer-tabs.js";
+import { published } from "./lib/published.js";
 import { ghCacheGet, ghCacheTouch } from "./lib/gh-cache.js";
 import { linearCacheLinks, linearEnabled } from "./lib/linear-cache.js";
 import {
@@ -1016,7 +1018,99 @@ export default class GhView extends RichView {
 
   get rich() { return RICH; }
   palette() { return ghTheme(theme()); }
-  openLink(url) { return openUrl(url); }
+
+  resolveLocalRepo(repoName) {
+    const slug = String(repoName || "").toLowerCase();
+    if (!slug) return this.p?.repo || null;
+    if (this.p?.repo && String(this.p?.repoName || "").toLowerCase() === slug) return this.p.repo;
+    const gh = published("hub.github");
+    for (const entry of Object.values(gh?.repos ?? {})) {
+      if (String(entry?.name || "").toLowerCase() === slug && entry.repo) return entry.repo;
+    }
+    return null;
+  }
+
+  openCommit(cm) {
+    if (!cm) return;
+    const urlStr = String(cm.url || "");
+    const urlMatch = urlStr.match(/^https?:\/\/github\.com\/([^/\s#?]+\/[^/\s#?]+)\/(?:commit|pull\/\d+\/commits)\/([0-9a-f]{7,40})(?:[/?#].*)?$/i);
+    const repoName = cm.repoName || urlMatch?.[1] || this.p?.repoName || "";
+    const fullHash = cm.oid || urlMatch?.[2] || "";
+    if (!fullHash) {
+      if (urlStr) openUrl(urlStr);
+      return;
+    }
+    const root = this.resolveLocalRepo(repoName);
+    if (!root && !repoName) {
+      if (urlStr) openUrl(urlStr);
+      return;
+    }
+    const hash = cm.shortOid || fullHash.slice(0, 7);
+    const subject = String(cm.headline || "");
+    const author = Array.isArray(cm.authors)
+      ? cm.authors.map((a) => a?.login || a?.name).filter(Boolean).join(", ")
+      : String(cm.author || "");
+    const when = cm.at ? ago(cm.at) : (cm.committedDate ? formatCommitDate(cm.committedDate) : "");
+    const name = subject ? `${hash} · ${subject.slice(0, 22)}` : hash;
+    void openViewerTab(name, {
+      kind: "commit",
+      root: root || null,
+      repoName,
+      hash,
+      fullHash,
+      subject,
+      author,
+      when,
+      url: urlStr || (repoName ? `https://github.com/${repoName}/commit/${fullHash}` : ""),
+    });
+  }
+
+  openLink(url) {
+    if (!url) return;
+    const raw = String(url);
+    const commitM = raw.match(/^https?:\/\/github\.com\/([^/\s#?]+\/[^/\s#?]+)\/(?:commit|pull\/\d+\/commits)\/([0-9a-f]{7,40})(?:[/?#].*)?$/i);
+    if (commitM) {
+      this.openCommit({ repoName: commitM[1], oid: commitM[2], url: raw });
+      return;
+    }
+    const ghM = raw.match(/^https?:\/\/github\.com\/([^/\s#?]+\/[^/\s#?]+)\/(pull|issues)\/(\d+)(?:[/?#].*)?$/i);
+    if (ghM) {
+      const repoName = ghM[1];
+      const kind = ghM[2].toLowerCase() === "pull" ? "pr" : "issue";
+      const number = Number(ghM[3]);
+      let repo = this.resolveLocalRepo(repoName);
+      let title = "";
+      const gh = published("hub.github");
+      for (const entry of Object.values(gh?.repos ?? {})) {
+        if (String(entry?.name || "").toLowerCase() !== repoName.toLowerCase()) continue;
+        if (!repo && entry.repo) repo = entry.repo;
+        const list = kind === "pr" ? (entry.prs ?? []) : (entry.issues ?? []);
+        const hit = list.find((x) => Number(x?.number) === number);
+        if (hit?.title) title = hit.title;
+        break;
+      }
+      openGhTab(kind, { repoName, repo, number, title: title || `${repoName}#${number}`, url: raw });
+      return;
+    }
+    const blobM = raw.match(/^https?:\/\/github\.com\/([^/\s#?]+\/[^/\s#?]+)\/blob\/[^/\s#?]+\/([^#?]+)(?:#L(\d+)(?:-L(\d+))?)?/i);
+    if (blobM) {
+      const root = this.resolveLocalRepo(blobM[1]);
+      if (root) {
+        let relPath = blobM[2];
+        try { relPath = decodeURIComponent(relPath); } catch {}
+        const name = relPath.split("/").pop() || relPath;
+        const line = blobM[3] ? Number(blobM[3]) : null;
+        void openViewerTab(name, { kind: "file", root, path: relPath }, line ? { jump: { line } } : {});
+        return;
+      }
+    }
+    const linM = raw.match(/^https?:\/\/linear\.app\/[^/\s#?]+\/issue\/([A-Z][A-Z0-9]*-\d+)(?:\/[^\s#?]*)?/i);
+    if (linM) {
+      openLinearTab({ identifier: linM[1].toUpperCase(), url: raw });
+      return;
+    }
+    return openUrl(raw);
+  }
   lightboxTitle() { return this.p?.repoName && this.p?.number ? `${this.p.repoName} #${this.p.number}` : ""; }
   commentBodies() {
     return this.timeline.flatMap((t) => [
@@ -1449,6 +1543,7 @@ export default class GhView extends RichView {
                     shortOid: ev.commit.abbreviatedOid || ev.commit.oid.slice(0, 7),
                     headline: ev.commit.messageHeadline || "(commit)",
                     body: String(ev.commit.messageBody || "").trim(),
+                    repoName: ev.commitRepository?.nameWithOwner || p.repoName,
                     url: ev.commit.commitUrl || `https://github.com/${ev.commitRepository?.nameWithOwner || p.repoName}/commit/${ev.commit.oid}`,
                   },
                 });
@@ -1514,6 +1609,7 @@ export default class GhView extends RichView {
                   actor,
                   avatarUrl,
                   mergeRefName: ev.mergeRefName || pr?.baseRefName || "main",
+                  commitOid: ev.commit?.oid || "",
                   commitShort: ev.commit?.abbreviatedOid || "",
                   commitUrl: ev.commit?.commitUrl || "",
                   at,
@@ -4005,8 +4101,9 @@ export default class GhView extends RichView {
 
   renderTimelineEvent(ev, showAvatars, gh, mono, isPr, cx) {
     const iconColPad = showAvatars ? 51 : 11;
+    let actorIdx = 0;
     const actorLink = (login) =>
-      div().font_semibold().text_color(gh.fgStrong)
+      div().id(`${ev.id}-actor-${actorIdx++}`).font_semibold().text_color(gh.fgStrong)
         .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
         .on_click(() => openUrl(`https://github.com/${login}`))
         .child(login);
@@ -4062,7 +4159,7 @@ export default class GhView extends RichView {
               .font_family(mono).text_size(12).text_color(gh.fgMuted)
               .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
               .tooltip(cm.headline)
-              .on_click(() => openUrl(cm.url))
+              .on_click(() => this.openCommit(cm))
               .child(cm.headline))
             .when(Boolean(cm.body), (el) => el.child(
               div().id(`${ev.id}-more`).flex_none().px(5).py(0.5).rounded(4)
@@ -4078,7 +4175,7 @@ export default class GhView extends RichView {
             )))
           .child(div().id(`${ev.id}-sha`).flex_none().font_family(mono).text_size(12).text_color(gh.fgMuted)
             .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
-            .on_click(() => openUrl(cm.url))
+            .on_click(() => this.openCommit(cm))
             .child(cm.shortOid)))
         .when(isExpanded && Boolean(cm.body), (el) => el.child(
           div().w_full().pl(iconColPad + 38).pr(4).pt(2)
@@ -4117,8 +4214,16 @@ export default class GhView extends RichView {
             .child(actorLink(ev.actor))
             .child(div().child("merged commit"))
             .when(Boolean(ev.commitShort), (el) => el.child(
-              div().font_family(mono).font_semibold().text_size(12).text_color(gh.fgStrong)
-                .when(Boolean(ev.commitUrl), (c) => c.cursor_pointer().hover((s) => s.text_color(gh.link).underline()).on_click(() => openUrl(ev.commitUrl)))
+              div().id(`${ev.id}-sha`).font_family(mono).font_semibold().text_size(12).text_color(gh.fgStrong)
+                .when(Boolean(ev.commitOid || ev.commitUrl), (c) => c.cursor_pointer().hover((s) => s.text_color(gh.link).underline())
+                  .on_click(() => this.openCommit({
+                    oid: ev.commitOid,
+                    shortOid: ev.commitShort,
+                    headline: this.p?.number ? `Merge pull request #${this.p.number}` : "",
+                    author: ev.actor,
+                    at: ev.at,
+                    url: ev.commitUrl,
+                  })))
                 .child(ev.commitShort)
             ))
             .child(div().child("into"))
@@ -4267,7 +4372,7 @@ export default class GhView extends RichView {
                   .font_family(mono).text_size(12.5).text_color(gh.fgStrong)
                   .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
                   .tooltip(cm.headline)
-                  .on_click(() => openUrl(cm.url))
+                  .on_click(() => this.openCommit(cm))
                   .child(cm.headline))
                 .when(Boolean(cm.body), (el) => el.child(
                   div().id(`${group.id}-more-${idx}`).flex_none().px(5).py(0.5).rounded(4)
@@ -4282,7 +4387,7 @@ export default class GhView extends RichView {
                 )))
               .child(div().id(`${group.id}-sha-${idx}`).flex_none().font_family(mono).text_size(12).text_color(gh.fgMuted)
                 .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
-                .on_click(() => openUrl(cm.url))
+                .on_click(() => this.openCommit(cm))
                 .child(cm.shortOid)))
             .when(Boolean(cmBody), (el) => el.child(cmBody));
         }
@@ -4312,7 +4417,7 @@ export default class GhView extends RichView {
           .child(svg(singleCommitOnly ? ICON.commit : ICON.external).size(14).text_color(gh.fgMuted)))
         .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap().text_size(13).text_color(gh.fgMuted)
           .child(this.renderAvatar(group.actor, group.avatarUrl, gh, 20))
-          .child(div().font_semibold().text_color(gh.fgStrong)
+          .child(div().id(`${group.id}-actor`).font_semibold().text_color(gh.fgStrong)
             .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
             .on_click((_e, cx2) => { cx2.stop_propagation(); openUrl(`https://github.com/${group.actor}`); })
             .child(group.actor))
@@ -4342,13 +4447,13 @@ export default class GhView extends RichView {
         .child(svg(ICON.stack).size(14).text_color(gh.fgMuted)))
       .child(h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap().text_size(13).text_color(gh.fgMuted)
         .child(this.renderAvatar(ev.actor, ev.avatarUrl, gh, 20))
-        .child(div().font_semibold().text_color(gh.fgStrong)
+        .child(div().id(`${ev.id}-actor`).font_semibold().text_color(gh.fgStrong)
           .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
           .on_click(() => openUrl(`https://github.com/${ev.actor}`))
           .child(ev.actor))
         .child(div().child(verb))
         .when(Boolean(ev.stackNumber), (el) => el.child(
-          div().font_medium().text_color(gh.fg).underline()
+          div().id(`${ev.id}-stack`).font_medium().text_color(gh.fg).underline()
             .when(Boolean(stackUrl), (u) => u.cursor_pointer().hover((s) => s.text_color(gh.link))
               .on_click(() => openUrl(stackUrl)))
             .child(`stack #${ev.stackNumber}`)
@@ -4400,7 +4505,7 @@ export default class GhView extends RichView {
                 .font_family(mono).text_size(12.5).text_color(gh.fgMuted)
                 .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
                 .tooltip(cm.headline)
-                .on_click(() => openUrl(cm.url))
+                .on_click(() => this.openCommit(cm))
                 .child(cm.headline))
               .when(Boolean(cm.body), (el) => el.child(
                 div().id(`${group.id}-more-${ci}`).flex_none().px(5).py(0.5).rounded(4)
@@ -4424,8 +4529,8 @@ export default class GhView extends RichView {
                 .child(svg(isCopied ? ICON.check : ICON.copy).size(12).text_color(isCopied ? gh.openIcon : gh.fgMuted)))
               .child(div().id(`${group.id}-sha-${ci}`).flex_none().font_family(mono).text_size(12).text_color(gh.fgMuted)
                 .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
-                .tooltip(`Open commit ${cm.shortOid} on GitHub`)
-                .on_click(() => openUrl(cm.url))
+                .tooltip(`View commit ${cm.shortOid} in Herdr`)
+                .on_click(() => this.openCommit(cm))
                 .child(cm.shortOid))))
           .when(isExpanded && Boolean(cm.body), (el) => el.child(
             div().w_full().pl(showAvatars ? 84 : 44).pr(4).pt(4).pb(2)
@@ -4499,7 +4604,7 @@ export default class GhView extends RichView {
                       .child(div().id(`cmtab-hl-${gi}-${ci}`).min_w(0).truncate()
                         .text_size(13.5).font_semibold().text_color(gh.fgStrong)
                         .cursor_pointer().hover((s) => s.text_color(gh.link).underline())
-                        .on_click(() => openUrl(cm.url))
+                        .on_click(() => this.openCommit(cm))
                         .child(cm.headline))
                       .when(Boolean(cm.body), (el) => el.child(
                         div().id(`cmtab-more-${gi}-${ci}`).flex_none().px(6).py(1).rounded(4)
@@ -4530,7 +4635,7 @@ export default class GhView extends RichView {
                         .border_l(1).border_color(gh.border)
                         .font_family(mono).text_size(12).text_color(gh.link)
                         .cursor_pointer().hover((s) => s.bg(gh.hover))
-                        .on_click(() => openUrl(cm.url))
+                        .on_click(() => this.openCommit(cm))
                         .child(cm.shortOid)))))
                 .when(isExpanded && Boolean(cm.body), (el) => el.child(
                   div().mt(4).px(12).py(8).rounded(6).bg(gh.surface).border_1().border_color(gh.borderMuted)
@@ -7934,7 +8039,7 @@ export default class GhView extends RichView {
                   .child(div().child(`${passedChecks}/${checks.length}`))
               ).child(div().text_color(gh.border).child("|")))
               .when(Boolean(issueAuthor), (el) => el.child(
-                div().font_semibold().text_color(gh.fgMuted).underline().cursor_pointer()
+                div().id("ghv-hdr-author").font_semibold().text_color(gh.fgMuted).underline().cursor_pointer()
                   .hover((s) => s.text_color(gh.link))
                   .on_click(() => openUrl(`https://github.com/${issueAuthor}`))
                   .child(issueAuthor)

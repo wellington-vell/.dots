@@ -174,6 +174,29 @@ function parseAnsiLines(raw, maxLines = 5000) {
   return { lines: out, totalLines };
 }
 
+function parseCommitHeaderMeta(lines) {
+  let author = "", when = "", subject = "", inMsg = false;
+  for (let i = 0; i < Math.min(lines.length, 40); i++) {
+    const line = lines[i];
+    if (line === "---" || line.startsWith("diff --git ")) break;
+    if (!inMsg) {
+      if (!author && /^(?:Author|From):\s+(.+)/i.test(line)) {
+        author = line.replace(/^(?:Author|From):\s+/i, "").replace(/\s*<[^>]*>\s*$/, "").replace(/^"(.*)"$/, "$1").trim();
+      } else if (!when && /^Date:\s+(.+)/i.test(line)) {
+        when = line.replace(/^Date:\s+/i, "").trim();
+      } else if (!subject && /^Subject:\s+(.+)/i.test(line)) {
+        subject = line.replace(/^Subject:\s+/i, "").replace(/^\[PATCH[^\]]*\]\s*/i, "").trim();
+      } else if (line === "" && (author || when)) {
+        inMsg = true;
+      }
+    } else if (!subject && line.trim()) {
+      subject = line.trim();
+      break;
+    }
+  }
+  return { author, when, subject };
+}
+
 function diffRows(lines, newHi, oldHi) {
   let old = 0, next = 0;
   return lines.map((line) => {
@@ -1734,9 +1757,10 @@ export default class Viewer extends View {
 
   load(cx) {
     const p = this.p;
-    if (!p?.root) return;
+    if (!p?.root && !(p?.kind === "commit" && p?.repoName)) return;
     this.loading = true;
     this.error = null;
+    this.commitMeta = null;
     const seq = (this.seq = (this.seq ?? 0) + 1);
     if (p.kind !== "commit" && isRasterImagePath(p.path)) {
       this.loadImagePreview(cx);
@@ -1824,13 +1848,25 @@ export default class Viewer extends View {
           this.del = del;
           this.setRows(diffRows(lines.slice(0, 2000).map((line) => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), newHi, oldHi));
         } else if (p.kind === "commit") {
-          const [rawRes, hiRes] = await Promise.all([
-            exec("git", [...READ, "show", "--no-color", "--stat", "-p", "--first-parent", p.fullHash], { cwd: p.root, on: p.on }),
-            exec("sh", ["-c", 'git --no-optional-locks -c core.fsmonitor=false show --no-color --stat -p --first-parent "$1" | COLORTERM=truecolor bat --color=always --style=plain --paging=never --tabs=4 --theme "$2" --language diff -', "hi-commit", p.fullHash, batTheme], { cwd: p.root, on: p.on }).catch(() => null),
-          ]);
-          if (this.seq !== seq) return;
-          if (rawRes.code !== 0) throw new Error(rawRes.stderr || "Cannot load commit");
+          let rawRes = null, hiRes = null;
+          if (p.root) {
+            [rawRes, hiRes] = await Promise.all([
+              exec("git", [...READ, "show", "--no-color", "--stat", "-p", "--first-parent", p.fullHash], { cwd: p.root, on: p.on }),
+              exec("sh", ["-c", 'git --no-optional-locks -c core.fsmonitor=false show --no-color --stat -p --first-parent "$1" | COLORTERM=truecolor bat --color=always --style=plain --paging=never --tabs=4 --theme "$2" --language diff -', "hi-commit", p.fullHash, batTheme], { cwd: p.root, on: p.on }).catch(() => null),
+            ]);
+            if (this.seq !== seq) return;
+          }
+          if ((!rawRes || rawRes.code !== 0) && p.repoName) {
+            rawRes = await exec("gh", ["api", "-H", "Accept: application/vnd.github.patch", `repos/${p.repoName}/commits/${p.fullHash}`], { timeout: 20_000 }).catch(() => null);
+            if (this.seq !== seq) return;
+            if (rawRes?.code === 0 && rawRes.stdout && rawRes.stdout.length <= 64_000) {
+              hiRes = await exec("sh", ["-c", 'printf "%s" "$1" | COLORTERM=truecolor bat --color=always --style=plain --paging=never --tabs=4 --theme "$2" --language diff -', "hi-gh-commit", rawRes.stdout, batTheme], { timeout: 10_000 }).catch(() => null);
+              if (this.seq !== seq) return;
+            }
+          }
+          if (!rawRes || rawRes.code !== 0) throw new Error(rawRes?.stderr || "Cannot load commit");
           const rawLines = rawRes.stdout.replace(/\n$/, "").split("\n");
+          this.commitMeta = parseCommitHeaderMeta(rawLines);
           let add = 0, del = 0;
           for (const l of rawLines) {
             if (l.startsWith("+") && !l.startsWith("+++")) add++;
@@ -2006,11 +2042,11 @@ export default class Viewer extends View {
       .child(h_flex().h(36).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
         .when(p.kind !== "commit", (el) => el.child(image(fileIcon(name, light, p.path ?? "")).size(16).flex_none()))
         .when(p.kind === "commit", (el) => el.child(div().size(9).rounded(5).flex_none().bg(p.color ?? t.accent)))
-        .when(p.kind === "commit", (el) => el.child(div().flex_none().font_semibold().text_size(12.5).child(String(p.hash ?? ""))))
+        .when(p.kind === "commit", (el) => el.child(div().flex_none().font_semibold().text_size(12.5).child(String(p.hash || String(p.fullHash ?? "").slice(0, 7)))))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().text_color(p.kind === "commit" ? t.dim : t.foreground)
           .child(
             p.kind === "commit"
-              ? `${p.author ?? ""} · ${p.when ?? ""}`
+              ? ([p.author || this.commitMeta?.author, p.when || this.commitMeta?.when].filter(Boolean).join(" · ") || p.repoName || "")
               : (() => {
                   const spFolder = spaces().find((s) => s.id === p.space)?.folder;
                   const normRoot = p.root ? normPath(p.root) : "";
@@ -2028,6 +2064,8 @@ export default class Viewer extends View {
         ))
         .when(p.kind !== "file" && this.add > 0, (el) => el.child(div().text_size(11.5).text_color(t.ansi2).child(`+${this.add}`)))
         .when(p.kind !== "file" && this.del > 0, (el) => el.child(div().text_size(11.5).text_color(t.ansi1).child(`−${this.del}`)))
+        .when(p.kind === "commit" && Boolean(p.url), (el) => el
+          .child(headerBtn("v-commit-browser", "Browser", "Open commit on GitHub", () => openExternal(p.url))))
         .when(p.kind === "diff", (el) => el
           .child(headerBtn("v-open-file", "Open File", "Open file in a tab", () => this.openSourceFile()))
           .child(headerBtn("v-stage", this.staged ? "Unstage" : "Stage", this.staged ? "Unstage file" : "Stage file", (cx) => this.toggleStage(cx))))
@@ -2057,9 +2095,9 @@ export default class Viewer extends View {
           .child(headerBtn("vf-close", "×", "Close (Esc)", (cx) => this.closeFind(cx)))
       ))
       // Commit subject banner
-      .when(p.kind === "commit", (el) => el.child(
+      .when(p.kind === "commit" && Boolean((p.subject || this.commitMeta?.subject) || (Array.isArray(p.refs) && p.refs.length > 0)), (el) => el.child(
         h_flex().flex_none().px(14).py(8).gap(8).items_center().border_b(1).border_color(t.border)
-          .child(div().flex_1().min_w(0).text_size(13).font_medium().text_color(t.foreground).child(String(p.subject ?? "")))
+          .child(div().flex_1().min_w(0).text_size(13).font_medium().text_color(t.foreground).child(String(p.subject || this.commitMeta?.subject || "")))
           .when(Array.isArray(p.refs) && p.refs.length > 0, (rEl) => rEl.child(
             h_flex().flex_none().gap(4).children(p.refs.map((r, i) =>
               div().id(`vref-${i}`).h(18).px(7).flex().items_center().rounded(9).bg(r.kind === "tag" ? t.raised : (p.color ?? t.accent))

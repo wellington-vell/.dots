@@ -1064,3 +1064,144 @@ test("space-list: drag and drop reorders agents, pins/unpins them, and moves the
   assert.equal(m.view.movingAgent, false);
   if (origRun) herdr.state.onRun = origRun;
 });
+
+test("github-view: clicking commits and GitHub/Linear links opens inside Herdr instead of browser", async () => {
+  const m = await mount("github-view", {
+    props: { kind: "pr", repoName: "o/r", repo: "/src/r", number: 7, title: "Demo PR" },
+    over: {
+      exec: async (cmd, args) => {
+        if (cmd === "herdr-app" && args[0] === "do" && args[1] === "tab.new") {
+          return { code: 0, stdout: JSON.stringify({ tab: "tb-new", pane: "p-new" }), stderr: "" };
+        }
+        return { code: 1, stdout: "", stderr: "" };
+      },
+    },
+  });
+
+  m.view.pr = { number: 7, state: "MERGED", headRefName: "feat/x", baseRefName: "main", files: [] };
+  m.view.issue = { number: 7, title: "Demo PR", state: "closed", html_url: "https://github.com/o/r/pull/7" };
+  m.view.commits = [{
+    oid: "fb89c39a7de0f7b927b49354de21986089fc0773",
+    shortOid: "fb89c39",
+    headline: "update lock secrets",
+    body: "",
+    at: Date.now() - 60_000,
+    committedDate: "2026-12-24T12:43:00Z",
+    url: "https://github.com/o/r/commit/fb89c39a7de0f7b927b49354de21986089fc0773",
+    statusState: null,
+    authors: [{ login: "alice", name: "Alice" }],
+  }];
+  m.view.tab = "commits";
+
+  herdr.log.exec.length = 0;
+  herdr.log.run.length = 0;
+
+  // Clicking the commit headline in the Commits tab opens a file-view commit tab, not xdg-open.
+  clickId(m.render(), "cmtab-hl-0-0", m.cx);
+  await flush();
+  assert.ok(!ran().some((c) => c.startsWith("xdg-open")), `unexpected xdg-open: ${ran().join("; ")}`);
+  const commitCall = herdr.log.exec.find(([cmd, args]) => cmd === "herdr-app" && args[0] === "do" && args[1] === "tab.new");
+  assert.ok(commitCall, "expected file-view tab.new for commit");
+  const commitSpec = JSON.parse(commitCall[1][2]);
+  assert.equal(commitSpec.mod, "file-view");
+  assert.equal(commitSpec.props.kind, "commit");
+  assert.equal(commitSpec.props.repoName, "o/r");
+  assert.equal(commitSpec.props.root, "/src/r");
+  assert.equal(commitSpec.props.fullHash, "fb89c39a7de0f7b927b49354de21986089fc0773");
+
+  // openLink routes PR/issue, commit, local blob file (+ line jump), and Linear links inside Herdr.
+  herdr.log.exec.length = 0;
+  herdr.log.run.length = 0;
+  m.view.openLink("https://github.com/o/r/pull/12");
+  m.view.openLink("https://github.com/o/r/issues/13#issuecomment-1");
+  m.view.openLink("https://linear.app/acme/issue/ENG-42/some-slug");
+  m.view.openLink("https://github.com/o/r/blob/main/src/app.js#L42");
+  await flush();
+  assert.ok(!ran().some((c) => c.startsWith("xdg-open")), `unexpected xdg-open: ${ran().join("; ")}`);
+  const ghOpens = herdr.log.run.filter(([c, a]) => c === "tab.new" && a.mod === "github-view");
+  assert.deepEqual(ghOpens.map(([, a]) => [a.props.kind, a.props.number]), [["pr", 12], ["issue", 13]]);
+  const linOpen = herdr.log.run.find(([c, a]) => c === "tab.new" && a.mod === "linear-view");
+  assert.equal(linOpen?.[1]?.props?.identifier, "ENG-42");
+  const fileCall = herdr.log.exec.find(([cmd, args]) => cmd === "herdr-app" && args[0] === "do" && args[1] === "tab.new");
+  assert.ok(fileCall, "expected file-view tab.new for local blob URL");
+  const fileSpec = JSON.parse(fileCall[1][2]);
+  assert.equal(fileSpec.mod, "file-view");
+  assert.equal(fileSpec.props.kind, "file");
+  assert.equal(fileSpec.props.path, "src/app.js");
+  assert.equal(herdr.state.shared["hub.viewer.jump"]?.line, 42);
+
+  // External non-Herdr URLs still fall back to xdg-open.
+  m.view.openLink("https://example.com/docs");
+  assert.ok(ran().some((c) => c === "xdg-open https://example.com/docs"), ran().join("; "));
+});
+
+test("file-view: commit viewer falls back to GitHub API patch when not available locally", async () => {
+  const samplePatch = [
+    "From fb89c39a7de0f7b927b49354de21986089fc0773 Mon Sep 17 00:00:00 2001",
+    "From: Alice <alice@example.com>",
+    "Date: Thu, 24 Dec 2026 09:43:00 -0300",
+    "Subject: [PATCH] update lock secrets",
+    "",
+    "---",
+    " flake.lock | 2 +-",
+    " 1 file changed, 1 insertion(+), 1 deletion(-)",
+    "",
+    "diff --git a/flake.lock b/flake.lock",
+    "@@ -1,2 +1,2 @@",
+    "-old",
+    "+new",
+  ].join("\n");
+
+  const m = await mount("file-view", {
+    props: {
+      kind: "commit",
+      root: null,
+      repoName: "o/r",
+      hash: "fb89c39",
+      fullHash: "fb89c39a7de0f7b927b49354de21986089fc0773",
+      url: "https://github.com/o/r/commit/fb89c39a7de0f7b927b49354de21986089fc0773",
+    },
+    over: {
+      exec: async (cmd, args) => {
+        if (cmd === "gh" && args[0] === "api" && args.includes("repos/o/r/commits/fb89c39a7de0f7b927b49354de21986089fc0773")) {
+          return { code: 0, stdout: samplePatch, stderr: "" };
+        }
+        return { code: 1, stdout: "", stderr: "" };
+      },
+    },
+  });
+  await flush();
+
+  assert.equal(m.view.error, null);
+  assert.equal(m.view.add, 1);
+  assert.equal(m.view.del, 1);
+  assert.equal(m.view.commitMeta?.author, "Alice");
+  assert.equal(m.view.commitMeta?.subject, "update lock secrets");
+  const tree = m.render();
+  assert.ok(texts(tree).some((t) => t.includes("update lock secrets")));
+  assert.ok(byId(tree, "v-commit-browser"), "expected Browser fallback button for commit with url");
+});
+
+test("github-view link handler: terminal commit URL opens file-view commit tab", async () => {
+  const { handleLink } = await import("../config/mods/github-view/link.js");
+  await mount("file-view", {
+    over: {
+      exec: async (cmd, args) => {
+        if (cmd === "herdr-app" && args[0] === "do" && args[1] === "tab.new") {
+          return { code: 0, stdout: JSON.stringify({ tab: "tb-cm", pane: "p-cm" }), stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    },
+  });
+  herdr.log.exec.length = 0;
+  const res = await handleLink({ link: { kind: "url", url: "https://github.com/o/r/commit/fb89c39a7de0" } });
+  assert.equal(res, "handled");
+  const tabCall = herdr.log.exec.find(([cmd, args]) => cmd === "herdr-app" && args[0] === "do" && args[1] === "tab.new");
+  assert.ok(tabCall, "expected file-view tab.new");
+  const spec = JSON.parse(tabCall[1][2]);
+  assert.equal(spec.mod, "file-view");
+  assert.equal(spec.props.kind, "commit");
+  assert.equal(spec.props.repoName, "o/r");
+  assert.equal(spec.props.fullHash, "fb89c39a7de0");
+});

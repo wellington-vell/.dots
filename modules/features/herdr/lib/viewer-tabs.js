@@ -27,11 +27,16 @@ export function normPath(p) {
 }
 
 export function viewerResourceKey(spaceId, p) {
-  if (!p || !p.root) return null;
+  if (!p) return null;
   const sid = spaceId ?? "";
   const on = p.on ?? "";
+  if (p.kind === "commit") {
+    const scope = p.root ? normPath(p.root) : String(p.repoName || "").toLowerCase();
+    if (!scope || !p.fullHash) return null;
+    return `${sid}:commit:${on}:${scope}:${p.fullHash}`;
+  }
+  if (!p.root) return null;
   const root = normPath(p.root);
-  if (p.kind === "commit") return `${sid}:commit:${on}:${root}:${p.fullHash || ""}`;
   const rel = normPath(p.path || "");
   if (p.kind === "diff") return `${sid}:diff:${on}:${root}:${rel}:${p.staged ? 1 : 0}`;
   return `${sid}:file:${on}:${root}:${rel}`;
@@ -110,6 +115,7 @@ function makeEntry(spaceId, key, baseName, p) {
     path: normPath(p.path || ""),
     staged: Boolean(p.staged),
     fullHash: p.fullHash || "",
+    repoName: p.repoName || "",
     on: p.on ?? null,
     baseName: baseName || (p.path ? String(p.path).split("/").pop() : "file"),
   };
