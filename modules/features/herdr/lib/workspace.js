@@ -31,7 +31,19 @@ function formatKey(spec, mac) {
 // render that names several calls this once and asks the result.
 export function shortcuts() {
   const all = keys(), mac = window()?.platform === "macos";
-  const keyFor = (action, section = "global") => formatKey(all.find((k) => k.section === section && k.action === action)?.keys, mac);
+  const byKey = new Map();
+  for (const k of all) {
+    const id = `${k.section}\0${k.action}`;
+    if (!byKey.has(id)) byKey.set(id, k.keys);
+  }
+  const formatted = new Map();
+  const keyFor = (action, section = "global") => {
+    const id = `${section}\0${action}`;
+    if (formatted.has(id)) return formatted.get(id);
+    const val = formatKey(byKey.get(id), mac);
+    formatted.set(id, val);
+    return val;
+  };
   const tipWithKey = (label, action, fallback = "") => {
     const k = (action ? keyFor(action) : "") || fallback;
     return k ? `${label} (${k})` : label;
@@ -275,6 +287,8 @@ export const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-
 // Only plain `{ root, at }` results are shared in globalThis; in-flight Promises stay module-local
 // so hot-reloading one mod can never leave a dead Promise blocking another mod.
 const GIT_ROOT_TTL = 5 * 60_000;
+const GIT_ROOT_ERR_TTL = 60_000;
+const NON_WORKTREE_RE = /not a git repository|must be run in a work tree|bare repository|no such file or directory|cannot change to/i;
 const gitRootCache = globalThis[Symbol.for("herdr.gitRoots.v1")] ??= new Map();
 delete globalThis[Symbol.for("herdr.gitRootsPending.v1")];
 const gitRootPending = new Map();
@@ -290,7 +304,7 @@ export async function resolveGitRoot(cwd, on = null, { force = false, timeout = 
   const now = Date.now();
   if (!force) {
     const cached = gitRootCache.get(cacheKey);
-    if (cached && now - cached.at < GIT_ROOT_TTL) return cached.root;
+    if (cached && now - cached.at < (cached.ttl ?? GIT_ROOT_TTL)) return cached.root;
     const inflight = gitRootPending.get(cacheKey);
     if (inflight) return inflight;
   } else {
@@ -302,13 +316,12 @@ export async function resolveGitRoot(cwd, on = null, { force = false, timeout = 
       if (r?.code === 0) {
         const root = r.stdout.trim() || null;
         if (gitRootCache.size > 256) gitRootCache.clear();
-        gitRootCache.set(cacheKey, { root, at: Date.now() });
+        gitRootCache.set(cacheKey, { root, at: Date.now(), ttl: GIT_ROOT_TTL });
         return root;
       }
-      if (/not a git repository/i.test(r?.stderr ?? "")) {
-        if (gitRootCache.size > 256) gitRootCache.clear();
-        gitRootCache.set(cacheKey, { root: null, at: Date.now() });
-      }
+      const ttl = NON_WORKTREE_RE.test(r?.stderr ?? "") ? GIT_ROOT_TTL : GIT_ROOT_ERR_TTL;
+      if (gitRootCache.size > 256) gitRootCache.clear();
+      gitRootCache.set(cacheKey, { root: null, at: Date.now(), ttl });
       return null;
     } catch {
       return null;

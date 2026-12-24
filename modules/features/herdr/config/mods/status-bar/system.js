@@ -3,33 +3,13 @@
 import { exec } from "herdr";
 import { summarizeDevTools } from "./lib/system-feed.js";
 
-// Seconds each CPU reading averages over; the status bar samples less often than this.
-export const WINDOW = 2;
-// Disk changes slowly; avoid spawning df on every sample.
-const DISK_EVERY = 60_000;
-let diskCache = { at: 0, disk: null, usedGb: 0, totalGb: 0 };
+// Default interval (seconds) each CPU reading averages over; actual delta between samples is reported dynamically.
+export const WINDOW = 15;
 // Cache GPU telemetry (nvidia-smi is heavy) and probe misses so we don't shell out on every sample.
-const GPU_EVERY = 15_000;
+const GPU_EVERY = 30_000;
 const GPU_RETRY_MISS = 60_000;
 let gpuCache = { at: 0, value: null };
 let gpuMissAt = 0;
-
-async function readDisk() {
-  if (Date.now() - diskCache.at < DISK_EVERY) return diskCache;
-  const r = await exec("df", ["-Pk", "/"], { timeout: 5_000 }).catch(() => null);
-  const next = { ...diskCache, at: Date.now() };
-  if (r?.code === 0) {
-    const cols = (r.stdout.trim().split("\n")[1] ?? "").trim().split(/\s+/);
-    const totalKb = Number(cols[1]) || 0, usedKb = Number(cols[2]) || 0;
-    if (totalKb > 0) {
-      next.disk = Math.max(0, Math.min(100, Math.round((usedKb / totalKb) * 100)));
-      next.usedGb = usedKb / (1024 * 1024);
-      next.totalGb = totalKb / (1024 * 1024);
-    }
-  }
-  diskCache = next;
-  return diskCache;
-}
 
 const GPU_SYSFS_SCRIPT = `
 for card in /sys/class/drm/card*/device; do
@@ -107,9 +87,11 @@ async function readGpu() {
 const PROC_SCRIPT = `
 import glob, json, os, sys, time
 
-window = float(sys.argv[1])
+bootstrap = float(sys.argv[1])
 self_pid = os.getpid()
 page_kb = os.sysconf("SC_PAGE_SIZE") / 1024.0
+run_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+state_path = os.path.join(run_dir, f"herdr-proc-snap-{os.getuid()}.json")
 
 def cpu_stat():
     with open("/proc/stat", "r") as f:
@@ -138,6 +120,7 @@ def proc_ticks():
 
 def proc_snap(prev_ticks, d_total):
     procs = []
+    cur_ticks = {}
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
@@ -154,6 +137,7 @@ def proc_snap(prev_ticks, d_total):
             comm = s[lp + 1:rp].decode("utf-8", "replace")
             fields = s[rp + 2:].split()
             ticks = int(fields[11]) + int(fields[12])
+            cur_ticks[pid] = ticks
             rss_mb = (int(fields[21]) * page_kb) / 1024.0
             dt = max(0, ticks - prev_ticks.get(pid, 0))
             cpu = (dt / d_total) * 100.0 if d_total > 0 else 0.0
@@ -179,7 +163,7 @@ def proc_snap(prev_ticks, d_total):
             procs.append({"comm": comm, "args": args, "cpu": round(cpu, 2), "ramMb": round(rss_mb, 1), "swapMb": round(swap_mb, 1)})
         except OSError:
             pass
-    return procs
+    return procs, cur_ticks
 
 def mem_info():
     total = avail = 0
@@ -202,6 +186,15 @@ def mem_psi():
     except OSError:
         pass
     return 0.0
+
+def disk_info():
+    try:
+        st = os.statvfs("/")
+        total_kb = (st.f_blocks * st.f_frsize) // 1024
+        used_kb = ((st.f_blocks - st.f_bfree) * st.f_frsize) // 1024
+        return total_kb, max(0, used_kb)
+    except OSError:
+        return 0, 0
 
 def cpu_temp_milli():
     for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
@@ -235,21 +228,53 @@ def cpu_temp_milli():
             pass
     return 0
 
-t1, i1 = cpu_stat()
-p1 = proc_ticks()
-time.sleep(window)
+def load_prev():
+    try:
+        with open(state_path, "r") as f:
+            data = json.load(f)
+        age = time.monotonic() - float(data.get("mono", 0))
+        if 0.5 <= age <= 120.0:
+            return int(data["t"]), int(data["i"]), {int(k): int(v) for k, v in (data.get("p") or {}).items()}, age
+    except Exception:
+        pass
+    return None
+
+def save_cur(t, i, ticks):
+    try:
+        tmp = f"{state_path}.{self_pid}.tmp"
+        with open(tmp, "w") as f:
+            json.dump({"t": t, "i": i, "mono": time.monotonic(), "p": ticks}, f, separators=(",", ":"))
+        os.replace(tmp, state_path)
+    except OSError:
+        pass
+
+prev = load_prev()
+if prev is not None:
+    t1, i1, p1, win_sec = prev
+else:
+    t1, i1 = cpu_stat()
+    p1 = proc_ticks()
+    time.sleep(bootstrap)
+    win_sec = bootstrap
+
 t2, i2 = cpu_stat()
 dt = max(1, t2 - t1)
 di = max(0, i2 - i1)
 mem_total, mem_avail = mem_info()
+disk_total, disk_used = disk_info()
+procs, cur_ticks = proc_snap(p1, dt)
+save_cur(t2, i2, cur_ticks)
 print(json.dumps({
     "dt": dt,
     "di": di,
+    "windowSec": max(1, round(win_sec)),
     "memTotalKb": mem_total,
     "memAvailKb": mem_avail,
+    "diskTotalKb": disk_total,
+    "diskUsedKb": disk_used,
     "psi": mem_psi(),
     "cpuTempMilli": cpu_temp_milli(),
-    "procs": proc_snap(p1, dt),
+    "procs": procs,
 }))
 `;
 
@@ -257,9 +282,8 @@ print(json.dumps({
 const tenth = (gb) => (gb === null ? null : Math.round(gb * 10) / 10);
 
 export async function sample() {
-  const diskPromise = readDisk();
   const gpuPromise = readGpu();
-  const r = await exec("python3", ["-c", PROC_SCRIPT, String(WINDOW)], { timeout: (WINDOW + 5) * 1000 });
+  const r = await exec("python3", ["-c", PROC_SCRIPT, "0.5"], { timeout: 6_000 });
   if (r.code !== 0) throw new Error("proc sampling failed");
   const parsed = JSON.parse(r.stdout || "{}");
   const dTotal = Number(parsed.dt), dIdle = Number(parsed.di);
@@ -276,7 +300,12 @@ export async function sample() {
   const pressure = psi >= 25 || ram >= 90 ? 4 : psi >= 5 || ram >= 75 ? 2 : 1;
   const totalGbRaw = totalKb / (1024 * 1024);
   const devTools = summarizeDevTools(parsed.procs, totalGbRaw, cpuExact);
-  const [disk, gpuInfo] = await Promise.all([diskPromise, gpuPromise]);
+  const diskTotalKb = Number(parsed.diskTotalKb) || 0;
+  const diskUsedKb = Number(parsed.diskUsedKb) || 0;
+  const disk = diskTotalKb > 0 ? Math.max(0, Math.min(100, Math.round((diskUsedKb / diskTotalKb) * 100))) : null;
+  const diskUsedGb = diskTotalKb > 0 ? diskUsedKb / (1024 * 1024) : null;
+  const diskTotalGb = diskTotalKb > 0 ? diskTotalKb / (1024 * 1024) : null;
+  const gpuInfo = await gpuPromise;
   return {
     cpu,
     cpuExact,
@@ -288,12 +317,13 @@ export async function sample() {
     vramTotalGb: tenth(gpuInfo?.vramTotalGb ?? null),
     vramPct: gpuInfo?.vramPct ?? null,
     ram,
-    disk: disk.disk,
+    disk,
     usedGb: tenth(usedKb / (1024 * 1024)),
     totalGb: tenth(totalGbRaw),
-    diskUsedGb: tenth(disk.usedGb),
-    diskTotalGb: tenth(disk.totalGb),
+    diskUsedGb: tenth(diskUsedGb),
+    diskTotalGb: tenth(diskTotalGb),
     pressure,
+    window: Number(parsed.windowSec) || WINDOW,
     devTools,
   };
 }

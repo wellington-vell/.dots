@@ -9,8 +9,12 @@ import { exec, home } from "herdr";
 export const USAGE_EVERY = 3 * 60_000;
 const MAX_WAIT = 15 * 60_000;
 
-const clamp = (n) => Math.max(0, Math.min(100, Number(n)));
-const ms = (v) => (v == null || v === "" ? null : Number.isFinite(+v) ? (+v < 1e12 ? +v * 1000 : +v) : Date.parse(v));
+const clamp = (n) => Math.round(Math.max(0, Math.min(100, Number(n))) * 10) / 10;
+const ms = (v) => {
+  if (v == null || v === "") return null;
+  const raw = Number.isFinite(+v) ? (+v < 1e12 ? +v * 1000 : +v) : Date.parse(v);
+  return Number.isFinite(raw) ? Math.round(raw / 60_000) * 60_000 : null;
+};
 
 const claudeCredsPath = () => `${home()}/.claude/.credentials.json`;
 

@@ -3,6 +3,7 @@
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
 // switch, right-click for its menu, drag to reorder.
 
+import * as fs from "fs/promises";
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, HoverCard } from "gpui-base";
 import { spaces, machines, panes, agents, focused, props, run, openOverlay, exec, hc, notify, theme, shared, setShared, setAgentOrder, watchFolder, window, nextCommand, checking } from "herdr";
@@ -77,6 +78,32 @@ function sameGitInfo(a, b) {
   if (!a || !b) return false;
   return a.name === b.name && a.branch === b.branch && a.ahead === b.ahead
     && a.behind === b.behind && a.repo === b.repo && a.linked === b.linked;
+}
+
+const NON_WORKTREE_RE = /not a git repository|must be run in a work tree|bare repository/i;
+const GIT_REF_CHANGE_RE = /^(?:HEAD|packed-refs|FETCH_HEAD|config|refs(?:\/|$)|worktrees\/[^/]+\/HEAD$)/;
+
+export function isRelevantGitChange(paths, repo) {
+  if (!Array.isArray(paths) || !paths.length) return true;
+  const prefix = repo ? `${repo.replace(/\/+$/, "")}/` : "";
+  for (const raw of paths) {
+    if (typeof raw !== "string" || !raw) continue;
+    let rel = prefix && raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
+    if (rel.startsWith(".git/")) rel = rel.slice(5);
+    if (GIT_REF_CHANGE_RE.test(rel)) return true;
+  }
+  return false;
+}
+
+async function readLocalHead(gitDir) {
+  if (!gitDir) return null;
+  try {
+    const raw = (await fs.readFile(`${gitDir}/HEAD`, "utf8")).trim();
+    if (!raw) return null;
+    if (raw.startsWith("ref:")) return { ok: true, fullRef: raw.slice(4).trim() };
+    if (/^[0-9a-f]{40,64}$/i.test(raw)) return { ok: true, fullRef: "" };
+  } catch {}
+  return null;
 }
 
 // Both runs, finished: a place isn't done while one of its runs still holds a slot.
@@ -206,11 +233,39 @@ function agentProgramIcon(p, size, color, dimColor) {
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
 }
 
+const ghPrIndexCache = new WeakMap();
+
+function getGhPrIndex(gh) {
+  let idx = ghPrIndexCache.get(gh);
+  if (idx) return idx;
+  const byRepo = new Map();
+  for (const [repoPath, entry] of Object.entries(gh.repos ?? {})) {
+    const m = new Map();
+    for (const p of entry?.prs ?? []) {
+      if (p?.branch && !m.has(p.branch) && (!repoPath || p.repo === repoPath)) m.set(p.branch, p);
+    }
+    byRepo.set(repoPath, m);
+  }
+  const fallback = new Map();
+  for (const p of gh.prs ?? []) {
+    if (p?.branch && !fallback.has(p.branch)) fallback.set(p.branch, p);
+  }
+  idx = { byRepo, fallback };
+  ghPrIndexCache.set(gh, idx);
+  return idx;
+}
+
 function spacePullRequest(w, g, gh) {
   if (!gh || !g?.branch) return null;
   const repoPath = gh.spaceRepos?.[w.id];
-  const prs = (repoPath && gh.repos?.[repoPath]?.prs) || gh.prs || [];
-  return prs.find((p) => p.branch === g.branch && (!repoPath || p.repo === repoPath)) ?? null;
+  const idx = getGhPrIndex(gh);
+  const byRepo = repoPath ? idx.byRepo.get(repoPath) : null;
+  if (byRepo && byRepo.size > 0) return byRepo.get(g.branch) ?? null;
+  const pr = idx.fallback.get(g.branch) ?? null;
+  if (pr && (!repoPath || pr.repo === repoPath)) return pr;
+  if (!repoPath) return null;
+  const prs = gh.prs || [];
+  return prs.find((p) => p.branch === g.branch && p.repo === repoPath) ?? null;
 }
 
 function prLook(pr, t) {
@@ -442,6 +497,9 @@ export default class Spaces extends View {
 
   pinForSpace(w, ps) {
     const key = this.whereOf(w, ps);
+    if (this.reads?.pinnedByKey) {
+      return this.reads.pinnedByKey.get(key) ?? this.reads.pinnedByName.get(`${w.machine ?? ""}|${w.name}`) ?? null;
+    }
     const list = this.pinnedList();
     return list.find((p) => pinKey(p.machine, p.folder) === key)
       ?? list.find((p) => (p.machine ?? null) === (w.machine ?? null) && p.name === w.name)
@@ -719,42 +777,75 @@ export default class Spaces extends View {
     try {
       let top = prev?._top ?? null;
       let repo = prev?._repo ?? null;
-      let branchRes = null;
+      let gitDir = prev?._gitDir ?? null;
+      let fullRef = null;
 
       if (top && repo) {
-        branchRes = await exec("git", ["--no-optional-locks", "symbolic-ref", "-q", "HEAD"], { cwd, on });
-        // Exit code 1 means detached HEAD (still a git repo); anything else (e.g. 128) re-verifies repo root.
-        if (branchRes.code !== 0 && branchRes.code !== 1) {
-          top = null;
-          repo = null;
-          branchRes = null;
+        const localHead = !on && gitDir ? await readLocalHead(gitDir) : null;
+        if (localHead?.ok) {
+          fullRef = localHead.fullRef;
+        } else {
+          const branchRes = await exec("git", ["--no-optional-locks", "symbolic-ref", "-q", "HEAD"], { cwd, on });
+          if (branchRes.code === 0) fullRef = branchRes.stdout.trim();
+          else if (branchRes.code === 1) fullRef = "";
+          else {
+            top = null;
+            repo = null;
+            gitDir = null;
+          }
         }
       }
 
       if (!top || !repo) {
-        // Ref-only reads avoid scanning the worktree or waking its index watch.
-        // Two reads: a folder name may itself contain a newline.
-        const [r, common] = await both(
-          exec("git", ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
-          exec("git", ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+        // Ref-only read avoids scanning the worktree or waking its index watch.
+        // Try a single rev-parse first; fall back to separate calls only if a path contains a newline.
+        const combined = await exec(
+          "git",
+          ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--git-dir"],
+          { cwd, on },
         );
-        if (r.code !== 0 || common.code !== 0) {
-          // Only git's own "no" is remembered as no repo; anything else is asked again.
-          if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+        if (combined.code !== 0) {
+          if (!NON_WORKTREE_RE.test(combined.stderr ?? "")) {
             this.unsure.add(key);
             this.git[key] ??= null;
-          } else this.git[key] = null;
+          } else {
+            this.git[key] = null;
+          }
           return !hadKey || prev !== this.git[key];
         }
-        // The repo's own .git folder names it; a worktree's top differs from it.
-        top = r.stdout.replace(/\n$/, "");
-        repo = common.stdout.replace(/\n$/, "");
+        const lines = combined.stdout.replace(/\n$/, "").split("\n");
+        if (lines.length === 3 && lines[0] && lines[1] && lines[2]) {
+          [top, repo, gitDir] = lines;
+        } else {
+          const [r, common] = await both(
+            exec("git", ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
+            exec("git", ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+          );
+          if (r.code !== 0 || common.code !== 0) {
+            const errText = r.code !== 0 ? r.stderr : common.stderr;
+            if (!NON_WORKTREE_RE.test(errText ?? "")) {
+              this.unsure.add(key);
+              this.git[key] ??= null;
+            } else {
+              this.git[key] = null;
+            }
+            return !hadKey || prev !== this.git[key];
+          }
+          top = r.stdout.replace(/\n$/, "");
+          repo = common.stdout.replace(/\n$/, "");
+          gitDir = null;
+        }
       }
 
-      if (!branchRes) {
-        branchRes = await exec("git", ["--no-optional-locks", "symbolic-ref", "-q", "HEAD"], { cwd, on });
+      if (fullRef === null) {
+        const localHead = !on && gitDir ? await readLocalHead(gitDir) : null;
+        if (localHead?.ok) {
+          fullRef = localHead.fullRef;
+        } else {
+          const branchRes = await exec("git", ["--no-optional-locks", "symbolic-ref", "-q", "HEAD"], { cwd, on });
+          fullRef = branchRes.code === 0 ? branchRes.stdout.trim() : "";
+        }
       }
-      const fullRef = branchRes.code === 0 ? branchRes.stdout.trim() : "";
       let ahead = 0, behind = 0;
       if (fullRef) {
         const track = await exec("git", ["--no-optional-locks", "for-each-ref", "--format=%(upstream:track,nobracket)", fullRef], { cwd, on });
@@ -770,6 +861,7 @@ export default class Spaces extends View {
         linked: repo !== `${top}/.git`,
         _top: top,
         _repo: repo,
+        _gitDir: gitDir,
       };
       this.git[key] = info;
       if (!on) this.watch(repo, cx);
@@ -790,18 +882,20 @@ export default class Spaces extends View {
       let current = pending;
       try {
         for (;;) {
-          await current;
+          const paths = await current;
           if (this.watching.get(repo) !== current) return;
           const mine = JSON.stringify([null, repo]);
           const hasKeys = Object.keys(this.git).some((k) => this.git[k]?.repo === mine);
           if (!hasKeys) break;
-          const seq = (this.watchTimers.get(repo) ?? 0) + 1;
-          this.watchTimers.set(repo, seq);
-          cx.timer.after(WATCH_DEBOUNCE, (cx2) => {
-            if (this.watchTimers.get(repo) !== seq) return;
-            const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);
-            if (keys.length) this.refreshGit(keys, cx2);
-          });
+          if (isRelevantGitChange(paths, repo)) {
+            const seq = (this.watchTimers.get(repo) ?? 0) + 1;
+            this.watchTimers.set(repo, seq);
+            cx.timer.after(WATCH_DEBOUNCE, (cx2) => {
+              if (this.watchTimers.get(repo) !== seq) return;
+              const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);
+              if (keys.length) this.refreshGit(keys, cx2);
+            });
+          }
           current = watchFolder(repo);
           this.watching.set(repo, current);
         }
@@ -875,20 +969,22 @@ export default class Spaces extends View {
     // write can lose a sync conflict: allow the echo to settle before retrying.
     const order = sp.map(w => w.id);
     const target = out.map(r => r.w.id);
-    const key = JSON.stringify([order, target, ms]);
     if (order.every((id, i) => id === target[i])) {
       this.ordering = null;
-    } else if (this.ordering?.key !== key || this.orderingDue(Date.now())) {
-      const moved = new Set();
-      this.ordering = { key, at: Date.now(), machines: [] };
-      for (let i = 0; i < out.length; i++) {
-        const from = order.indexOf(out[i].w.id);
-        if (from === i) continue;
-        run("space.move", { id: out[i].w.id, index: i + 1 });
-        moved.add(out[i].w.machine ?? null);
-        order.splice(i, 0, order.splice(from, 1)[0]);
+    } else {
+      const key = JSON.stringify([order, target, ms]);
+      if (this.ordering?.key !== key || this.orderingDue(Date.now())) {
+        const moved = new Set();
+        this.ordering = { key, at: Date.now(), machines: [] };
+        for (let i = 0; i < out.length; i++) {
+          const from = order.indexOf(out[i].w.id);
+          if (from === i) continue;
+          run("space.move", { id: out[i].w.id, index: i + 1 });
+          moved.add(out[i].w.machine ?? null);
+          order.splice(i, 0, order.splice(from, 1)[0]);
+        }
+        this.ordering.machines = [...moved];
       }
-      this.ordering.machines = [...moved];
     }
     return out.filter(r => this.shown.has(r.w.id));
   }
@@ -2700,8 +2796,19 @@ export default class Spaces extends View {
   render() {
     if (this.overlay) return this.overlay.render();
     // Read once here; handlers and timers, which run later, read afresh.
+    const pinned = this.pinnedList();
+    const pinnedByKey = new Map();
+    const pinnedByName = new Map();
+    for (const p of pinned) {
+      const k = pinKey(p.machine, p.folder);
+      if (!pinnedByKey.has(k)) pinnedByKey.set(k, p);
+      const nk = `${p.machine ?? ""}|${p.name}`;
+      if (!pinnedByName.has(nk)) pinnedByName.set(nk, p);
+    }
     this.reads = {
-      pinned: this.pinnedList(),
+      pinned,
+      pinnedByKey,
+      pinnedByName,
       appearances: loadAppearances(),
       autoIcons: getAutoIcons(),
       machines: machines(),

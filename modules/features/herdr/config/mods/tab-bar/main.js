@@ -27,10 +27,42 @@ function tabDisplayName(tab, pane) {
 }
 
 // The Linear issue a tab works on, by its panes' branch (as linear-panel links them).
+const issueIndexCache = new WeakMap();
+function getIssueIndex(issues) {
+  let idx = issueIndexCache.get(issues);
+  if (idx) return idx;
+  const byBranch = new Map();
+  const list = [];
+  for (const i of issues) {
+    const id = i?.identifier;
+    if (!id) continue;
+    const br = (i.branchName ?? "").toLowerCase();
+    if (br && !byBranch.has(br)) byBranch.set(br, id);
+    list.push({ id, idLower: id.toLowerCase() });
+  }
+  idx = { byBranch, list };
+  issueIndexCache.set(issues, idx);
+  return idx;
+}
+
 function issueOf(tabPanes, issues) {
-  const branches = tabPanes.filter((p) => p.branch).map((p) => p.branch.toLowerCase());
-  if (!branches.length) return null;
-  return issues.find((i) => branches.some((b) => b === (i.branchName ?? "").toLowerCase() || b.includes(i.identifier.toLowerCase())))?.identifier ?? null;
+  if (!issues?.length) return null;
+  let branches = null;
+  for (const p of tabPanes) {
+    if (p.branch) (branches ??= []).push(p.branch.toLowerCase());
+  }
+  if (!branches) return null;
+  const { byBranch, list } = getIssueIndex(issues);
+  for (const b of branches) {
+    const exact = byBranch.get(b);
+    if (exact) return exact;
+  }
+  for (const item of list) {
+    for (const b of branches) {
+      if (b.includes(item.idLower)) return item.id;
+    }
+  }
+  return null;
 }
 
 function subAgentStatus(k, agentStatuses) {

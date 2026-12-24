@@ -165,6 +165,22 @@ query($owner:String!, $name:String!, $first:Int!, $after:String) {{
 }}
 """
 
+GQL_DELTA_BOTH = f"""
+query($owner:String!, $name:String!, $prFirst:Int!, $issFirst:Int!) {{
+  repository(owner:$owner, name:$name) {{
+    openIssues: issues(states:OPEN) {{ totalCount }}
+    pullRequests(first:$prFirst, orderBy:{{field:UPDATED_AT, direction:DESC}}) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{ {PR_HISTORY_FIELDS} }}
+    }}
+    issues(first:$issFirst, orderBy:{{field:UPDATED_AT, direction:DESC}}) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{ {ISSUE_FIELDS} }}
+    }}
+  }}
+}}
+"""
+
 GQL_BACKFILL_PRS = f"""
 query($owner:String!, $name:String!, $first:Int!, $after:String) {{
   repository(owner:$owner, name:$name) {{
@@ -720,24 +736,64 @@ def normalize_issue(node: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def upsert_items(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> None:
+_ITEM_COMPARE_COLS = (
+    "kind",
+    "state",
+    "draft",
+    "locked",
+    "title",
+    "body",
+    "url",
+    "author",
+    "assignees_json",
+    "review_requests_json",
+    "labels_json",
+    "labels_text",
+    "milestone",
+    "branch",
+    "base",
+    "additions",
+    "deletions",
+    "comments_count",
+    "review_decision",
+    "ci",
+    "checks_json",
+    "failed_json",
+    "stack_json",
+    "linked_prs_json",
+    "parent_number",
+    "sub_total",
+    "sub_completed",
+    "updated_ms",
+    "closed_at",
+    "merged_at",
+)
+_ITEM_SELECT_SQL = f"SELECT {', '.join(_ITEM_COMPARE_COLS)} FROM items WHERE number = ?"
+
+
+def _item_unchanged(existing: sqlite3.Row, row: dict[str, Any]) -> bool:
+    for col in _ITEM_COMPARE_COLS:
+        if existing[col] != row[col]:
+            return False
+    return True
+
+
+def upsert_items(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> int:
     if not rows:
-        return
+        return 0
+    written = 0
     for r in rows:
         num = r["number"]
+        existing = conn.execute(_ITEM_SELECT_SQL, (num,)).fetchone()
         # A sync that began before an edit may finish after the edit's own upsert: keep the newer row.
-        if r["updated_ms"]:
-            stored = conn.execute("SELECT updated_ms FROM items WHERE number = ?", (num,)).fetchone()
-            if stored and (stored["updated_ms"] or 0) > r["updated_ms"]:
-                continue
-        if r.get("_preserve_ci"):
-            prev = conn.execute(
-                "SELECT ci, checks_json, failed_json FROM items WHERE number = ?", (num,)
-            ).fetchone()
-            if prev:
-                r["ci"] = prev["ci"]
-                r["checks_json"] = prev["checks_json"]
-                r["failed_json"] = prev["failed_json"]
+        if existing and r["updated_ms"] and (existing["updated_ms"] or 0) > r["updated_ms"]:
+            continue
+        if existing and r.get("_preserve_ci"):
+            r["ci"] = existing["ci"]
+            r["checks_json"] = existing["checks_json"]
+            r["failed_json"] = existing["failed_json"]
+        if existing and _item_unchanged(existing, r):
+            continue
 
         conn.execute(
             """
@@ -795,16 +851,30 @@ def upsert_items(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> None:
                 "INSERT OR IGNORE INTO refs(from_number, to_number, kind) VALUES(?, ?, ?)",
                 ref_rows,
             )
+        written += 1
+    return written
 
 
-def upsert_comments(conn: sqlite3.Connection, comments: list[dict[str, Any]]) -> None:
+def upsert_comments(conn: sqlite3.Connection, comments: list[dict[str, Any]]) -> int:
     if not comments:
-        return
+        return 0
+    written = 0
     for c in comments:
         cid = str(c["id"])
         item_num = int(c["item_number"])
         author = str(c.get("author") or "")
         body = str(c.get("body") or "")
+        updated_at = c.get("updated_at") or ""
+        existing = conn.execute(
+            "SELECT author, body, updated_at FROM comments WHERE id = ?", (cid,)
+        ).fetchone()
+        if (
+            existing
+            and existing["author"] == author
+            and existing["body"] == body
+            and existing["updated_at"] == updated_at
+        ):
+            continue
         conn.execute(
             """
             INSERT INTO comments(id, item_number, author, body, created_at, updated_at)
@@ -812,7 +882,7 @@ def upsert_comments(conn: sqlite3.Connection, comments: list[dict[str, Any]]) ->
             ON CONFLICT(id) DO UPDATE SET
               author=excluded.author, body=excluded.body, updated_at=excluded.updated_at
             """,
-            (cid, item_num, author, body, c.get("created_at") or "", c.get("updated_at") or ""),
+            (cid, item_num, author, body, c.get("created_at") or "", updated_at),
         )
         conn.execute("DELETE FROM comments_fts WHERE comment_id = ?", (cid,))
         conn.execute(
@@ -825,6 +895,8 @@ def upsert_comments(conn: sqlite3.Connection, comments: list[dict[str, Any]]) ->
                 "INSERT OR IGNORE INTO refs(from_number, to_number, kind) VALUES(?, ?, ?)",
                 ref_rows,
             )
+        written += 1
+    return written
 
 
 # ---------------------------------------------------------------------------
@@ -931,10 +1003,9 @@ def fetch_all_open(
 
 
 def _fetch_delta_prs(
-    owner: str, name: str, since_ms: int, cwd: str | None, max_pages: int = 4
+    owner: str, name: str, since_ms: int, cwd: str | None, max_pages: int = 4, cursor: str | None = None
 ) -> list[dict[str, Any]]:
     pr_rows: list[dict[str, Any]] = []
-    cursor = None
     for _ in range(max_pages):
         parsed = run_graphql(
             GQL_DELTA_PRS, {"owner": owner, "name": name, "first": 50, "after": cursor}, cwd=cwd
@@ -955,10 +1026,9 @@ def _fetch_delta_prs(
 
 
 def _fetch_delta_issues(
-    owner: str, name: str, since_ms: int, cwd: str | None, max_pages: int = 4
+    owner: str, name: str, since_ms: int, cwd: str | None, max_pages: int = 4, cursor: str | None = None
 ) -> list[dict[str, Any]]:
     iss_rows: list[dict[str, Any]] = []
-    cursor = None
     for _ in range(max_pages):
         parsed = run_graphql(
             GQL_DELTA_ISSUES, {"owner": owner, "name": name, "first": 50, "after": cursor}, cwd=cwd
@@ -976,6 +1046,45 @@ def _fetch_delta_issues(
             break
         cursor = pi["endCursor"]
     return iss_rows
+
+
+def _fetch_delta_combined(
+    owner: str, name: str, since_ms: int, cwd: str | None, max_pages: int = 4
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Fetch first page of recently updated PRs + issues + open issue count in one GraphQL call."""
+    parsed = run_graphql(
+        GQL_DELTA_BOTH,
+        {"owner": owner, "name": name, "prFirst": 30, "issFirst": 30},
+        cwd=cwd,
+    )
+    repo = (parsed.get("data") or {}).get("repository") or {}
+    iss_open_total = int((repo.get("openIssues") or {}).get("totalCount") or 0)
+
+    pr_conn = repo.get("pullRequests") or {}
+    pr_rows: list[dict[str, Any]] = []
+    pr_stop = False
+    for n in [x for x in (pr_conn.get("nodes") or []) if x]:
+        if parse_iso_ms(n.get("updatedAt")) < since_ms:
+            pr_stop = True
+            break
+        pr_rows.append(normalize_pr(n, preserve_ci=True))
+    pr_pi = pr_conn.get("pageInfo") or {}
+    if not pr_stop and max_pages > 1 and pr_pi.get("hasNextPage") and pr_pi.get("endCursor"):
+        pr_rows.extend(_fetch_delta_prs(owner, name, since_ms, cwd, max_pages - 1, cursor=pr_pi["endCursor"]))
+
+    iss_conn = repo.get("issues") or {}
+    iss_rows: list[dict[str, Any]] = []
+    iss_stop = False
+    for n in [x for x in (iss_conn.get("nodes") or []) if x]:
+        if parse_iso_ms(n.get("updatedAt")) < since_ms:
+            iss_stop = True
+            break
+        iss_rows.append(normalize_issue(n))
+    iss_pi = iss_conn.get("pageInfo") or {}
+    if not iss_stop and max_pages > 1 and iss_pi.get("hasNextPage") and iss_pi.get("endCursor"):
+        iss_rows.extend(_fetch_delta_issues(owner, name, since_ms, cwd, max_pages - 1, cursor=iss_pi["endCursor"]))
+
+    return pr_rows, iss_rows, iss_open_total
 
 
 def sync_delta_since(
@@ -1882,19 +1991,38 @@ def cmd_sync(args: argparse.Namespace) -> int:
             sync_started_iso = iso_now()
             last_c = (get_meta(conn, "last_comments_sync_at") or prev_sync_iso) if prev_sync_iso else ""
             since_ms = max(0, parse_iso_ms(prev_sync_iso) - 15_000) if prev_sync_iso else 0
+            open_iss_synced = int(get_meta(conn, "open_issues_synced_at", "0") or 0)
+            need_full_open_issues = (
+                mode == "full"
+                or not prev_sync_iso
+                or not open_iss_synced
+                or (now_ms() - open_iss_synced) > 30 * 60_000
+            )
 
             # Run independent GitHub API queries concurrently; keep all SQLite writes on the main thread.
-            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 open_pr_fut = pool.submit(_fetch_open_prs, owner, name, args.cwd)
-                open_iss_fut = pool.submit(_fetch_open_issues, owner, name, args.cwd)
-                delta_pr_fut = pool.submit(_fetch_delta_prs, owner, name, since_ms, args.cwd) if prev_sync_iso else None
-                delta_iss_fut = pool.submit(_fetch_delta_issues, owner, name, since_ms, args.cwd) if prev_sync_iso else None
-                comments_fut = pool.submit(_fetch_comments_incremental, owner, name, last_c, args.cwd) if prev_sync_iso else None
+                open_iss_fut = (
+                    pool.submit(_fetch_open_issues, owner, name, args.cwd) if need_full_open_issues else None
+                )
+                delta_fut = (
+                    pool.submit(_fetch_delta_combined, owner, name, since_ms, args.cwd) if prev_sync_iso else None
+                )
+                comments_fut = (
+                    pool.submit(_fetch_comments_incremental, owner, name, last_c, args.cwd) if prev_sync_iso else None
+                )
 
                 pr_total, open_prs = open_pr_fut.result()
-                iss_total, open_issues = open_iss_fut.result()
-                delta_prs = delta_pr_fut.result() if delta_pr_fut else []
-                delta_issues = delta_iss_fut.result() if delta_iss_fut else []
+                open_issues: list[dict[str, Any]] = []
+                iss_total: int | None = None
+                if open_iss_fut is not None:
+                    iss_total, open_issues = open_iss_fut.result()
+                delta_prs: list[dict[str, Any]] = []
+                delta_issues: list[dict[str, Any]] = []
+                if delta_fut is not None:
+                    delta_prs, delta_issues, delta_iss_total = delta_fut.result()
+                    if iss_total is None:
+                        iss_total = delta_iss_total
                 comments_res: tuple[list[dict[str, Any]], str] | None = None
                 if comments_fut is not None:
                     with contextlib.suppress(Exception):
@@ -1905,9 +2033,13 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
             with conn:
                 upsert_items(conn, open_prs)
-                upsert_items(conn, open_issues)
+                if open_issues:
+                    upsert_items(conn, open_issues)
                 set_meta(conn, "pr_open_total", pr_total)
-                set_meta(conn, "issue_open_total", iss_total)
+                if iss_total is not None:
+                    set_meta(conn, "issue_open_total", iss_total)
+                if need_full_open_issues:
+                    set_meta(conn, "open_issues_synced_at", now_ms())
                 if prev_sync_iso:
                     if delta_prs:
                         upsert_items(conn, delta_prs)
@@ -1924,7 +2056,27 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
             if prev_sync_iso:
                 reconcile_stale_open(conn, "pr", open_pr_nums, pr_total, owner, name, args.cwd)
-                reconcile_stale_open(conn, "issue", open_iss_nums, iss_total, owner, name, args.cwd)
+                if need_full_open_issues and iss_total is not None:
+                    reconcile_stale_open(conn, "issue", open_iss_nums, iss_total, owner, name, args.cwd)
+                elif iss_total is not None:
+                    db_open_iss = conn.execute(
+                        "SELECT COUNT(*) FROM items WHERE kind = 'issue' AND state = 'OPEN'"
+                    ).fetchone()[0]
+                    if db_open_iss != iss_total and iss_total <= 500:
+                        full_iss_total, full_open_issues = _fetch_open_issues(owner, name, args.cwd)
+                        with conn:
+                            upsert_items(conn, full_open_issues)
+                            set_meta(conn, "issue_open_total", full_iss_total)
+                            set_meta(conn, "open_issues_synced_at", now_ms())
+                        reconcile_stale_open(
+                            conn,
+                            "issue",
+                            {i["number"] for i in full_open_issues},
+                            full_iss_total,
+                            owner,
+                            name,
+                            args.cwd,
+                        )
 
             with conn:
                 set_meta(conn, "last_sync_at", sync_started_iso)

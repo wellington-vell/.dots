@@ -29,6 +29,8 @@ const THUMB_H = 112;
 const THUMB_MIN_W = 108;
 const THUMB_MAX_W = 206;
 
+const withAlpha = (color, aa) => (typeof color === "string" && color.startsWith("#") && color.length >= 7 ? color.slice(0, 7) + aa : color);
+
 function shortPath(p) {
   const s = String(p || "");
   const h = home();
@@ -492,7 +494,7 @@ export default class ImageStrip extends View {
               .px(5)
               .py(1)
               .rounded(4)
-              .bg(t.accent + "24")
+              .bg(withAlpha(t.accent, "24"))
               .text_size(10)
               .font_semibold()
               .text_color(t.accent)
@@ -524,7 +526,7 @@ export default class ImageStrip extends View {
                 .bg(t.hover)
                 .text_size(10.5)
                 .text_color(t.foreground)
-                .hover((s) => s.bg(t.accent + "30").text_color(t.accent))
+                .hover((s) => s.bg(withAlpha(t.accent, "30")).text_color(t.accent))
                 .tooltip("Compare last 2 images side-by-side (or Alt+Click any two)")
                 .on_click((_e, cx2) => {
                   this.comparePick = null;
@@ -629,14 +631,14 @@ export default class ImageStrip extends View {
                 .w_full()
                 .h(4)
                 .rounded(2)
-                .bg(t.border + "66")
+                .bg(withAlpha(t.border, "66"))
                 .child(
                   div()
                     .h(4)
                     .w(thumbW)
                     .ml(thumbLeft)
                     .rounded(2)
-                    .bg(isDragging && this.drag?.mode === "track" ? t.accent : t.dim + "aa")
+                    .bg(isDragging && this.drag?.mode === "track" ? t.accent : withAlpha(t.dim, "aa"))
                     .hover((s) => s.bg(t.accent)),
                 ),
             ),

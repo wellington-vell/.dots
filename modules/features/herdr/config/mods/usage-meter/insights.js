@@ -304,6 +304,7 @@ export function analyzeBottlenecks({
   rollups = null,
   history = [],
   agentsList = [],
+  summaryOnly = false,
 } = {}) {
   const r = rollups && rollups.samples > 0 ? rollups : null;
   const s = r?.sums ?? {};
@@ -531,6 +532,15 @@ export function analyzeBottlenecks({
 
   factors.sort((a, b) => b.score - a.score);
   const top = factors[0] ?? null;
+
+  if (summaryOnly) {
+    const headline = !top
+      ? "Collecting local telemetry…"
+      : top.level === "ok"
+        ? "Balanced — no active bottleneck"
+        : `${top.label} (${top.valueText})`;
+    return { top, headline };
+  }
 
   // Concurrency buckets (0, 1, 2, 3+ working agents)
   const concurrency = CONCURRENCY_BUCKETS.map(({ key, label }) => {

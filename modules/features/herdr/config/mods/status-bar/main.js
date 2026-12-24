@@ -1,5 +1,6 @@
 // Status bar, and the layout's only fetcher: the other mods read what it writes to shared state.
 
+import * as fs from "fs/promises";
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, agents, panes, focused, theme, run, exec, hc, keys, window, shared, setShared, appHome, nextCommand, openOverlay, checking, notify } from "herdr";
@@ -15,8 +16,51 @@ import { runSmoothTerminalJump } from "./lib/terminal-jump.js";
 
 const REVIEWS_EVERY = 5 * 60_000;
 const GH_PAGE_SIZE = 30;
-const SYSTEM_ACTIVE_MS = 10_000;
-const SYSTEM_INACTIVE_MS = 30_000;
+const SYSTEM_ACTIVE_MS = 15_000;
+const SYSTEM_INACTIVE_MS = 45_000;
+const SLUG_CACHE_TTL = 15 * 60_000;
+const gitSlugCache = globalThis[Symbol.for("herdr.gitSlugs.v1")] ??= new Map();
+
+function parseOriginUrlFromGitConfig(text) {
+  if (!text) return null;
+  let inOrigin = false;
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    if (line.startsWith("[")) {
+      inOrigin = /^\[remote\s+"origin"\]$/i.test(line);
+      continue;
+    }
+    if (inOrigin) {
+      const m = /^url\s*=\s*(.+)$/.exec(line);
+      if (m) return m[1].trim();
+    }
+  }
+  return null;
+}
+
+async function readLocalOriginUrl(repo) {
+  try {
+    let gitDir = `${repo}/.git`;
+    const dotGit = await fs.readFile(gitDir, "utf8").catch(() => null);
+    if (dotGit) {
+      const m = /^gitdir:\s*(.+)$/m.exec(dotGit);
+      if (m) {
+        const target = m[1].trim();
+        gitDir = target.startsWith("/") ? target : `${repo}/${target}`;
+        const common = await fs.readFile(`${gitDir}/commondir`, "utf8").catch(() => null);
+        if (common?.trim()) {
+          const c = common.trim();
+          gitDir = c.startsWith("/") ? c : `${gitDir}/${c}`;
+        }
+      }
+    }
+    const cfg = await fs.readFile(`${gitDir}/config`, "utf8");
+    return { read: true, url: parseOriginUrlFromGitConfig(cfg) };
+  } catch {
+    return { read: false, url: null };
+  }
+}
 
 function stableRepoSnapshot(entry) {
   if (!entry) return null;
@@ -327,7 +371,7 @@ export default class CcStatus extends View {
     cx.spawn(async () => {
       const next = await sample().catch(() => null);
       this.sampling = false;
-      const published = next ? { ...next, window: WINDOW } : null;
+      const published = next ? { ...next, window: next.window ?? WINDOW } : null;
       const readingChanged = !same(published, this.system ?? null);
       if (readingChanged) {
         this.system = published;
@@ -357,7 +401,7 @@ export default class CcStatus extends View {
   tick(cx) {
     const st = this.settings, now = Date.now();
     cx.spawn(async () => { await this.readSettings(); });
-    this.usage(cx);
+    if (window()?.visible !== false) this.usage(cx);
     if (st.github.enabled && now - this.lastRun >= st.github.everyMin * 60_000) this.refresh(cx, false);
     const l = shared("hub.linear") ?? {};
     const linearStale = !Array.isArray(l.teams) || now - Math.max(l.at ?? 0, l.failedAt ?? 0, this.linearStarted ?? 0) >= st.linear.everyMin * 60_000;
@@ -504,14 +548,26 @@ export default class CcStatus extends View {
 
   async slugOf(repo) {
     if (!(repo in this.slugs)) {
-      const r = await exec("git", ["--no-optional-locks", "remote", "get-url", "origin"], { cwd: repo, timeout: 8_000 }).catch(() => null);
-      let slug = r?.code === 0 ? parseGithubSlug(r.stdout) : null;
-      if (!slug && r?.code === 0 && r.stdout.trim()) {
+      const cached = gitSlugCache.get(repo);
+      if (cached && Date.now() - cached.at < SLUG_CACHE_TTL) {
+        this.slugs[repo] = cached.slug;
+        return cached.slug;
+      }
+      const local = await readLocalOriginUrl(repo);
+      let originUrl = local.read ? local.url : null;
+      if (!local.read) {
+        const r = await exec("git", ["--no-optional-locks", "remote", "get-url", "origin"], { cwd: repo, timeout: 8_000 }).catch(() => null);
+        originUrl = r?.code === 0 ? r.stdout.trim() : null;
+      }
+      let slug = originUrl ? parseGithubSlug(originUrl) : null;
+      if (!slug && originUrl) {
         // Only fall back to `gh repo view` when an origin remote exists (e.g. GHE or SSH alias),
         // skipping pure local repos that have no origin remote at all.
         const rv = await exec("gh", ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], { cwd: repo, timeout: 15_000 }).catch(() => null);
         if (rv?.code === 0 && rv.stdout.trim()) slug = rv.stdout.trim();
       }
+      if (gitSlugCache.size > 128) gitSlugCache.clear();
+      gitSlugCache.set(repo, { slug, at: Date.now() });
       this.slugs[repo] = slug;
     }
     return this.slugs[repo];

@@ -3,7 +3,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { agents, appHome, panes, readTextFile, spaces, shared, setShared, settings, theme, run, props, openOverlay, closeOverlay, knownAgents, checking } from "herdr";
+import { agents, appHome, panes, readTextFile, spaces, shared, setShared, settings, theme, run, props, openOverlay, closeOverlay, knownAgents, checking, window } from "herdr";
 import { narrow, openTabOrSpace } from "./lib/workspace.js";
 import { lastTelemetryAgents, nextReading, resetTelemetry, systemReading, telemetrySnapshot } from "./lib/system-feed.js";
 import { analyzeBottlenecks, buildInsightsReviewTask, renderInsightsDashboard } from "./insights.js";
@@ -111,11 +111,27 @@ export default class Usage extends View {
     this.open = saved.open !== false;
     this.analysisCache = null;
     this.collapsed = saved.collapsed && typeof saved.collapsed === "object" ? saved.collapsed : {};
+    this.closed = false;
+    this.closingOuter = false;
+    this._outerSeq = 0;
+    this.closingProv = new Set();
+    this._provSeq = {};
+    this._lastSidebarSig = null;
     if (this.isPicker) return;
-    cx.timer.every(60_000, (cx) => cx.notify());
+    cx.timer.every(60_000, (cx) => {
+      if (this.closed || window()?.visible === false) return;
+      if (this.isDashboard || (this.open && !narrow())) cx.notify();
+    });
     cx.spawn(async (cx) => {
-      for (;;) {
+      while (!this.closed) {
         await nextReading();
+        if (this.closed) break;
+        if (!this.isDashboard) {
+          if (window()?.visible === false) continue;
+          const sig = this.sidebarReadingSig();
+          if (sig === this._lastSidebarSig) continue;
+          this._lastSidebarSig = sig;
+        }
         cx.notify();
       }
     });
@@ -141,7 +157,22 @@ export default class Usage extends View {
   }
 
   close() {
+    this.closed = true;
     try { this.scroll?.release(); } catch {}
+  }
+
+  sidebarReadingSig() {
+    const sys = systemReading();
+    if (!sys) return "null";
+    const ag = lastTelemetryAgents();
+    let blocked = 0, working = 0;
+    if (Array.isArray(ag)) {
+      for (const a of ag) {
+        if (a?.status === "blocked" || a?.status === "error") blocked++;
+        else if (a?.status === "working") working++;
+      }
+    }
+    return `${sys.cpu}|${sys.gpu ?? ""}|${sys.ram}|${sys.disk ?? ""}|${sys.cpuTemp ?? ""}|${sys.pressure ?? 1}|${sys.vramPct ?? ""}|${sys.usedGb ?? ""}|${sys.gpuTemp ?? ""}|${blocked}:${working}`;
   }
 
   selectedReviewAgent() {
@@ -278,16 +309,28 @@ export default class Usage extends View {
   toggleAll(cx) {
     this.open = !this.open;
     this.saveUi();
+    const seq = ++this._outerSeq;
+    if (!this.open) {
+      this.closingOuter = true;
+      cx.timer.after(ANIM_H.duration + 25, (cx2) => {
+        if (this._outerSeq === seq) {
+          this.closingOuter = false;
+          cx2.notify();
+        }
+      });
+    } else {
+      this.closingOuter = false;
+    }
     cx.notify();
   }
 
-  getAnalysis(sys, agentsList) {
+  getAnalysis(sys, agentsList, { summaryOnly = false } = {}) {
     const { history, rollups } = telemetrySnapshot();
-    const minuteBucket = Math.floor(Date.now() / 60_000);
+    const minuteBucket = summaryOnly ? 0 : Math.floor(Date.now() / 60_000);
     const agentSig = Array.isArray(agentsList)
       ? `${agentsList.length}:${agentsList.map((a) => `${a.address}=${a.status}`).join(",")}`
       : "";
-    const key = `${rollups?.samples ?? 0}|${rollups?.updatedAt ?? 0}|${history.length}|${minuteBucket}|${agentSig}`;
+    const key = `${summaryOnly ? "s" : "f"}|${rollups?.samples ?? 0}|${rollups?.updatedAt ?? 0}|${summaryOnly ? 0 : history.length}|${minuteBucket}|${agentSig}`;
     if (this.analysisCache && this.analysisCache.sys === sys && this.analysisCache.key === key) {
       return this.analysisCache.value;
     }
@@ -296,14 +339,28 @@ export default class Usage extends View {
       rollups,
       history,
       agentsList: agentsList ?? [],
+      summaryOnly,
     });
     this.analysisCache = { sys, key, value };
     return value;
   }
 
   toggleProvider(key, cx) {
-    this.collapsed[key] = !this.collapsed[key];
+    const nextFolded = !this.collapsed[key];
+    this.collapsed[key] = nextFolded;
     this.saveUi();
+    const seq = (this._provSeq[key] = (this._provSeq[key] ?? 0) + 1);
+    if (nextFolded) {
+      this.closingProv.add(key);
+      cx.timer.after(ANIM_H.duration + 25, (cx2) => {
+        if (this._provSeq[key] === seq) {
+          this.closingProv.delete(key);
+          cx2.notify();
+        }
+      });
+    } else {
+      this.closingProv.delete(key);
+    }
     cx.notify();
   }
 
@@ -391,7 +448,7 @@ export default class Usage extends View {
       : 0;
 
     // In collapsed rail mode, Insights isn't rendered so skip bottleneck analysis.
-    const analysis = collapsed ? null : this.getAnalysis(sys, lastTelemetryAgents() ?? []);
+    const analysis = collapsed ? null : this.getAnalysis(sys, lastTelemetryAgents() ?? [], { summaryOnly: true });
 
     // Resize the layout slot: expand immediately (so inner drawer glides up inside the slot),
     // and shrink after the collapse animation finishes so the drawer glides smoothly down first.
@@ -584,9 +641,10 @@ export default class Usage extends View {
               .opacity(this.open ? 1 : 0)
               .transition("height", ANIM_H)
               .transition("opacity", ANIM_O)
-              .child(
+              .when(this.open || this.closingOuter, (body) => body.child(
                 v_flex().w_full().px(14).pb(PAD_B).gap(GAP).children(shown.map((a) => {
                   const folded = Boolean(this.collapsed[a.key]);
+                  const showProvRows = !folded || this.closingProv.has(a.key);
                   const info = summaryInfo(a.key, data[a.key]);
                   const err = data[a.key].error;
                   const errTip = data[a.key].errorTip || err;
@@ -612,10 +670,12 @@ export default class Usage extends View {
                         .opacity(folded ? 0 : 1)
                         .transition("height", ANIM_H)
                         .transition("opacity", ANIM_O)
-                        .child(v_flex().w_full().pt(4).gap(BAR_GAP).children(ws.map((w, n) => bar(a.key, w, `${a.key}-${n}`))))
+                        .when(showProvRows, (pbody) => pbody.child(
+                          v_flex().w_full().pt(4).gap(BAR_GAP).children(ws.map((w, n) => bar(a.key, w, `${a.key}-${n}`))),
+                        ))
                     ));
                 }))
-              )
+              ))
           ))
       );
   }

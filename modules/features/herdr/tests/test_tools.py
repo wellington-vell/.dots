@@ -184,6 +184,17 @@ class GhCache(Temporary):
         self.assertEqual(self.numbers("issues", "rows"), [])
         self.assertEqual(self.numbers("issues", "renamed"), [3])
 
+    def test_upsert_skips_unchanged_items_and_comments(self):
+        same_issue = cache.normalize_issue(
+            node(3, "Import loses rows", author={"login": "ana"}, assignees={"nodes": [{"login": "me"}]})
+        )
+        self.assertEqual(cache.upsert_items(self.db, [same_issue]), 0)
+        comment = {"id": "c1", "item_number": 3, "author": "ana", "body": "hello", "created_at": "2026-01-03T00:00:00Z", "updated_at": "2026-01-03T00:00:00Z"}
+        self.assertEqual(cache.upsert_comments(self.db, [comment]), 1)
+        self.assertEqual(cache.upsert_comments(self.db, [comment]), 0)
+        changed_comment = {**comment, "body": "updated", "updated_at": "2026-01-03T00:05:00Z"}
+        self.assertEqual(cache.upsert_comments(self.db, [changed_comment]), 1)
+
     def test_a_light_update_keeps_the_known_check_results(self):
         contexts = {"nodes": [{"name": "unit", "conclusion": "FAILURE"}]}
         full = node(1, "x", commits={"nodes": [{"commit": {"statusCheckRollup": {"contexts": contexts}}}]})

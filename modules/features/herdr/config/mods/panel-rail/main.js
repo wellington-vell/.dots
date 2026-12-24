@@ -90,17 +90,24 @@ export default class Rail extends View {
     this.refreshQueued = false;
     this.refreshQueuedForce = false;
     this.windowActive = true;
+    this.closed = false;
     if (checking()) return;
     this.scheduleRefresh(cx, true);
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
     this.refreshExtra(cx);
     cx.timer.every(5000, (cx) => this.refreshExtra(cx));
     cx.spawn(async (cx) => {
-      for (;;) {
+      while (!this.closed) {
         await nextChanges();
+        if (this.closed) break;
         cx.notify();
       }
     });
+  }
+
+  close() {
+    this.closed = true;
+    this.context?.watch?.pending?.cancel();
   }
 
   refreshExtra(cx) {
@@ -173,6 +180,7 @@ export default class Rail extends View {
         const root = await resolveGitRoot(cwd, on);
         if (!this.current(context)) return;
         if (!root) {
+          context.pollAt = Date.now() + 60_000;
           publishChanges(context.key, null, 0);
           return;
         }

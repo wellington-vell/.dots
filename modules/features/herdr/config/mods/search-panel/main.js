@@ -1,7 +1,7 @@
 // Project-wide search panel for Herdr (Ctrl+Shift+F), backed by ripgrep (`rg --json`).
 // Groups results by file with Material Icon Theme icons and opens matches at the exact line in file-view.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { exec, theme, props, nextCommand, shared } from "herdr";
 import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
@@ -133,6 +133,7 @@ export default class Search extends View {
     this.root = null;
     this.on = null;
     this.rootKey = "";
+    this.scroll = VirtualListScrollHandle.new();
 
     this.queryInput = InputState.new({ placeholder: "Search in project…" });
     this.queryInput.on("change", (_e, cx) => {
@@ -166,6 +167,7 @@ export default class Search extends View {
   close() {
     try { this.queryInput?.release(); } catch {}
     try { this.globInput?.release(); } catch {}
+    try { this.scroll?.release(); } catch {}
   }
 
   focusQuery(cx) {
@@ -336,52 +338,64 @@ export default class Search extends View {
       .on_click((_e, cx) => onClick(cx))
       .child(label);
 
-    const rows = [];
+    const entries = [];
+    const sizes = [];
     for (const file of this.files) {
       const isClosed = this.collapsed.has(file.path);
-      const iconPath = fileIcon(file.name, light, file.path);
-      rows.push(
-        h_flex()
-          .id(`sf-${file.path}`)
-          .h(26)
-          .flex_none()
-          .px(8)
-          .gap(6)
-          .items_center()
-          .rounded(6)
-          .cursor_pointer()
-          .hover((s) => s.bg(t.hover))
-          .tooltip(file.path)
-          .on_click((_e, cx) => this.toggleFile(file.path, cx))
-          .child(svg(`mods/files/chevron-${isClosed ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
-          .child(image(iconPath).size(15).flex_none())
-          .child(div().flex_none().text_size(12.5).font_medium().text_color(t.foreground).child(file.name))
-          .when(Boolean(file.dir), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(file.dir)))
-          .when(!file.dir, (el) => el.child(div().flex_1()))
-          .child(div().px(5).h(16).flex().items_center().rounded(8).bg(t.raised).text_size(10.5).text_color(t.dim).child(String(file.matches.length)))
-      );
+      entries.push({ kind: "file", key: `sf-${file.path}`, file, isClosed });
+      sizes.push(27);
       if (!isClosed) {
         for (let i = 0; i < file.matches.length; i++) {
           const m = file.matches[i];
-          rows.push(
-            h_flex()
-              .id(`sm-${file.path}-${m.line}-${i}`)
-              .h(24)
-              .flex_none()
-              .pl(28)
-              .pr(8)
-              .gap(8)
-              .items_center()
-              .rounded(5)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover))
-              .on_click(() => openMatchInViewer(this.root, this.on, file.path, m.line, this.useRegex ? "" : this.query))
-              .child(div().w(34).flex_none().text_right().text_size(11).text_color(t.dim).child(String(m.line)))
-              .child(renderHighlightedSnippet(m.text, m.ranges, t))
-          );
+          entries.push({ kind: "match", key: `sm-${file.path}-${m.line}-${i}`, file, m });
+          sizes.push(25);
         }
       }
     }
+
+    const renderEntry = (entry) => {
+      if (entry.kind === "file") {
+        const { file, isClosed } = entry;
+        const iconPath = fileIcon(file.name, light, file.path);
+        return div().w_full().h(27).pb(1).px(6).child(
+          h_flex()
+            .id(entry.key)
+            .w_full()
+            .h(26)
+            .px(8)
+            .gap(6)
+            .items_center()
+            .rounded(6)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .tooltip(file.path)
+            .on_click((_e, cx) => this.toggleFile(file.path, cx))
+            .child(svg(`mods/files/chevron-${isClosed ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
+            .child(image(iconPath).size(15).flex_none())
+            .child(div().flex_none().text_size(12.5).font_medium().text_color(t.foreground).child(file.name))
+            .when(Boolean(file.dir), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(file.dir)))
+            .when(!file.dir, (el) => el.child(div().flex_1()))
+            .child(div().px(5).h(16).flex().items_center().rounded(8).bg(t.raised).text_size(10.5).text_color(t.dim).child(String(file.matches.length))),
+        );
+      }
+      const { file, m } = entry;
+      return div().w_full().h(25).pb(1).px(6).child(
+        h_flex()
+          .id(entry.key)
+          .w_full()
+          .h(24)
+          .pl(28)
+          .pr(8)
+          .gap(8)
+          .items_center()
+          .rounded(5)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click(() => openMatchInViewer(this.root, this.on, file.path, m.line, this.useRegex ? "" : this.query))
+          .child(div().w(34).flex_none().text_right().text_size(11).text_color(t.dim).child(String(m.line)))
+          .child(renderHighlightedSnippet(m.text, m.ranges, t)),
+      );
+    };
 
     const summary = this.loading
       ? "Searching…"
@@ -437,13 +451,28 @@ export default class Search extends View {
           h_flex().h(28).px(8).gap(6).items_center().rounded(6).border_1().border_color(t.border).bg(t.chrome)
             .child(Input.new(this.globInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground))
         )))
-      // Results list
-      .child(v_flex().id("search-results").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(1)
-        .children(rows)
-        .when(Boolean(this.error), (el) => el.child(div().p(10).text_size(12).text_color(t.ansi1).child(this.error)))
-        .when(!this.error && rows.length === 0, (el) => el.child(
-          div().p(12).text_size(12).text_color(t.dim)
-            .child(this.loading ? "Searching…" : this.query.trim() ? "No results found" : "Type to search across project files (Ctrl+Shift+F)")
-        )));
+      // Results list (virtualized so 500 matches only build visible rows)
+      .child(
+        entries.length > 0 && !this.error
+          ? div().relative().flex_1().min_h(0).w_full().py(6)
+              .child(
+                v_virtual_list("search-results", entries.length, sizes, (i) => entries[i].key, (range) => {
+                  const out = [];
+                  for (let i = range.start; i < Math.min(entries.length, range.end); i++) {
+                    out.push(renderEntry(entries[i]));
+                  }
+                  return out;
+                })
+                  .track_scroll(this.scroll)
+                  .size_full(),
+              )
+              .child(Scrollbar.vertical("search-results").viewport_from_layout().absolute().inset_0())
+          : v_flex().id("search-results").flex_1().min_h(0).p(6)
+              .when(Boolean(this.error), (el) => el.child(div().p(10).text_size(12).text_color(t.ansi1).child(this.error)))
+              .when(!this.error, (el) => el.child(
+                div().p(12).text_size(12).text_color(t.dim)
+                  .child(this.loading ? "Searching…" : this.query.trim() ? "No results found" : "Type to search across project files (Ctrl+Shift+F)"),
+              )),
+      );
   }
 }

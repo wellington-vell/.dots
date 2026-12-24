@@ -9,7 +9,8 @@ import { nextReading, publishReading, systemReading } from "../lib/system-feed.j
 import { cleanForMatch, extractNeedles } from "../lib/terminal-jump.js";
 import { changesState, clearGitRoot, location, narrow, nextChanges, openTabOrSpace, panelHidden, publishChanges, refreshDue, resolveGitRoot, shortcuts } from "../lib/workspace.js";
 import { parsePorcelainV2 } from "../config/mods/changes-panel/main.js";
-import { parseTrackCounts } from "../config/mods/space-list/main.js";
+import { isRelevantGitChange, parseTrackCounts } from "../config/mods/space-list/main.js";
+import { analyzeBottlenecks } from "../config/mods/usage-meter/insights.js";
 import { cleanImageLabel, fmtDur, hashStr, isLightHex } from "../lib/rich/util.js";
 import { parseMarkdownBlocks } from "../lib/rich/markdown.js";
 import { parseHtmlDocument } from "../lib/rich/html.js";
@@ -380,4 +381,56 @@ test("status-bar: slugOf skips gh repo view when repo has no origin remote", asy
   cmds.length = 0;
   assert.equal(await m.view.slugOf("/tmp/local-only"), null);
   assert.equal(cmds.some((c) => c[0] === "gh"), false, "must not spawn gh repo view when origin remote is absent");
+});
+
+test("resolveGitRoot: caches bare-repo non-worktree errors without re-spawning git", async () => {
+  clearGitRoot("/repo/bare-hub");
+  let runs = 0;
+  state.exec = async () => {
+    runs++;
+    return { code: 128, stdout: "", stderr: "fatal: this operation must be run in a work tree\n" };
+  };
+  assert.equal(await resolveGitRoot("/repo/bare-hub"), null);
+  assert.equal(await resolveGitRoot("/repo/bare-hub"), null);
+  assert.equal(runs, 1);
+});
+
+test("space-list: isRelevantGitChange ignores index/object churn and bare repos are not marked unsure", async () => {
+  assert.equal(isRelevantGitChange(["/repo/.git/index", "/repo/.git/index.lock", "/repo/.git/objects/ab/cd"], "/repo/.git"), false);
+  assert.equal(isRelevantGitChange(["/repo/.git/COMMIT_EDITMSG"], "/repo/.git"), false);
+  assert.equal(isRelevantGitChange(["/repo/.git/HEAD"], "/repo/.git"), true);
+  assert.equal(isRelevantGitChange(["/repo/.git/refs/heads/main"], "/repo/.git"), true);
+  assert.equal(isRelevantGitChange(["/repo/.git/packed-refs"], "/repo/.git"), true);
+  assert.equal(isRelevantGitChange(["/repo/.git/worktrees/wt1/HEAD"], "/repo/.git"), true);
+
+  let revParseCalls = 0;
+  const m = await mount("space-list", {
+    over: {
+      exec: async (cmd, args) => {
+        if (cmd === "git" && args.includes("rev-parse")) {
+          revParseCalls++;
+          return { code: 128, stdout: "", stderr: "fatal: this operation must be run in a work tree\n" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    },
+  });
+  const key = JSON.stringify([null, "/repo/bare-hub"]);
+  assert.equal(await m.view.check(key, m.cx), true);
+  assert.equal(m.view.git[key], null);
+  assert.equal(m.view.unsure.has(key), false, "bare repo must not stay unsure and re-poll every minute");
+  assert.equal(revParseCalls, 1, "single combined rev-parse suffices");
+});
+
+test("insights: summaryOnly matches full analysis top factor and headline without devTools payload", () => {
+  const input = {
+    reading: { cpu: 88, ram: 52, usedGb: 16.5, totalGb: 32, pressure: 1, cpuTemp: 72, disk: 48, devTools: { tools: [{ key: "cargo", name: "Cargo", cpu: 40, ramMb: 900 }] } },
+    agentsList: [{ address: "a1", status: "working", program: { key: "claude", name: "Claude" } }],
+  };
+  const full = analyzeBottlenecks(input);
+  const slim = analyzeBottlenecks({ ...input, summaryOnly: true });
+  assert.equal(slim.top?.id, full.top?.id);
+  assert.equal(slim.top?.level, full.top?.level);
+  assert.equal(slim.headline, full.headline);
+  assert.equal(slim.devTools, undefined);
 });
