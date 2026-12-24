@@ -1105,8 +1105,9 @@ export default class GhView extends RichView {
     const expectMergedNums = Array.isArray(opts?.expectMergedNums) && opts.expectMergedNums.length
       ? opts.expectMergedNums.map(Number).filter((n) => Number.isFinite(n) && n > 0)
       : null;
+    const expectDraft = typeof opts?.expectDraft === "boolean" ? opts.expectDraft : null;
     const retryCount = Number(opts?.retryCount || 0);
-    const forceFetch = Boolean(opts?.force || expectMergedNums);
+    const forceFetch = Boolean(opts?.force || expectMergedNums || expectDraft !== null);
     const maxAgeMs = opts?.maxAgeMs;
     if (forceFetch) invalidateGhPrefetch(p.repoName, p.kind, p.number);
     this.loading = true;
@@ -2127,13 +2128,13 @@ export default class GhView extends RichView {
           }
         }
 
-        let needsMergedRetry = false;
+        let needsStateRetry = false;
         if (isPr && expectMergedNums?.length) {
           const expectSet = new Set(expectMergedNums);
           const curNum = Number(p.number);
           const nowIso = new Date().toISOString();
           if (expectSet.has(curNum) && String(pr?.state || "").toUpperCase() !== "MERGED") {
-            needsMergedRetry = true;
+            needsStateRetry = true;
             if (pr) pr.state = "MERGED";
             if (issue) issue.state = "closed";
             if (prMeta) {
@@ -2151,7 +2152,36 @@ export default class GhView extends RichView {
               return e;
             });
             if (stackStale) {
-              needsMergedRetry = true;
+              needsStateRetry = true;
+              prStack = { ...prStack, entries: nextEntries };
+            }
+          }
+        }
+        if (isPr && expectDraft !== null) {
+          const curNum = Number(p.number);
+          if (pr && Boolean(pr.isDraft) !== expectDraft) {
+            needsStateRetry = true;
+            pr.isDraft = expectDraft;
+          }
+          if (!expectDraft && prMeta?.mergeStateStatus === "DRAFT") {
+            needsStateRetry = true;
+            prMeta.mergeStateStatus = "UNKNOWN";
+          }
+          if (!expectDraft && pr?.mergeStateStatus === "DRAFT") {
+            needsStateRetry = true;
+            pr.mergeStateStatus = "UNKNOWN";
+          }
+          if (prStack?.entries?.length) {
+            let stackStale = false;
+            const nextEntries = prStack.entries.map((e) => {
+              if (Number(e.number) === curNum && Boolean(e.isDraft) !== expectDraft) {
+                stackStale = true;
+                return { ...e, isDraft: expectDraft };
+              }
+              return e;
+            });
+            if (stackStale) {
+              needsStateRetry = true;
               prStack = { ...prStack, entries: nextEntries };
             }
           }
@@ -2315,11 +2345,16 @@ export default class GhView extends RichView {
           this.loadDiff(cx);
         }
 
-        // If GitHub's read replicas haven't caught up with a just-completed merge yet, retry quietly once or twice.
-        if (needsMergedRetry && retryCount < 2) {
+        // If GitHub's read replicas haven't caught up with a just-completed merge or ready-for-review yet, retry quietly once or twice.
+        if (needsStateRetry && retryCount < 2) {
           cx.timer.after(2000, (cx2) => {
             if (this.seq === seq) {
-              this.load(cx2, { expectMergedNums, retryCount: retryCount + 1 });
+              this.load(cx2, {
+                force: true,
+                ...(expectMergedNums ? { expectMergedNums } : {}),
+                ...(expectDraft !== null ? { expectDraft } : {}),
+                retryCount: retryCount + 1,
+              });
             }
           });
         }
@@ -2704,7 +2739,7 @@ export default class GhView extends RichView {
         sourceViewId: this.viewId,
       });
       setShared("hub.github.request", now);
-      this.load(cx, merged ? { expectMergedNums: mergedNums } : {});
+      this.load(cx, merged ? { expectMergedNums: mergedNums } : { force: true });
     });
   }
 
@@ -2808,7 +2843,7 @@ export default class GhView extends RichView {
 
   // Runs a branch button's command. `flag` marks it under way, and its error shows in the merge box.
   // `done(answer)` may return false for an answer that is no good.
-  runPrAction(cx, flag, args, { busy = true, timeout = 20_000, failed, done }) {
+  runPrAction(cx, flag, args, { busy = true, timeout = 20_000, failed, done, loadOpts }) {
     this[flag] = busy;
     this.mergeError = null;
     cx.notify();
@@ -2825,18 +2860,32 @@ export default class GhView extends RichView {
         cx.notify();
         return;
       }
+      cx.notify();
       setShared("hub.github.request", Date.now());
-      this.load(cx);
+      this.load(cx, { force: true, ...(loadOpts ?? {}) });
     });
   }
 
   markReadyForReview(cx) {
     if (this.markingReady || !this.p?.repoName || !this.p?.number) return;
+    const curNum = Number(this.p.number);
     this.runPrAction(cx, "markingReady", ["pr", "ready", String(this.p.number), "--repo", this.p.repoName], {
       failed: "Couldn't mark PR ready for review",
+      loadOpts: { expectDraft: false },
       done: () => {
-        if (this.pr) this.pr.isDraft = false;
-        const curNum = Number(this.p.number);
+        if (this.pr) {
+          this.pr.isDraft = false;
+          if (this.pr.mergeStateStatus === "DRAFT") this.pr.mergeStateStatus = "UNKNOWN";
+        }
+        if (this.prMeta?.mergeStateStatus === "DRAFT") this.prMeta.mergeStateStatus = "UNKNOWN";
+        if (this.prStack?.entries?.length) {
+          this.prStack = {
+            ...this.prStack,
+            entries: this.prStack.entries.map((e) =>
+              Number(e.number) === curNum ? { ...e, isDraft: false } : e
+            ),
+          };
+        }
         setShared("hub.github.mutated", {
           at: Date.now(),
           repoName: this.p.repoName,
@@ -5262,6 +5311,7 @@ export default class GhView extends RichView {
         setShared("hub.ghView.sidebarTick", Date.now());
         return;
       }
+      invalidateGhPrefetch(this.p?.repoName, this.p?.kind, this.p?.number);
       this.bumpSidebarTick(cx);
     });
   }
@@ -5679,6 +5729,7 @@ export default class GhView extends RichView {
         const updated = JSON.parse(res.stdout || "{}")?.data?.updateSubscription?.subscribable?.viewerSubscription;
         if (updated) sb.viewerSubscription = String(updated).toUpperCase();
       } catch {}
+      invalidateGhPrefetch(this.p?.repoName, this.p?.kind, this.p?.number);
       cx.notify();
     });
   }
@@ -5710,6 +5761,7 @@ export default class GhView extends RichView {
           ];
         }
       }
+      invalidateGhPrefetch(this.p?.repoName, this.p?.kind, this.p?.number);
       cx.notify();
     });
   }
@@ -7624,7 +7676,13 @@ export default class GhView extends RichView {
               };
             }
           } else if (typeof mut.draft === "boolean") {
-            if (affectsSelf && this.pr) this.pr.isDraft = mut.draft;
+            if (affectsSelf && this.pr) {
+              this.pr.isDraft = mut.draft;
+              if (!mut.draft && this.pr.mergeStateStatus === "DRAFT") this.pr.mergeStateStatus = "UNKNOWN";
+            }
+            if (affectsSelf && !mut.draft && this.prMeta?.mergeStateStatus === "DRAFT") {
+              this.prMeta.mergeStateStatus = "UNKNOWN";
+            }
             if (affectsStack && this.prStack?.entries?.length) {
               this.prStack = {
                 ...this.prStack,
@@ -7635,7 +7693,12 @@ export default class GhView extends RichView {
             }
           }
           const expectMergedNums = mut.state === "MERGED" ? [...nums] : null;
-          cx.timer.after(0, (cx2) => this.load(cx2, expectMergedNums ? { expectMergedNums } : {}));
+          const expectDraft = affectsSelf && typeof mut.draft === "boolean" ? mut.draft : null;
+          cx.timer.after(0, (cx2) => this.load(cx2, {
+            force: true,
+            ...(expectMergedNums ? { expectMergedNums } : {}),
+            ...(expectDraft !== null ? { expectDraft } : {}),
+          }));
         }
       }
     }

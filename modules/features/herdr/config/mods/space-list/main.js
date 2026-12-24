@@ -169,6 +169,12 @@ function isPRLinkClick(event) {
     : Boolean(event?.modifiers?.control || event?.modifiers?.platform);
 }
 
+function sameAgentOver(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.kind === b.kind && a.address === b.address && a.space === b.space && a.pinned === b.pinned && a.after === b.after;
+}
+
 export default class Spaces extends View {
   init(_props, cx) {
     const mode = props()?.overlayMode;
@@ -205,6 +211,9 @@ export default class Spaces extends View {
     this.over = null;
     this.pressedPin = null;
     this.overPin = null;
+    this.pressedAgent = null;
+    this.overAgent = null;
+    this.movingAgent = false;
     this.hoveredRow = null;
     this.hoveredAgent = null;
     this.hoveredStackTrigger = null;
@@ -226,6 +235,10 @@ export default class Spaces extends View {
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
     try { this.foldedSpaces = new Set(JSON.parse(localStorage.getItem("spaces.folded") ?? "[]")); } catch { this.foldedSpaces = new Set(); }
+    try {
+      const savedPinnedOrder = JSON.parse(localStorage.getItem("agents.pinnedOrder") ?? "[]");
+      this.pinnedAgentOrder = Array.isArray(savedPinnedOrder) ? savedPinnedOrder.filter((x) => typeof x === "string") : [];
+    } catch { this.pinnedAgentOrder = []; }
     try { this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}"); } catch { this.changed = {}; }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
     this.refreshMachines(cx);
@@ -761,7 +774,14 @@ export default class Spaces extends View {
     const shownAgent = focused()?.agent ?? null;
     const nested = new Set(rawAgents.flatMap((a) => subAgentTree(children, a.address).map((s) => s.t.address)));
     const topAgents = rawAgents.filter((a) => a.pinned || !nested.has(a.address));
-    const pinnedAgents = topAgents.filter((a) => a.pinned);
+    const orderIdx = new Map(this.pinnedAgentOrder.map((addr, idx) => [addr, idx]));
+    const pinnedAgents = topAgents
+      .filter((a) => a.pinned)
+      .sort((a, b) => {
+        const ia = orderIdx.has(a.address) ? orderIdx.get(a.address) : Number.MAX_SAFE_INTEGER;
+        const ib = orderIdx.has(b.address) ? orderIdx.get(b.address) : Number.MAX_SAFE_INTEGER;
+        return ia - ib;
+      });
     const pinAddrs = new Set(pinnedAgents.map((a) => a.address));
     const bySpace = new Map();
     for (const a of topAgents) {
@@ -769,6 +789,7 @@ export default class Spaces extends View {
       if (!bySpace.has(a.space)) bySpace.set(a.space, []);
       bySpace.get(a.space).push(a);
     }
+    const machineBySpace = new Map(sp.map((s) => [s.id, s.machine ?? null]));
 
     const leads = leadPanesByTab(ps);
     const tabs = new Map(sp.flatMap((s) => s.tabs ?? []).map((tab) => [tab.id, tab]));
@@ -783,7 +804,173 @@ export default class Spaces extends View {
       return /^\d+$/.test(raw) ? (a.program?.name || raw) : raw;
     };
 
-    return { listed, children, shownAgent, pinnedAgents, bySpace, labelOf };
+    return { listed, children, shownAgent, pinnedAgents, bySpace, machineBySpace, labelOf };
+  }
+
+  clearDragState(cx) {
+    if (this.pressed === null && this.pressedPin === null && this.pressedAgent === null) return;
+    this.pressed = null;
+    this.over = null;
+    this.pressedPin = null;
+    this.overPin = null;
+    this.pressedAgent = null;
+    this.overAgent = null;
+    cx?.notify();
+  }
+
+  canDropAgentOnSpace(w) {
+    const src = this.pressedAgent;
+    if (!src || !w) return false;
+    return (src.machine ?? null) === (w.machine ?? null) && (src.space !== w.id || src.pinned);
+  }
+
+  reorderPinnedAgents(fromAddr, toAddr, after, currentPinned) {
+    const base = currentPinned.map((a) => a.address);
+    const list = base.filter((addr) => addr !== fromAddr);
+    if (toAddr === null) {
+      list.unshift(fromAddr);
+    } else {
+      const idx = list.indexOf(toAddr);
+      if (idx === -1) list.push(fromAddr);
+      else list.splice(after ? idx + 1 : idx, 0, fromAddr);
+    }
+    this.pinnedAgentOrder = list;
+    try { localStorage.setItem("agents.pinnedOrder", JSON.stringify(list)); } catch {}
+  }
+
+  reorderAgentTabInSpace(src, dstTabId, spaceId, after) {
+    const sp = spaces().find((s) => s.id === spaceId);
+    const tabs = sp?.tabs ?? [];
+    const dstIdx = tabs.findIndex((tb) => tb.id === dstTabId);
+    if (dstIdx === -1) return;
+    const srcIdx = tabs.findIndex((tb) => tb.id === src.tab);
+    const desiredIdx = after
+      ? (srcIdx >= 0 && srcIdx < dstIdx ? dstIdx + 1 : dstIdx + 2)
+      : (srcIdx >= 0 && srcIdx < dstIdx ? dstIdx : dstIdx + 1);
+    const clamped = Math.max(1, Math.min(tabs.length, desiredIdx));
+    if (srcIdx + 1 !== clamped) run("tab.move", { id: src.tab, index: clamped });
+  }
+
+  async moveAgentToSpace(src, targetSpaceId, targetTabId, after, cx) {
+    if (!src?.address || !targetSpaceId || this.movingAgent || src.space === targetSpaceId) return;
+    const term = src.address;
+    this.movingAgent = true;
+    const sleep = (ms) => new Promise((r) => cx.timer.after(ms, r));
+    try {
+      const spBefore = spaces();
+      const psBefore = panes();
+      const srcSpace = spBefore.find((s) => s.id === src.space);
+      const dstSpace = spBefore.find((s) => s.id === targetSpaceId);
+      if (!dstSpace || (srcSpace?.machine ?? null) !== (dstSpace.machine ?? null)) return;
+
+      const srcPane = psBefore.find((p) => p.terminal === term);
+      if (!srcPane) return;
+      const srcTab = srcSpace?.tabs?.find((tb) => tb.id === srcPane.tab);
+      const srcTabPanes = psBefore.filter((p) => p.tab === srcPane.tab);
+      const savedTabName = srcTabPanes.length === 1 && srcTab?.named ? srcTab.name : null;
+      const savedPaneName = srcPane.name || null;
+
+      let targetIndex = null;
+      if (targetTabId) {
+        const idx = (dstSpace.tabs ?? []).findIndex((tb) => tb.id === targetTabId);
+        if (idx !== -1) targetIndex = after ? idx + 2 : idx + 1;
+      }
+
+      if (src.pinned) run("terminal.pin", { terminal: term, pinned: false });
+
+      // 1. Park removes the pane while keeping the terminal (and any sub-agents) running.
+      run("terminal.park", { terminal: term });
+      const parkDeadline = Date.now() + 2500;
+      while (Date.now() < parkDeadline) {
+        await sleep(25);
+        if (!panes().some((p) => p.terminal === term)) break;
+      }
+      if (panes().some((p) => p.terminal === term)) return;
+
+      // 2. Select destination space so `terminal.keep` places the new tab there.
+      run("space.select", { id: targetSpaceId });
+      const selDeadline = Date.now() + 1500;
+      while (Date.now() < selDeadline) {
+        await sleep(25);
+        if (spaces().find((s) => s.active)?.id === targetSpaceId) break;
+      }
+      if (spaces().find((s) => s.active)?.id !== targetSpaceId) return;
+
+      await sleep(70);
+
+      // 3. Re-adopt the live terminal into a tab in the target space.
+      run("terminal.keep", { terminal: term, place: "tab" });
+      let created = null;
+      let retried = false;
+      const keepStart = Date.now();
+      const keepDeadline = keepStart + 2500;
+      while (Date.now() < keepDeadline) {
+        await sleep(25);
+        created = panes().find((p) => p.terminal === term) ?? null;
+        if (created) break;
+        if (!retried && Date.now() - keepStart > 450) {
+          retried = true;
+          run("terminal.keep", { terminal: term, place: "tab" });
+        }
+      }
+      if (!created) return;
+
+      // 4. Move the tab to the dropped slot and restore custom tab/pane names.
+      const activeSpace = spaces().find((s) => s.id === targetSpaceId);
+      const tabList = activeSpace?.tabs ?? [];
+      if (targetIndex && tabList.length >= 1) {
+        const clamped = Math.max(1, Math.min(tabList.length, targetIndex));
+        const curIdx = tabList.findIndex((tb) => tb.id === created.tab) + 1;
+        if (curIdx > 0 && curIdx !== clamped) run("tab.move", { id: created.tab, index: clamped });
+      }
+      if (savedTabName) run("tab.rename", { id: created.tab, name: savedTabName });
+      if (savedPaneName && created.name !== savedPaneName) run("pane.rename", { pane: created.pane, name: savedPaneName });
+      run("tab.select", { id: created.tab });
+      run("pane.focus", { pane: created.pane });
+      cx.notify();
+    } finally {
+      this.movingAgent = false;
+    }
+  }
+
+  dropAgentOnAgent(src, dst, after, cx) {
+    if (!src || !dst || src.address === dst.address) return;
+    if (dst.pinned) {
+      const currentPinned = agents().filter((x) => x.pinned);
+      const orderIdx = new Map(this.pinnedAgentOrder.map((addr, idx) => [addr, idx]));
+      currentPinned.sort((a, b) => (orderIdx.get(a.address) ?? Number.MAX_SAFE_INTEGER) - (orderIdx.get(b.address) ?? Number.MAX_SAFE_INTEGER));
+      if (!src.pinned) run("terminal.pin", { terminal: src.address, pinned: true });
+      this.reorderPinnedAgents(src.address, dst.address, after, currentPinned);
+      return;
+    }
+    if (src.space === dst.space) {
+      if (src.pinned) run("terminal.pin", { terminal: src.address, pinned: false });
+      if (src.tab === dst.tab) {
+        if (src.pane && dst.pane && src.pane !== dst.pane) run("pane.swap", { pane: src.pane, target: dst.pane });
+      } else {
+        this.reorderAgentTabInSpace(src, dst.tab, dst.space, after);
+      }
+      return;
+    }
+    cx.spawn((cx2) => this.moveAgentToSpace(src, dst.space, dst.tab, after, cx2));
+  }
+
+  dropAgentOnSpace(src, w, cx) {
+    if (!src || !w) return;
+    if (src.space === w.id) {
+      if (src.pinned) run("terminal.pin", { terminal: src.address, pinned: false });
+      return;
+    }
+    cx.spawn((cx2) => this.moveAgentToSpace(src, w.id, null, true, cx2));
+  }
+
+  dropAgentOnPinnedHead(src) {
+    if (!src) return;
+    const currentPinned = agents().filter((x) => x.pinned);
+    const orderIdx = new Map(this.pinnedAgentOrder.map((addr, idx) => [addr, idx]));
+    currentPinned.sort((a, b) => (orderIdx.get(a.address) ?? Number.MAX_SAFE_INTEGER) - (orderIdx.get(b.address) ?? Number.MAX_SAFE_INTEGER));
+    if (!src.pinned) run("terminal.pin", { terminal: src.address, pinned: true });
+    this.reorderPinnedAgents(src.address, null, false, currentPinned);
   }
 
   subAgentRow(t, s, indentPx, listed, shownAgent) {
@@ -813,16 +1000,25 @@ export default class Spaces extends View {
       .child(this.agentStatusBadge(t, st, true));
   }
 
-  agentRowsWithSubs(a, indentPx, showSpace, ctx, t, now) {
+  agentRowsWithSubs(a, indentPx, showSpace, visualIdx, ctx, t, now) {
     const subs = subAgentTree(ctx.children, a.address);
     const open = !this.foldedAgents.has(a.address);
     const label = ctx.labelOf(a);
     const when = this.since(a);
     const idle = a.status === "idle" && !a.focused;
-    const isPinned = a.pinned;
+    const isPinned = Boolean(a.pinned);
+    const spaceMachine = ctx.machineBySpace.get(a.space) ?? (a.address.includes("/") ? a.address.split("/")[0] : null);
     const machine = showSpace && a.address.includes("/") ? a.address.split("/")[0] : null;
     const pic = agentProgramIcon(a.program, 14, t.foreground, t.dim);
-    const hovered = this.hoveredAgent === a.address;
+    const draggingAgent = this.pressedAgent !== null;
+    const isDraggedAway = draggingAgent
+      && this.pressedAgent.address === a.address
+      && (this.overAgent?.kind !== "agent" || this.overAgent?.address !== a.address);
+    const isDropTarget = draggingAgent
+      && this.overAgent?.kind === "agent"
+      && this.overAgent.address === a.address
+      && this.pressedAgent.address !== a.address;
+    const hovered = !draggingAgent && this.hoveredAgent === a.address;
 
     const foldBtn = () => {
       const sts = subs.map((s) => kidStatus(s.t, ctx.listed));
@@ -839,6 +1035,8 @@ export default class Spaces extends View {
         .text_color(open ? t.dim : (t[top] ?? t.dim))
         .cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => {
           cx.stop_propagation();
           open ? this.foldedAgents.add(a.address) : this.foldedAgents.delete(a.address);
@@ -857,6 +1055,8 @@ export default class Spaces extends View {
       .cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .tooltip(isPinned ? "Unpin agent" : "Pin agent to the top")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
         cx.stop_propagation();
         run("terminal.pin", { terminal: a.address, pinned: !isPinned });
@@ -869,6 +1069,7 @@ export default class Spaces extends View {
     const extra = showSpace && label && label !== name ? label : null;
 
     const mainRow = h_flex()
+      .relative()
       .id(`ag-${a.address}`)
       .pl(indentPx)
       .pr(8)
@@ -879,8 +1080,14 @@ export default class Spaces extends View {
       .gap(7)
       .text_size(12.5)
       .when(a.focused, (el) => el.bg(t.selected))
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
+      .when(isDraggedAway, (el) => el.opacity(0.5))
+      .when(isDropTarget, (el) => el.child(
+        div().absolute().left(indentPx).right(4).h(2).rounded(1).bg(t.accent)
+          .when(this.overAgent.after, (line) => line.bottom(0))
+          .when(!this.overAgent.after, (line) => line.top(0)),
+      ))
+      .when(!draggingAgent, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
+      .when(draggingAgent, (el) => el.cursor_grabbing())
       .on_hover((over, cx) => {
         const next = over ? a.address : (this.hoveredAgent === a.address ? null : this.hoveredAgent);
         if (next !== this.hoveredAgent) {
@@ -888,17 +1095,70 @@ export default class Spaces extends View {
           cx.notify();
         }
       })
-      .on_click(() => run("pane.focus", { pane: a.pane }))
+      .on_mouse_down("left", (_e, cx) => {
+        cx.stop_propagation();
+        this.pressed = null;
+        this.over = null;
+        this.pressedPin = null;
+        this.overPin = null;
+        this.pressedAgent = {
+          address: a.address,
+          pane: a.pane,
+          tab: a.tab,
+          space: a.space,
+          machine: spaceMachine,
+          pinned: isPinned,
+          visualIdx,
+        };
+        this.overAgent = { kind: "agent", address: a.address, space: a.space, pinned: isPinned, after: false };
+      })
+      .on_mouse_move((_e, cx) => {
+        if (this.pressedAgent === null) return;
+        const src = this.pressedAgent;
+        if (src.address === a.address) {
+          const next = { kind: "agent", address: a.address, space: a.space, pinned: isPinned, after: false };
+          if (!sameAgentOver(this.overAgent, next)) {
+            this.overAgent = next;
+            cx.notify();
+          }
+          return;
+        }
+        const canDrop = isPinned || (src.machine ?? null) === (spaceMachine ?? null);
+        const next = canDrop
+          ? { kind: "agent", address: a.address, space: a.space, pinned: isPinned, after: src.visualIdx < visualIdx }
+          : null;
+        if (!sameAgentOver(this.overAgent, next)) {
+          this.overAgent = next;
+          cx.notify();
+        }
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        if (this.pressedAgent === null) return;
+        cx.stop_propagation();
+        const src = this.pressedAgent;
+        const over = this.overAgent;
+        this.pressedAgent = null;
+        this.overAgent = null;
+        if (src.address === a.address) {
+          run("pane.focus", { pane: a.pane });
+        } else if (over?.kind === "agent" && over.address === a.address) {
+          this.dropAgentOnAgent(src, a, over.after, cx);
+        }
+        cx.notify();
+      })
       .child(
         div()
           .id(`agent-ico-${a.address}`)
           .flex_none()
           .when(idle, (el) => el.opacity(0.82))
-          .when(subs.length > 0, (el) => el.on_click((_e, cx) => {
-            cx.stop_propagation();
-            open ? this.foldedAgents.add(a.address) : this.foldedAgents.delete(a.address);
-            cx.notify();
-          }))
+          .when(subs.length > 0, (el) => el
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              open ? this.foldedAgents.add(a.address) : this.foldedAgents.delete(a.address);
+              cx.notify();
+            }))
           .child(pic),
       )
       .child(
@@ -925,12 +1185,44 @@ export default class Spaces extends View {
     const rows = this.ordered(sp, ps);
     const ctx = this.agentContext(sp, ps, now);
     const agentOrder = ctx.pinnedAgents.map((a) => a.address);
+    let agentVisualIdx = 0;
     const drawPin = (p) => this.pinnedRow(p, t);
     const { sleepingFor, remote } = this.machineGroups(rows, ps);
     const pinDivider = (m) => h_flex().id(`pin-sep-${m ?? "local"}`).h(22).flex_none().px(8).mt(4).gap(6).items_center().text_size(10.5).text_color(t.dim)
       .child(svg("mods/workspace-chrome/pin.svg").size(10).flex_none())
       .child("Pinned")
       .child(div().flex_1().h(1).bg(t.border));
+
+    const pinnedHeadDrop = this.pressedAgent !== null && this.overAgent?.kind === "pinned-head";
+    const pinnedAgentItems = ctx.pinnedAgents.length
+      ? [
+          h_flex().relative().id("pinned-agents-head").h(22).flex_none().px(8).gap(6).items_center().rounded(6).text_size(10.5).text_color(pinnedHeadDrop ? t.accent : t.dim)
+            .when(pinnedHeadDrop, (el) => el.bg(t.accent + "1a").child(div().absolute().left(4).right(4).bottom(0).h(2).rounded(1).bg(t.accent)))
+            .on_mouse_move((_e, cx) => {
+              if (this.pressedAgent === null) return;
+              const next = { kind: "pinned-head" };
+              if (!sameAgentOver(this.overAgent, next)) {
+                this.overAgent = next;
+                cx.notify();
+              }
+            })
+            .on_mouse_up("left", (_e, cx) => {
+              if (this.pressedAgent === null) return;
+              cx.stop_propagation();
+              const src = this.pressedAgent;
+              const over = this.overAgent;
+              this.pressedAgent = null;
+              this.overAgent = null;
+              if (over?.kind === "pinned-head") this.dropAgentOnPinnedHead(src);
+              cx.notify();
+            })
+            .child(svg("mods/workspace-chrome/pin.svg").size(10).flex_none())
+            .child("Pinned agents")
+            .child(div().flex_1().h(1).bg(t.border)),
+          ...ctx.pinnedAgents.flatMap((a) => this.agentRowsWithSubs(a, 8, true, agentVisualIdx++, ctx, t, now)),
+          div().id("pinned-agents-sep").h(4).flex_none(),
+        ]
+      : [];
 
     const emitSpaces = (mine, baseOffset) => {
       const out = [];
@@ -966,22 +1258,11 @@ export default class Spaces extends View {
         const indentPx = r.tree ? 40 : 24;
         for (const a of spaceAgents) {
           if (a.focused) activeIdx = baseOffset + out.length;
-          out.push(...this.agentRowsWithSubs(a, indentPx, false, ctx, t, now));
+          out.push(...this.agentRowsWithSubs(a, indentPx, false, agentVisualIdx++, ctx, t, now));
         }
       }
       return { out, activeIdx };
     };
-
-    const pinnedAgentItems = ctx.pinnedAgents.length
-      ? [
-          h_flex().id("pinned-agents-head").h(22).flex_none().px(8).gap(6).items_center().text_size(10.5).text_color(t.dim)
-            .child(svg("mods/workspace-chrome/pin.svg").size(10).flex_none())
-            .child("Pinned agents")
-            .child(div().flex_1().h(1).bg(t.border)),
-          ...ctx.pinnedAgents.flatMap((a) => this.agentRowsWithSubs(a, 8, true, ctx, t, now)),
-          div().id("pinned-agents-sep").h(4).flex_none(),
-        ]
-      : [];
 
     this.activeAt = -1;
     let before = pinnedAgentItems.length;
@@ -1195,6 +1476,7 @@ export default class Spaces extends View {
     const pr = spacePullRequest(w, g, gh);
     const look = pr ? prLook(pr, t) : null;
     const topHidden = hiddenAgents.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
+    const agentDropOnSpace = this.pressedAgent !== null && this.overAgent?.kind === "space" && this.overAgent.space === w.id;
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
@@ -1204,12 +1486,15 @@ export default class Spaces extends View {
       .justify_center()
       .rounded(8)
       .when(on, (el) => el.bg(t.selected))
-      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+      .when(!on && this.pressedAgent === null, (el) => el.hover((s) => s.bg(t.hover)))
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
         div().absolute().left(0).right(0).h(2).bg(t.accent)
           .when(fromIndex < i, line => line.bottom(0))
           .when(fromIndex > i, line => line.top(0)),
+      ))
+      .when(agentDropOnSpace, (el) => el.child(
+        div().absolute().inset(0).rounded(8).bg(t.accent + "1a").border_1().border_color(t.accent),
       ))
       .on_hover((over, cx) => {
         const next = over ? w.id : (this.hoveredRow === w.id ? null : this.hoveredRow);
@@ -1219,10 +1504,20 @@ export default class Spaces extends View {
         }
       })
       .on_mouse_down("left", () => {
+        this.pressedAgent = null;
+        this.overAgent = null;
         this.pressed = w.id;
         this.over = w.id;
       })
       .on_mouse_move((_e, cx) => {
+        if (this.pressedAgent !== null) {
+          const next = this.canDropAgentOnSpace(w) ? { kind: "space", space: w.id } : null;
+          if (!sameAgentOver(this.overAgent, next)) {
+            this.overAgent = next;
+            cx.notify();
+          }
+          return;
+        }
         const source = spaces().find(s => s.id === this.pressed);
         const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
         if (this.pressed !== null && this.over !== over) {
@@ -1231,6 +1526,16 @@ export default class Spaces extends View {
         }
       })
       .on_mouse_up("left", (_e, cx) => {
+        if (this.pressedAgent !== null) {
+          cx.stop_propagation();
+          const src = this.pressedAgent;
+          const over = this.overAgent;
+          this.pressedAgent = null;
+          this.overAgent = null;
+          if (over?.kind === "space" && over.space === w.id) this.dropAgentOnSpace(src, w, cx);
+          cx.notify();
+          return;
+        }
         const from = this.pressed;
         const over = this.over;
         this.pressed = null;
@@ -1810,13 +2115,23 @@ export default class Spaces extends View {
 
     const activeAddr = flat[frontIdx]?.address ?? null;
     const cardRows = [];
-    for (const a of topList) {
+    for (let ai = 0; ai < topList.length; ai++) {
+      const a = topList[ai];
       const label = ctx.labelOf(a) || a.program?.name || "Agent";
       const when = this.since(a);
       const isLit = a.focused || (recentFocusScroll && a.address === activeAddr);
       const isPreview = activePreview && !isLit && a.address === activeAddr;
       const idle = a.status === "idle" && !isLit && !isPreview;
       const pic = agentProgramIcon(a.program, 14, t.foreground, t.dim);
+      const spaceMachine = ctx.machineBySpace.get(a.space) ?? (a.address.includes("/") ? a.address.split("/")[0] : null);
+      const draggingAgent = this.pressedAgent !== null;
+      const isDraggedAway = draggingAgent
+        && this.pressedAgent.address === a.address
+        && (this.overAgent?.kind !== "agent" || this.overAgent?.address !== a.address);
+      const isDropTarget = draggingAgent
+        && this.overAgent?.kind === "agent"
+        && this.overAgent.address === a.address
+        && this.pressedAgent.address !== a.address;
       cardRows.push(
         h_flex()
           .id(`rail-hc-ag-${a.address}`)
@@ -1828,13 +2143,53 @@ export default class Spaces extends View {
           .items_center()
           .gap(7)
           .text_size(12.5)
-          .cursor_pointer()
+          .when(!draggingAgent, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
+          .when(draggingAgent, (el) => el.cursor_grabbing())
           .when(isLit, (el) => el.bg(t.selected))
           .when(isPreview, (el) => el.bg(t.raised).child(div().absolute().left(0).top(5).bottom(5).w(2).rounded(1).bg(t.accent)))
-          .hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => {
-            this.stackFront.set(w.id, { address: a.address, at: Date.now(), preview: false, baseFocused: a.address });
-            run("pane.focus", { pane: a.pane });
+          .when(isDraggedAway, (el) => el.opacity(0.5))
+          .when(isDropTarget, (el) => el.child(
+            div().absolute().left(6).right(4).h(2).rounded(1).bg(t.accent)
+              .when(this.overAgent.after, (line) => line.bottom(0))
+              .when(!this.overAgent.after, (line) => line.top(0)),
+          ))
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            this.pressedAgent = {
+              address: a.address,
+              pane: a.pane,
+              tab: a.tab,
+              space: a.space,
+              machine: spaceMachine,
+              pinned: Boolean(a.pinned),
+              visualIdx: ai,
+            };
+            this.overAgent = { kind: "agent", address: a.address, space: a.space, pinned: Boolean(a.pinned), after: false };
+          })
+          .on_mouse_move((_e, cx) => {
+            if (this.pressedAgent === null || this.pressedAgent.space !== a.space) return;
+            const src = this.pressedAgent;
+            const next = src.address === a.address
+              ? { kind: "agent", address: a.address, space: a.space, pinned: Boolean(a.pinned), after: false }
+              : { kind: "agent", address: a.address, space: a.space, pinned: Boolean(a.pinned), after: src.visualIdx < ai };
+            if (!sameAgentOver(this.overAgent, next)) {
+              this.overAgent = next;
+              cx.notify();
+            }
+          })
+          .on_mouse_up("left", (_e, cx) => {
+            if (this.pressedAgent === null) return;
+            cx.stop_propagation();
+            const src = this.pressedAgent;
+            const over = this.overAgent;
+            this.pressedAgent = null;
+            this.overAgent = null;
+            if (src.address === a.address) {
+              this.stackFront.set(w.id, { address: a.address, at: Date.now(), preview: false, baseFocused: a.address });
+              run("pane.focus", { pane: a.pane });
+            } else if (over?.kind === "agent" && over.address === a.address) {
+              this.dropAgentOnAgent(src, a, over.after, cx);
+            }
             cx.notify();
           })
           .child(div().flex_none().when(idle, (el) => el.opacity(0.82)).child(pic))
@@ -2108,6 +2463,10 @@ export default class Spaces extends View {
       .min_h(0)
       .overflow_hidden()
       .bg(t.chrome)
+      .on_window_mouse_move((e, cx) => {
+        if (e.pressed_button !== "left") this.clearDragState(cx);
+      })
+      .on_mouse_up("left", (_e, cx) => this.clearDragState(cx))
       .child(
         v_flex()
           .pt(3)
@@ -2196,6 +2555,9 @@ export default class Spaces extends View {
       if (this.activeAt >= 0) this.scroll.scroll_to_item(this.activeAt);
     }
     return v_flex().id("space-list").size_full().min_h(0).overflow_hidden().bg(t.chrome).text_size(13)
+      .on_window_mouse_move((e, cx) => {
+        if (e.pressed_button !== "left") this.clearDragState(cx);
+      })
       .child(h_flex().h(31).flex_none().pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
         .child("Spaces")
         .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -2213,7 +2575,7 @@ export default class Spaces extends View {
             cx.notify();
           }
         })
-        .on_mouse_up("left", (_e, cx) => { this.pressed = null; this.over = null; this.pressedPin = null; this.overPin = null; cx.notify(); })
+        .on_mouse_up("left", (_e, cx) => this.clearDragState(cx))
         .children(list));
   }
 }
