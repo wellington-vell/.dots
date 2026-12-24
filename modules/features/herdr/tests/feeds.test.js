@@ -28,6 +28,7 @@ const family = () => {
   const base = { ...w.terminals[0], title: "x", name: null, template: null, parent: null };
   w.terminals.push({ ...base, address: "shell", state: "live", program: null }, { ...base, address: "kid", parent: "shell", state: "live", name: "Helper", status: "working" },
     { ...base, address: "gone", parent: w.terminals[0].address, state: "exited" }, { ...base, address: "named", state: "live", name: "My shell" });
+  w.terminals[4].records = { bg1: { state: "working", title: "Run full suite", app: "claude-code" } };
   return w;
 };
 
@@ -43,13 +44,16 @@ test("published terminals: a title or an unrelated terminal's status changes not
   setup(family());
   publishTerminals();
   const before = JSON.stringify(relatedTerminals());
-  assert.deepEqual(relatedTerminals().map((k) => k.address).sort(), ["kid", "named", "shell", "t1", "t2", "t3", "t6", "t7"]);
+  assert.deepEqual(relatedTerminals().map((k) => k.address).sort(), ["kid", "named", "shell", "t1", "t2", "t3", "t5", "t6", "t7"]);
+  assert.deepEqual(relatedTerminals().find((k) => k.address === "t5")?.records, { bg1: { state: "working", title: "Run full suite", app: "claude-code" } });
   // The fake compares by reference, so a change needs new objects.
   const change = (address, over) => { herdr.state.terminals = herdr.state.terminals.map((k) => (!address || k.address === address ? { ...k, ...over } : k)); publishTerminals(); };
   change(null, { title: "new" });
   assert.equal(herdr.terminals()[0].title, "new");
   change("named", { status: "working" });
   assert.equal(JSON.stringify(relatedTerminals()), before);
+  change("t5", { records: null });
+  assert.ok(!relatedTerminals().some((k) => k.address === "t5"));
   change("kid", { status: "done" });
   assert.notEqual(JSON.stringify(relatedTerminals()), before);
   change("kid", { state: "exited" });
@@ -130,5 +134,5 @@ test("tab-bar and status-bar publish while drawing", async () => {
   assert.equal(herdr.shared("hub.layout").panel, "changes");
   m = await mount("status-bar", { over: family() });
   m.render();
-  assert.equal(herdr.shared("hub.terminals").length, 8);
+  assert.equal(herdr.shared("hub.terminals").length, 9);
 });

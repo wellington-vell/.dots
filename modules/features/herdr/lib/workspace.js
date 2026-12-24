@@ -93,15 +93,41 @@ export function layoutNow() {
   return parts && parts.name === (shared("layout") ?? null) ? parts : layoutParts(layout()); // a layout without tab-bar
 }
 
-// Terminals that have a parent or a name of their own, and the parents of those.
+export function liveRecords(records) {
+  if (!records || typeof records !== "object") return null;
+  const out = {};
+  let any = false;
+  for (const [id, rec] of Object.entries(records)) {
+    if (!rec || typeof rec !== "object") continue;
+    const state = rec.state ?? rec.status ?? null;
+    if (!state) continue;
+    out[id] = {
+      state,
+      ...(rec.title ? { title: rec.title } : {}),
+      ...(rec.msg ? { msg: rec.msg } : {}),
+      ...(rec.app ? { app: rec.app } : {}),
+      ...(rec.kind ? { kind: rec.kind } : {}),
+      ...(typeof rec.progress === "number" ? { progress: rec.progress } : {}),
+    };
+    any = true;
+  }
+  return any ? out : null;
+}
+
+// Terminals that have a parent, a name of their own, or live child records (background shells/tasks), and their parents.
 export function publishTerminals() {
   const all = terminals(), byAddress = new Map(all.map((k) => [k.address, k])), kept = new Set();
   for (const k of all) {
-    if (k.state !== "live" || !(k.parent || k.name || k.template)) continue;
+    if (k.state !== "live" || !(k.parent || k.name || k.template || liveRecords(k.records))) continue;
     for (let at = k; at && !kept.has(at); at = byAddress.get(at.parent)) kept.add(at);
   }
-  setShared("hub.terminals", all.filter((k) => kept.has(k)).map(({ address, parent, state, status, name, template, program }) =>
-    ({ address, parent, state, name, template, program, status: parent ? status : null })));
+  setShared("hub.terminals", all.filter((k) => kept.has(k)).map(({ address, parent, state, status, name, template, program, records }) => {
+    const recs = liveRecords(records);
+    return {
+      address, parent, state, name, template, program, status: parent ? status : null,
+      ...(recs ? { records: recs } : {}),
+    };
+  }));
 }
 export const relatedTerminals = () => shared("hub.terminals") ?? terminals();
 

@@ -7,7 +7,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, HoverCard } from "gpui-base";
 import { spaces, machines, panes, agents, focused, props, run, openOverlay, exec, hc, notify, theme, shared, setShared, setAgentOrder, watchFolder, window, nextCommand, checking } from "herdr";
 import { published } from "./lib/published.js";
-import { cleanAgentTitle, narrow, relatedTerminals, shortcuts, toggleSidebar, wheelStep } from "./lib/workspace.js";
+import { cleanAgentTitle, liveRecords, narrow, relatedTerminals, shortcuts, toggleSidebar, wheelStep } from "./lib/workspace.js";
 import {
   MARK,
   normPath,
@@ -99,10 +99,22 @@ function duration(ms) {
 }
 
 function kidStatus(k, listed) {
+  if (k.kind === "record") return k.status === "error" ? "blocked" : k.status;
   if (listed.has(k.address)) return listed.get(k.address);
   const s = k.status;
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 }
+
+const SHELL_RECORD_PROGRAM = {
+  key: "shell",
+  name: "shell",
+  icon: "mods/workspace-chrome/terminal.svg",
+  tint: true,
+  tile: null,
+  color: null,
+  shell: true,
+  agent: false,
+};
 
 // Live terminals by the terminal that started them.
 function liveChildren(all) {
@@ -115,15 +127,43 @@ function liveChildren(all) {
   return out;
 }
 
-function subAgentTree(children, addr, lead = []) {
-  const kids = children.get(addr) ?? [];
+// Background shells / tasks reported via OSC 7501 child records on a live terminal.
+function liveRecordChildren(all) {
+  const out = new Map();
+  for (const k of all) {
+    if (k.state !== "live") continue;
+    const recs = liveRecords(k.records);
+    if (!recs) continue;
+    const entries = Object.entries(recs).map(([id, rec]) => ({
+      kind: "record",
+      address: `${k.address}:rec:${id}`,
+      recordId: id,
+      parent: k.address,
+      name: rec.title || rec.msg || id,
+      detail: rec.title && rec.msg && rec.msg !== rec.title ? rec.msg : null,
+      status: rec.state === "error" ? "blocked" : rec.state,
+      progress: typeof rec.progress === "number" ? rec.progress : null,
+      program: SHELL_RECORD_PROGRAM,
+    }));
+    if (entries.length) out.set(k.address, entries);
+  }
+  return out;
+}
+
+function subAgentTree(children, records, addr, lead = []) {
+  const kids = [...(children.get(addr) ?? []), ...(records?.get(addr) ?? [])];
   return kids.flatMap((k, i) => {
     const last = i === kids.length - 1;
+    const nested = k.kind === "record" ? [] : subAgentTree(children, records, k.address, [...lead, last ? "" : "│"]);
     return [
       { t: k, lines: [...lead, last ? "└" : "├"] },
-      ...subAgentTree(children, k.address, [...lead, last ? "" : "│"]),
+      ...nested,
     ];
   });
+}
+
+function recordTooltip(k, st) {
+  return [k.name, k.detail, k.progress != null ? `${k.progress}%` : null, RAIL_SAYS[st] ?? st].filter(Boolean).join(" · ");
 }
 
 function leadPanesByTab(all) {
@@ -770,9 +810,11 @@ export default class Spaces extends View {
     const rawAgents = agents();
     this.trackAgents(rawAgents, now);
     const listed = new Map(rawAgents.map((a) => [a.address, a.status]));
-    const children = liveChildren(relatedTerminals());
+    const related = relatedTerminals();
+    const children = liveChildren(related);
+    const records = liveRecordChildren(related);
     const shownAgent = focused()?.agent ?? null;
-    const nested = new Set(rawAgents.flatMap((a) => subAgentTree(children, a.address).map((s) => s.t.address)));
+    const nested = new Set(rawAgents.flatMap((a) => subAgentTree(children, records, a.address).filter((s) => s.t.kind !== "record").map((s) => s.t.address)));
     const topAgents = rawAgents.filter((a) => a.pinned || !nested.has(a.address));
     const orderIdx = new Map(this.pinnedAgentOrder.map((addr, idx) => [addr, idx]));
     const pinnedAgents = topAgents
@@ -804,7 +846,7 @@ export default class Spaces extends View {
       return /^\d+$/.test(raw) ? (a.program?.name || raw) : raw;
     };
 
-    return { listed, children, shownAgent, pinnedAgents, bySpace, machineBySpace, labelOf };
+    return { listed, children, records, shownAgent, pinnedAgents, bySpace, machineBySpace, labelOf };
   }
 
   clearDragState(cx) {
@@ -975,9 +1017,11 @@ export default class Spaces extends View {
 
   subAgentRow(t, s, indentPx, listed, shownAgent) {
     const k = s.t;
+    const isRecord = k.kind === "record";
     const st = kidStatus(k, listed);
-    const pic = k.program?.icon ? agentProgramIcon(k.program, 13, t.foreground, t.dim) : null;
-    const on = k.address === shownAgent;
+    const pic = k.program?.icon ? agentProgramIcon(k.program, 13, isRecord ? t.dim : t.foreground, t.dim) : null;
+    const on = !isRecord && k.address === shownAgent;
+    const tip = isRecord ? recordTooltip(k, st) : null;
     return h_flex()
       .id(`sub-${k.address}`)
       .pl(indentPx + 14)
@@ -990,18 +1034,23 @@ export default class Spaces extends View {
       .text_size(12)
       .cursor_pointer()
       .when(on, (el) => el.bg(t.raised))
+      .when(Boolean(tip), (el) => el.tooltip(tip))
       .hover((el) => el.bg(t.hover))
-      .on_click(() => (listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : run("terminal.peek", { terminal: k.address })))
+      .on_click(() => {
+        const target = isRecord ? k.parent : k.address;
+        return listed.has(target) ? run("pane.focus", { terminal: target }) : run("terminal.peek", { terminal: target });
+      })
       .children(s.lines.map((l) => div().self_start().mt(-4).w(9).h(16).mr(4).flex_none()
         .when(Boolean(l), (el) => el.border_l(1.5).border_color(t.input))
         .when(l === "└" || l === "├", (el) => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), (el) => el.child(div().mr(7).child(pic)))
       .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
+      .when(isRecord && k.progress != null, (el) => el.child(div().flex_none().mr(4).text_size(10.5).text_color(t.dim).child(`${k.progress}%`)))
       .child(this.agentStatusBadge(t, st, true));
   }
 
   agentRowsWithSubs(a, indentPx, showSpace, visualIdx, ctx, t, now) {
-    const subs = subAgentTree(ctx.children, a.address);
+    const subs = subAgentTree(ctx.children, ctx.records, a.address);
     const open = !this.foldedAgents.has(a.address);
     const label = ctx.labelOf(a);
     const when = this.since(a);
@@ -1242,10 +1291,13 @@ export default class Spaces extends View {
         const hiddenAgents = folded
           ? [...spaceAgents, ...worktrees.flatMap((wt) => ctx.bySpace.get(wt.w.id) ?? [])]
           : [];
+        const hiddenStatuses = folded
+          ? hiddenAgents.flatMap((a) => [a.status, ...subAgentTree(ctx.children, ctx.records, a.address).map((s) => kidStatus(s.t, ctx.listed))])
+          : [];
         const hasChildren = spaceAgents.length > 0 || worktrees.length > 0;
 
         if (r.w.active && activeIdx === -1) activeIdx = baseOffset + out.length;
-        out.push(this.row(r, t, ps, gh, colors, spaceAgents, hiddenAgents, hasChildren, folded));
+        out.push(this.row(r, t, ps, gh, colors, spaceAgents, hiddenAgents, hasChildren, folded, hiddenStatuses));
 
         if (folded) {
           for (const wt of worktrees) {
@@ -1466,7 +1518,7 @@ export default class Spaces extends View {
       .when(showBehind, (el) => el.child(syncBtn("pull", "\u2193", g.behind, t.ansi1)));
   }
 
-  row({ w, i, g, tree }, t, ps, gh, colors, spaceAgents = [], hiddenAgents = [], hasChildren = false, folded = false) {
+  row({ w, i, g, tree }, t, ps, gh, colors, spaceAgents = [], hiddenAgents = [], hasChildren = false, folded = false, hiddenStatuses = null) {
     // One thing lit: when a visible agent beneath this space is focused, leave the highlight to that agent.
     const on = w.active && (folded || !spaceAgents.some((a) => a.focused));
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
@@ -1475,7 +1527,7 @@ export default class Spaces extends View {
     const showPinBtn = !tree && (hovered || isPinned);
     const pr = spacePullRequest(w, g, gh);
     const look = pr ? prLook(pr, t) : null;
-    const topHidden = hiddenAgents.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
+    const topHidden = (hiddenStatuses ?? hiddenAgents.map((a) => a.status)).reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
     const agentDropOnSpace = this.pressedAgent !== null && this.overAgent?.kind === "space" && this.overAgent.space === w.id;
     return v_flex()
       .relative()
@@ -1983,8 +2035,11 @@ export default class Spaces extends View {
     const focusEntry = (entry) => {
       if (!entry) return;
       if (entry.kind === "agent") run("pane.focus", { pane: entry.pane });
-      else if (ctx.listed.has(entry.address)) run("pane.focus", { terminal: entry.address });
-      else run("terminal.peek", { terminal: entry.address });
+      else {
+        const target = entry.kind === "record" ? entry.parent : entry.address;
+        if (ctx.listed.has(target)) run("pane.focus", { terminal: target });
+        else run("terminal.peek", { terminal: target });
+      }
     };
 
     const cardEls = [];
@@ -2198,12 +2253,14 @@ export default class Spaces extends View {
           .child(this.agentStatusBadge(t, a.status, true)),
       );
 
-      for (const s of subAgentTree(ctx.children, a.address)) {
+      for (const s of subAgentTree(ctx.children, ctx.records, a.address)) {
         const k = s.t;
+        const isRecord = k.kind === "record";
         const st = kidStatus(k, ctx.listed);
-        const on = k.address === ctx.shownAgent || (recentFocusScroll && k.address === activeAddr);
+        const on = !isRecord && (k.address === ctx.shownAgent || (recentFocusScroll && k.address === activeAddr));
         const isSubPreview = activePreview && !on && k.address === activeAddr;
-        const subPic = k.program?.icon ? agentProgramIcon(k.program, 12, t.foreground, t.dim) : null;
+        const subPic = k.program?.icon ? agentProgramIcon(k.program, 12, isRecord ? t.dim : t.foreground, t.dim) : null;
+        const tip = isRecord ? recordTooltip(k, st) : null;
         cardRows.push(
           h_flex()
             .id(`rail-hc-sub-${k.address}`)
@@ -2219,11 +2276,13 @@ export default class Spaces extends View {
             .cursor_pointer()
             .when(on, (el) => el.bg(t.selected))
             .when(isSubPreview, (el) => el.bg(t.raised).child(div().absolute().left(0).top(4).bottom(4).w(2).rounded(1).bg(t.accent)))
+            .when(Boolean(tip), (el) => el.tooltip(tip))
             .hover((el) => el.bg(t.hover))
             .on_click((_e, cx) => {
-              this.stackFront.set(w.id, { address: k.address, at: Date.now(), preview: false, baseFocused: k.address });
-              if (ctx.listed.has(k.address)) run("pane.focus", { terminal: k.address });
-              else run("terminal.peek", { terminal: k.address });
+              const target = isRecord ? k.parent : k.address;
+              this.stackFront.set(w.id, { address: target, at: Date.now(), preview: false, baseFocused: target });
+              if (ctx.listed.has(target)) run("pane.focus", { terminal: target });
+              else run("terminal.peek", { terminal: target });
               cx.notify();
             })
             .children(s.lines.map((l) => div().self_start().mt(-4).w(9).h(16).mr(4).flex_none()
@@ -2231,6 +2290,7 @@ export default class Spaces extends View {
               .when(l === "└" || l === "├", (el) => el.border_b(1.5).rounded_bl(6))))
             .when(Boolean(subPic), (el) => el.child(div().mr(6).child(subPic)))
             .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
+            .when(isRecord && k.progress != null, (el) => el.child(div().flex_none().mr(4).text_size(10).text_color(t.dim).child(`${k.progress}%`)))
             .child(this.agentStatusBadge(t, st, true)),
         );
       }
@@ -2336,15 +2396,17 @@ export default class Spaces extends View {
           label: ctx.labelOf(a),
           agent: a,
         });
-        for (const s of subAgentTree(ctx.children, a.address)) {
+        for (const s of subAgentTree(ctx.children, ctx.records, a.address)) {
           const k = s.t;
+          const isRecord = k.kind === "record";
           flat.push({
-            kind: "sub",
+            kind: isRecord ? "record" : "sub",
             address: k.address,
+            parent: k.parent,
             pane: null,
             program: k.program,
             status: kidStatus(k, ctx.listed),
-            focused: k.address === ctx.shownAgent,
+            focused: !isRecord && k.address === ctx.shownAgent,
             label: k.name || k.template || k.program?.name || k.address,
             agent: k,
           });

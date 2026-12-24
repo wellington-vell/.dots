@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync } from "node:fs";
 import { mount } from "./support/mount.js";
 import { workspace } from "./support/fixture.js";
-import { texts, byId, click } from "./support/fake-gpui.js";
+import { texts, byId, click, walk, called } from "./support/fake-gpui.js";
 import { calls, log, resetCalls, state } from "./support/fake-herdr.js";
 
 const mods = readdirSync(new URL("../config/mods/", import.meta.url))
@@ -57,6 +57,34 @@ test("space-list: clicking a space in the rail selects it", async () => {
   const { render, cx } = await mount("space-list", { over });
   click(render(), "rail-space-sp1", cx);
   assert.deepEqual(log.run.at(-1), ["space.select", { id: "sp1" }]);
+});
+
+test("space-list: shows an agent's running background shell record and focuses its parent on click", async () => {
+  const over = workspace({ spaceCount: 1, agentCount: 1, finished: 0 });
+  over.agents[0].status = "idle";
+  over.terminals[0].status = "idle";
+  over.terminals[0].records = { bg1: { state: "working", title: "Run full round", app: "claude-code" } };
+  const { render, cx } = await mount("space-list", { over });
+  const tree = render();
+  const row = byId(tree, "sub-t1:rec:bg1");
+  assert.ok(row, "expected background shell row under t1");
+  assert.ok(texts({ $: row }).includes("Run full round"));
+  click(tree, "sub-t1:rec:bg1", cx);
+  assert.deepEqual(log.run.at(-1), ["pane.focus", { terminal: "t1" }]);
+  // Folding the agent hides the shell row and shows its count.
+  click(tree, "agent-fold-btn-t1", cx);
+  assert.equal(byId(render(), "sub-t1:rec:bg1"), undefined);
+  // In the collapsed rail, the single agent + running shell renders as a stack with the shell in its hover card.
+  state.shared["hub.sidebar.hiding"] = { narrow: true };
+  const rail = render();
+  const hc = [...walk(rail)].find((n) => n.tag === "hover_card" && n.args[0] === "rail-stack-hc-sp0");
+  assert.ok(hc, "expected rail stack hover card for sp0");
+  const trigger = called(hc, "trigger")[0]?.[0];
+  const content = called(hc, "content")[0]?.[0];
+  assert.ok(byId(trigger, "rail-stack-sp0"));
+  assert.ok(byId(content, "rail-hc-sub-t1:rec:bg1"));
+  click(content, "rail-hc-sub-t1:rec:bg1", cx);
+  assert.deepEqual(log.run.at(-1), ["pane.focus", { terminal: "t1" }]);
 });
 
 test("space-list: a pin made between redraws is drawn next time", async () => {
@@ -151,4 +179,15 @@ test("tab-bar: every tab of the space has its close and select targets", async (
   const { render } = await mount("tab-bar");
   const drawn = render();
   for (const tab of state.spaces[0].tabs) assert.ok(byId(drawn, `tab-${tab.id}`) || texts(drawn).includes(tab.name), tab.name);
+});
+
+test("tab-bar: groups an agent's running background shell record beside its tab", async () => {
+  const over = workspace({ spaceCount: 1, agentCount: 2, finished: 0 });
+  over.terminals[0].records = { bg1: { state: "working", title: "Run full round", app: "claude-code" } };
+  const { render, cx } = await mount("tab-bar", { over });
+  const drawn = render();
+  assert.ok(byId(drawn, "group-tab:tb0"), "expected grouped capsule around tab 1 and its shell");
+  assert.ok(byId(drawn, "subtab-t1:rec:bg1"), "expected shell pill beside tab 1");
+  click(drawn, "subtab-t1:rec:bg1", cx);
+  assert.deepEqual(log.run.at(-1), ["tab.select", { id: "tb0" }]);
 });

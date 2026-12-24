@@ -2,7 +2,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, agents, focused, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
 import { published } from "./lib/published.js";
-import { cleanAgentTitle, shortcuts, findNode, publishLayout, publishNarrow, relatedTerminals } from "./lib/workspace.js";
+import { cleanAgentTitle, liveRecords, shortcuts, findNode, publishLayout, publishNarrow, relatedTerminals } from "./lib/workspace.js";
 
 // Side panels: panel-rail draws their buttons and sends clicks here.
 const PANELS = ["inbox", "github", "linear", "files", "search", "changes"];
@@ -171,19 +171,56 @@ function buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusSt
     }
   }
 
+  // Attach live background shells / tasks reported via OSC 7501 child records.
+  let recSeq = 0;
+  for (const [addr, parentNode] of nodeByAddr.entries()) {
+    const k = termByAddr.get(addr);
+    if (!k || k.state !== "live") continue;
+    const recs = liveRecords(k.records);
+    if (!recs) continue;
+    for (const [recId, rec] of Object.entries(recs)) {
+      const st = rec.state === "error" ? "blocked" : rec.state;
+      parentNode.children.push({
+        kind: "record",
+        id: `rec:${addr}:${recId}`,
+        address: `${addr}:rec:${recId}`,
+        parentAddr: addr,
+        parentTabId: parentNode.kind === "tab" ? parentNode.tabId : null,
+        recordId: recId,
+        order: shown.length + subNodes.size + recSeq++,
+        leadAddr: addr,
+        termAddrs: [],
+        name: rec.title || rec.msg || recId,
+        detail: rec.title && rec.msg && rec.msg !== rec.title ? rec.msg : null,
+        progress: typeof rec.progress === "number" ? rec.progress : null,
+        icon: "mods/workspace-chrome/terminal.svg",
+        tint: true,
+        issue: null,
+        status: st,
+        active: false,
+        children: [],
+        parent: parentNode,
+      });
+    }
+  }
+
   const annotate = (n, depth, trail) => {
     n.depth = depth;
     n.breadcrumb = [...trail, n.name];
     n.children.sort((a, b) => a.order - b.order);
     let anyActive = n.active;
     let subCount = 0;
+    let shellCount = 0;
     for (const ch of n.children) {
       annotate(ch, depth + 1, n.breadcrumb);
       if (ch.hasActive) anyActive = true;
-      subCount += 1 + ch.descendantCount;
+      if (ch.kind === "record") shellCount += 1;
+      else subCount += 1 + ch.descendantCount;
+      shellCount += ch.shellCount;
     }
     n.hasActive = anyActive;
     n.descendantCount = subCount;
+    n.shellCount = shellCount;
   };
   for (const r of roots) annotate(r, 0, []);
 
@@ -209,11 +246,12 @@ function buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusSt
         breadcrumb: n.breadcrumb,
         hasChildren: n.children.length > 0,
         descendantCount: n.descendantCount,
+        shellCount: n.shellCount,
       },
     ]),
   );
 
-  return { roots, dfsNodes, tabNodes, desiredTabIds, drawn };
+  return { roots, dfsNodes, tabNodes, desiredTabIds, drawn, agentStatuses };
 }
 
 export default class Tabs extends View {
@@ -607,7 +645,7 @@ export default class Tabs extends View {
       visibleKids.push(...pruned);
     }
     if (node.kind === "tab" && hidden.has(node.tabId)) {
-      return visibleKids;
+      return visibleKids.filter((item) => item.node.kind !== "record");
     }
     return [{ node, children: visibleKids }];
   }
@@ -835,13 +873,13 @@ export default class Tabs extends View {
     const allTerms = relatedTerminals();
     const allAgents = agents();
     const focusState = focused();
-    const { roots, dfsNodes, desiredTabIds, drawn } = buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusState);
+    const { roots, dfsNodes, desiredTabIds, drawn, agentStatuses } = buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusState);
 
     if (space?.id && !this.dragging && !paneDrag && !this.detaching) {
       this.syncTabOrder(space.id, shown, desiredTabIds);
     }
 
-    const liveWidthKeys = new Set([...Object.keys(drawn), ...dfsNodes.filter((n) => n.kind === "sub").map((n) => n.id)]);
+    const liveWidthKeys = new Set([...Object.keys(drawn), ...dfsNodes.filter((n) => n.kind !== "tab").map((n) => n.id)]);
     for (const id of Object.keys(this.widths)) if (!liveWidthKeys.has(id)) delete this.widths[id];
     const liveRootIds = new Set(roots.map((r) => r.id));
     for (const id of Object.keys(this.rootWidths)) if (!liveRootIds.has(id)) delete this.rootWidths[id];
@@ -866,11 +904,14 @@ export default class Tabs extends View {
 
     const renderTabPill = (node, { inGroup = false, depth = 0, isSubCoord = false } = {}) => {
       const c = node.tab;
-      const { index, icon, tint, issue, breadcrumb, descendantCount } = drawn[c.id];
+      const { index, icon, tint, issue, breadcrumb, descendantCount, shellCount } = drawn[c.id];
       const num = String(index);
       const pathText = breadcrumb.join(" › ");
-      const countText = descendantCount > 0 ? ` · ${descendantCount} ${descendantCount === 1 ? "subagent" : "subagents"}` : "";
-      const tipBase = `${pathText}${issue ? ` · ${issue}` : ""}${countText}`;
+      const countText = [
+        descendantCount > 0 ? `${descendantCount} ${descendantCount === 1 ? "subagent" : "subagents"}` : null,
+        shellCount > 0 ? `${shellCount} ${shellCount === 1 ? "shell" : "shells"}` : null,
+      ].filter(Boolean).join(" · ");
+      const tipBase = `${pathText}${issue ? ` · ${issue}` : ""}${countText ? ` · ${countText}` : ""}`;
       const tabTip = tipWithKey(tipBase, index <= 9 ? `tab.select:${index}` : null);
       const isDragged = this.dragging && this.pressed === c.id;
       const dropSide = (this.dragging && this.drop?.tabId === c.id)
@@ -926,7 +967,10 @@ export default class Tabs extends View {
     };
 
     const renderSubPill = (node, { depth = 1 } = {}) => {
-      const tip = `${node.breadcrumb.join(" › ")} · Click to peek`;
+      const isRecord = node.kind === "record";
+      const tip = isRecord
+        ? [node.breadcrumb.join(" › "), node.detail, node.progress != null ? `${node.progress}%` : null].filter(Boolean).join(" · ")
+        : `${node.breadcrumb.join(" › ")} · Click to peek`;
       const pillH = depth >= 2 ? 22 : 24;
       const iconSize = 12;
       const statusEl = renderStatus(node.status, true);
@@ -938,7 +982,15 @@ export default class Tabs extends View {
         .bg(node.active ? t.raised : withAlpha(t.chrome, "99"))
         .hover((s) => s.bg(t.hover).border_color(t.border))
         .on_mouse_down("left", stop)
-        .on_click(() => run("terminal.peek", { terminal: node.address }))
+        .on_click(() => {
+          if (isRecord) {
+            if (node.parentTabId) run("tab.select", { id: node.parentTabId });
+            else if (agentStatuses.has(node.parentAddr)) run("pane.focus", { terminal: node.parentAddr });
+            else run("terminal.peek", { terminal: node.parentAddr });
+            return;
+          }
+          run("terminal.peek", { terminal: node.address });
+        })
         .when(Boolean(node.icon), (el) => el.child(node.tint ? svg(node.icon).size(iconSize).flex_none().text_color(t.muted) : image(node.icon).size(iconSize).flex_none()))
         .when(Boolean(statusEl), (el) => el.child(statusEl));
     };
