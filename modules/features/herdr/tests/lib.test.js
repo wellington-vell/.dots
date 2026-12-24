@@ -282,6 +282,7 @@ test("resolveGitRoot: caches roots and non-repos across callers and invalidates 
   assert.equal(runs, 2);
   assert.equal(await resolveGitRoot("/repo/cached", null, { force: true }), "/repo/cached");
   assert.equal(runs, 3);
+  assert.equal(globalThis[Symbol.for("herdr.gitRootsPending.v1")], undefined, "in-flight promises must stay module-local across mod reloads");
 });
 
 test("parsePorcelainV2: extracts branch metadata, staged/unstaged, renames, conflicts, and untracked", () => {

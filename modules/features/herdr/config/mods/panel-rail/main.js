@@ -88,6 +88,7 @@ export default class Rail extends View {
     this.context = null;
     this.loading = false;
     this.refreshQueued = false;
+    this.refreshQueuedForce = false;
     this.windowActive = true;
     if (checking()) return;
     this.scheduleRefresh(cx, true);
@@ -116,12 +117,15 @@ export default class Rail extends View {
   }
 
   scheduleRefresh(cx, force = false) {
-    if (this.refreshQueued && !force) return;
+    this.refreshQueuedForce ||= force;
+    if (this.refreshQueued) return;
     this.refreshQueued = true;
     cx.spawn(async (cx) => {
       await cx.sleep(0);
+      const runForce = this.refreshQueuedForce;
       this.refreshQueued = false;
-      if (force) this.refreshChanges(cx);
+      this.refreshQueuedForce = false;
+      if (runForce) this.refreshChanges(cx);
       else this.refreshIfDue(cx);
     });
   }

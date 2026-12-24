@@ -215,6 +215,7 @@ export default class Changes extends View {
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.refreshQueued = false;
+    this.refreshQueuedForce = false;
     this.statusSig = "";
     this.refresh(cx);
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
@@ -240,12 +241,15 @@ export default class Changes extends View {
   }
 
   scheduleRefresh(cx, force = false) {
-    if (this.refreshQueued && !force) return;
+    this.refreshQueuedForce ||= force;
+    if (this.refreshQueued) return;
     this.refreshQueued = true;
     cx.spawn(async (cx) => {
       await cx.sleep(0);
+      const runForce = this.refreshQueuedForce;
       this.refreshQueued = false;
-      if (force) this.refresh(cx);
+      this.refreshQueuedForce = false;
+      if (runForce) this.refresh(cx);
       else this.refreshIfDue(cx);
     });
   }
@@ -385,7 +389,7 @@ export default class Changes extends View {
           this.loading = false;
           this.refreshing = false;
         }
-        if (changed || wasRefreshing) cx.notify();
+        if (changed || wasRefreshing || !this.root) cx.notify();
       }
     });
   }
@@ -1559,7 +1563,7 @@ export default class Changes extends View {
                   ))
               ))
             .when(total === 0, (g) => g.child(div().px(10).py(8).text_size(12).text_color(t.dim)
-              .child(this.error || (this.loading ? "Loading changes…" : this.root ? "No uncommitted changes" : "No folder"))))
+              .child(this.error || (this.root ? "No uncommitted changes" : this.loading ? "Loading changes…" : "No folder"))))
             .when(this.limited, (g) => g.child(div().px(10).py(4).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files per group")))
         )
       )

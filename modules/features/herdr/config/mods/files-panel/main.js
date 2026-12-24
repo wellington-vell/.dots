@@ -312,17 +312,21 @@ export default class Files extends View {
     this.nestedCache = new Map(); // prefix -> { raw, sig, entries }
     this.nesting = { enabled: false, expand: true, rules: [], sig: "" };
     this.refreshQueued = false;
+    this.refreshQueuedForce = false;
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
   }
 
   scheduleRefresh(cx, force = false) {
-    if (this.refreshQueued && !force) return;
+    this.refreshQueuedForce ||= force;
+    if (this.refreshQueued) return;
     this.refreshQueued = true;
     cx.spawn(async (cx) => {
       await cx.sleep(0);
+      const runForce = this.refreshQueuedForce;
       this.refreshQueued = false;
-      if (force) this.refresh(cx);
+      this.refreshQueuedForce = false;
+      if (runForce) this.refresh(cx);
       else this.refreshIfDue(cx);
     });
   }
@@ -485,7 +489,7 @@ export default class Files extends View {
           this.loading = false;
           this.refreshing = false;
         }
-        if (changed || wasRefreshing) cx.notify();
+        if (changed || wasRefreshing || !this.entries.has("")) cx.notify();
       }
     });
   }
@@ -659,7 +663,7 @@ export default class Files extends View {
             .when(!hasOpen, el => el.text_color(t.dim).opacity(0.45))
             .child(svg("assets/icons/collapse-all.svg").size(14)))))
       .child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(treeRows)
-        .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
+        .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.entries.has("") ? "No files" : this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total"))));
   }
 }

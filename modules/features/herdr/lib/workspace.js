@@ -272,9 +272,12 @@ export const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-
 
 // In-VM cache of git toplevel roots so panel-rail, changes-panel, files-panel, and status-bar
 // don't re-spawn `git rev-parse --show-toplevel` on every poll or folder-watch tick.
+// Only plain `{ root, at }` results are shared in globalThis; in-flight Promises stay module-local
+// so hot-reloading one mod can never leave a dead Promise blocking another mod.
 const GIT_ROOT_TTL = 5 * 60_000;
 const gitRootCache = globalThis[Symbol.for("herdr.gitRoots.v1")] ??= new Map();
-const gitRootPending = globalThis[Symbol.for("herdr.gitRootsPending.v1")] ??= new Map();
+delete globalThis[Symbol.for("herdr.gitRootsPending.v1")];
+const gitRootPending = new Map();
 
 export function clearGitRoot(cwd, on = null) {
   if (!cwd) return;
