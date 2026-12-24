@@ -1205,3 +1205,78 @@ test("github-view link handler: terminal commit URL opens file-view commit tab",
   assert.equal(spec.props.repoName, "o/r");
   assert.equal(spec.props.fullHash, "fb89c39a7de0");
 });
+
+test("files-panel: collapse all counts and folds default-expanded and toggled nested files", async () => {
+  const root = "/src/sepro";
+  const settingsJson = JSON.stringify({
+    "explorer.fileNesting.enabled": true,
+    "explorer.fileNesting.expand": true,
+    "explorer.fileNesting.patterns": {
+      "package.json": ".dockerignore, .env.*, pnpm-lock.yaml",
+    },
+  });
+  const m = await mount("files-panel", {
+    over: {
+      spaces: [{ id: "sp0", name: "sepro", folder: root, active: true, tabs: [{ id: "t0", active: true, title: "sh", panes: 1 }] }],
+      panes: [{ pane: "p0", tab: "t0", cwd: root, active: true, focused: true }],
+      shared: { "hub.focus": { space: "sp0", tab: "t0", pane: "p0", cwd: root } },
+      files: { [`${root}/.vscode/settings.json`]: settingsJson },
+      exec: async (cmd, args) => {
+        if (cmd === "sh" && args[3] === root) {
+          return {
+            code: 0,
+            stdout: "d\0apps\0f\0package.json\0f\0.dockerignore\0f\0.env.development\0",
+            stderr: "",
+          };
+        }
+        if (cmd === "sh" && args[3] === `${root}/apps`) {
+          return {
+            code: 0,
+            stdout: "f\0package.json\0f\0pnpm-lock.yaml\0",
+            stderr: "",
+          };
+        }
+        if (cmd === "git" && args[0] === "rev-parse") return { code: 1, stdout: "", stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    },
+  });
+  await flush();
+
+  // Default-expanded nested package.json enables Collapse All even with no folders open.
+  let tree = m.render();
+  assert.ok(byId(tree, "file-.dockerignore"), "nested child should be visible initially");
+  const hasCollapseClick = (t) => byId(t, "files-collapse-all").calls.some(([c]) => c === "on_click");
+  assert.ok(hasCollapseClick(tree), "collapse-all should be enabled when package.json is expanded");
+
+  // Clicking Collapse All folds package.json and disables the button.
+  clickId(tree, "files-collapse-all", m.cx);
+  tree = m.render();
+  assert.equal(byId(tree, "file-.dockerignore"), undefined, "nested child should be hidden after collapseAll");
+  assert.ok(!hasCollapseClick(tree), "collapse-all should be disabled once everything is folded");
+
+  // Re-expanding package.json via its chevron re-enables Collapse All.
+  clickId(tree, "nest-package.json", m.cx);
+  tree = m.render();
+  assert.ok(byId(tree, "file-.dockerignore"), "nested child should be visible after toggling open");
+  assert.ok(hasCollapseClick(tree), "collapse-all should be enabled after expanding nested file");
+
+  // Expanding a subfolder with its own nested package.json and collapsing all folds both folders and nested files.
+  clickId(tree, "file-apps", m.cx);
+  await flush();
+  tree = m.render();
+  assert.ok(byId(tree, "file-apps/pnpm-lock.yaml"), "subfolder nested child should be visible");
+  clickId(tree, "files-collapse-all", m.cx);
+  tree = m.render();
+  assert.equal(m.view.folders.size, 0);
+  assert.equal(byId(tree, "file-.dockerignore"), undefined);
+  assert.equal(byId(tree, "file-apps/package.json"), undefined);
+  assert.ok(!hasCollapseClick(tree));
+
+  // Re-opening the subfolder keeps its nested package.json collapsed.
+  clickId(tree, "file-apps", m.cx);
+  await flush();
+  tree = m.render();
+  assert.ok(byId(tree, "file-apps/package.json"));
+  assert.equal(byId(tree, "file-apps/pnpm-lock.yaml"), undefined);
+});

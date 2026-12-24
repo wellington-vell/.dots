@@ -463,14 +463,38 @@ export default class Files extends View {
     cx.notify();
   }
 
+  entriesFor(prefix) {
+    const raw = this.entries.get(prefix) ?? [];
+    const dirName = prefix ? prefix.split("/").pop() : (this.root?.split(/[\\/]/).pop() ?? "");
+    return nestEntries(raw, dirName, this.nesting);
+  }
+
+  openNestedPaths() {
+    if (!this.nesting?.enabled || !this.nesting.rules?.length) return [];
+    const open = [];
+    for (const prefix of ["", ...this.folders]) {
+      for (const entry of this.entriesFor(prefix)) {
+        if (!entry.dir && entry.nested?.length) {
+          const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+          if (this.isNestedOpen(path)) open.push(path);
+        }
+      }
+    }
+    return open;
+  }
+
   collapseAll(cx) {
-    if (!this.folders.size && !this.nestedToggled.size) return;
-    for (const folder of [...this.folders]) {
-      this.folders.delete(folder);
-      this.entries.delete(folder);
+    const openNested = this.openNestedPaths();
+    if (!this.folders.size && !openNested.length) return;
+    for (const path of openNested) {
+      this.nestedToggled.set(path, false);
     }
     for (const [k, v] of [...this.nestedToggled.entries()]) {
       if (v) this.nestedToggled.set(k, false);
+    }
+    for (const folder of [...this.folders]) {
+      this.folders.delete(folder);
+      this.entries.delete(folder);
     }
     cx.notify();
   }
@@ -491,10 +515,11 @@ export default class Files extends View {
     void openViewerTab(name, { kind: "file", root: this.root, path, on: this.on });
   }
 
-  renderRow(entry, prefix, depth, out, t, light) {
+  renderRow(entry, prefix, depth, out, t, light, state) {
     const path = prefix ? `${prefix}/${entry.name}` : entry.name;
     const hasNested = !entry.dir && Array.isArray(entry.nested) && entry.nested.length > 0;
     const open = entry.dir ? this.folders.has(path) : (hasNested ? this.isNestedOpen(path) : false);
+    if (hasNested && open && state) state.hasOpen = true;
     const mark = this.marks[under(this.root, path)];
     const iconPath = entry.dir ? folderIcon(entry.name, open, light) : fileIcon(entry.name, light, path);
     const parts = [path];
@@ -531,23 +556,20 @@ export default class Files extends View {
       .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark))));
 
     if (entry.dir && open) {
-      this.rows(path, depth + 1, out, t, light);
+      this.rows(path, depth + 1, out, t, light, state);
     } else if (hasNested && open) {
       for (const child of entry.nested) {
         if (out.length >= TOTAL) break;
-        this.renderRow(child, prefix, depth + 1, out, t, light);
+        this.renderRow(child, prefix, depth + 1, out, t, light, state);
       }
     }
   }
 
-  rows(prefix, depth, out, t, light) {
+  rows(prefix, depth, out, t, light, state) {
     if (out.length >= TOTAL || depth > 40) return out;
-    const raw = this.entries.get(prefix) ?? [];
-    const dirName = prefix ? prefix.split("/").pop() : (this.root?.split(/[\\/]/).pop() ?? "");
-    const entries = nestEntries(raw, dirName, this.nesting);
-    for (const entry of entries) {
+    for (const entry of this.entriesFor(prefix)) {
       if (out.length >= TOTAL) break;
-      this.renderRow(entry, prefix, depth, out, t, light);
+      this.renderRow(entry, prefix, depth, out, t, light, state);
     }
     return out;
   }
@@ -558,7 +580,9 @@ export default class Files extends View {
     const t = theme();
     const light = isLightTheme(t);
     const bare = props()?.bare === true;
-    const hasOpen = this.folders.size > 0;
+    const state = { hasOpen: this.folders.size > 0 };
+    const treeRows = this.rows("", 0, [], t, light, state);
+    const { hasOpen } = state;
     return v_flex().id("files").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
       .when(!bare, el => el.bg(t.chrome))
       .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
@@ -574,12 +598,12 @@ export default class Files extends View {
             .when(Boolean(this.refreshing), el => el.text_color(t.dim).opacity(0.45))
             .child(svg("mods/files-panel/refresh.svg").size(14)))
           .child(div().id("files-collapse-all").size(24).flex().items_center().justify_center().rounded(5).flex_none()
-            .tooltip("Collapse all folders")
+            .tooltip("Collapse all")
             .when(hasOpen, el => el.cursor_pointer().text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
               .on_click((_e, cx) => this.collapseAll(cx)))
             .when(!hasOpen, el => el.text_color(t.dim).opacity(0.45))
             .child(svg("assets/icons/collapse-all.svg").size(14)))))
-      .child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t, light))
+      .child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(treeRows)
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total"))));
   }
