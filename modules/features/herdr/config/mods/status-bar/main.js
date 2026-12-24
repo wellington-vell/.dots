@@ -7,7 +7,7 @@ import { spaces, agents, panes, focused, theme, run, exec, hc, keys, window, sha
 import { USAGE_EVERY, claudeCredsSnapshot, claudeUsage, grokUsage, antigravityUsage, backoff } from "./usage.js";
 import { WINDOW, sample } from "./system.js";
 import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
-import { publishTerminals, rebuildNixos, resolveGitRoot, spaceCwd } from "./lib/workspace.js";
+import { publishTerminals, rebuildNixos, resolveGitRepo, spaceCwd } from "./lib/workspace.js";
 import { hydrateTelemetry, publishReading, recordTelemetry, serializeTelemetry } from "./lib/system-feed.js";
 import { publish } from "./lib/published.js";
 import { ghCacheSnapshot, ghCacheSync, ghCacheBackfill, ghCacheUpsert } from "./lib/gh-cache.js";
@@ -55,7 +55,12 @@ async function readLocalOriginUrl(repo) {
         }
       }
     }
-    const cfg = await fs.readFile(`${gitDir}/config`, "utf8");
+    let cfg = await fs.readFile(`${gitDir}/config`, "utf8").catch(() => null);
+    if (cfg === null) {
+      const head = await fs.readFile(`${repo}/HEAD`, "utf8").catch(() => null);
+      if (head) cfg = await fs.readFile(`${repo}/config`, "utf8").catch(() => null);
+    }
+    if (cfg === null) return { read: false, url: null };
     return { read: true, url: parseOriginUrlFromGitConfig(cfg) };
   } catch {
     return { read: false, url: null };
@@ -541,7 +546,7 @@ export default class CcStatus extends View {
   async repoOf(cwd) {
     if (!cwd) return null;
     if (!(cwd in this.roots)) {
-      this.roots[cwd] = await resolveGitRoot(cwd, null, { timeout: 8_000 });
+      this.roots[cwd] = await resolveGitRepo(cwd, null, { timeout: 8_000 });
     }
     return this.roots[cwd];
   }

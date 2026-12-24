@@ -42,7 +42,6 @@
 
           git -C "$dir" init --bare --quiet .git
           git -C "$dir" remote add origin "$url"
-          git -C "$dir" config --local status.showUntrackedFiles no
           git -C "$dir" fetch origin
           git -C "$dir" remote set-head origin --auto >/dev/null 2>&1 || true
 

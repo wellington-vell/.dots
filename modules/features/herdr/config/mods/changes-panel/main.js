@@ -11,7 +11,7 @@ const ANIM_O = { duration: 150, easing: "ease-out" };
 
 import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
-import { GIT_READ, location, publishChanges, refreshDue, resolveGitRoot, watchRoot } from "./lib/workspace.js";
+import { GIT_READ, location, publishChanges, refreshDue, resolveGitRepo, resolveGitRoot, watchRoot } from "./lib/workspace.js";
 
 const repoScans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
 
@@ -170,6 +170,7 @@ export default class Changes extends View {
     this.staged = [];
     this.unstaged = [];
     this.message = "";
+    this.isBare = false;
     this.branch = null;
     this.upstream = null;
     this.headHash = null;
@@ -269,6 +270,7 @@ export default class Changes extends View {
     if (visiting) {
       this.context = { key: next, on, dirtyAt: 0 };
       this.root = null;
+      this.isBare = false;
       this.branch = null;
       this.upstream = null;
       this.headHash = null;
@@ -327,13 +329,60 @@ export default class Changes extends View {
         const root = await resolveGitRoot(cwd, on, { force });
         if (!this.current(context)) return;
         if (!root) {
-          this.root = null; this.branch = null; this.upstream = null; this.headHash = null; this.staged = []; this.unstaged = [];
-          this.error = "Not a git repository";
-          this.statusSig = "";
-          changed = true;
-          publishChanges(context.key, null, 0);
+          const bareRoot = await resolveGitRepo(cwd, on);
+          if (!this.current(context)) return;
+          if (!bareRoot) {
+            this.root = null; this.isBare = false; this.branch = null; this.upstream = null; this.headHash = null; this.staged = []; this.unstaged = [];
+            this.error = "Not a git repository";
+            this.statusSig = "";
+            changed = true;
+            publishChanges(context.key, null, 0);
+            return;
+          }
+          const git = (args) => exec("git", [...GIT_READ, ...args], { cwd: bareRoot, on });
+          const [headRes, refRes] = await Promise.all([
+            git(["rev-parse", "--verify", "HEAD"]).catch(() => null),
+            git(["symbolic-ref", "--short", "-q", "HEAD"]).catch(() => null),
+          ]);
+          if (!this.current(context)) return;
+          const finished = Date.now(), duration = finished - started;
+          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
+          context.watchAt = finished + Math.max(1500, delay);
+          context.pollAt = finished + Math.max(30000, delay);
+          if (context.dirtyAt <= started) context.dirtyAt = 0;
+
+          const headHash = headRes?.code === 0 ? (headRes.stdout.trim() || null) : null;
+          const branch = refRes?.code === 0 ? (refRes.stdout.trim() || null) : null;
+          const nextSig = `bare\0${bareRoot}\0${headHash ?? ""}\0${branch ?? ""}`;
+          const bareChanged = nextSig !== this.statusSig;
+          if (bareChanged || !this.root || !this.isBare) {
+            this.statusSig = nextSig;
+            this.root = bareRoot;
+            this.on = on;
+            this.isBare = true;
+            this.hasHead = Boolean(headHash);
+            this.headHash = headHash;
+            this.branch = branch;
+            this.upstream = null;
+            this.staged = [];
+            this.unstaged = [];
+            this.limited = false;
+            this.error = "Bare repository — open a worktree for changes";
+            changed = true;
+            publishChanges(context.key, null, 0);
+            cx.notify();
+          }
+          if (bareChanged || force || visiting || !this.extra.graph.length) {
+            for (const sec of ["graph", "branches", "remotes", "stashes"]) {
+              if (!this.collapsed[sec]) {
+                await this.loadSection(sec, context);
+                changed = true;
+              }
+            }
+          }
           return;
         }
+        this.isBare = false;
         if (force) repoScans.delete(JSON.stringify([on, root]));
         const git = (args) => exec("git", [...GIT_READ, ...args], { cwd: root, on });
         watchRoot(this, root, context, cx);
@@ -1028,20 +1077,20 @@ export default class Changes extends View {
       { label: "Copy Short Hash", icon: "assets/octicons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(c.hash) },
       { label: "Copy Commit Message", icon: "mods/workspace-chrome/file-text.svg", local: true, onClick: (cx) => cx.write_to_clipboard(c.subject) },
       { sep: true },
-      { label: "Checkout Commit", icon: "mods/workspace-chrome/git-branch.svg", disabled: c.isHead, onClick: (cx) => this.runGitAction([["checkout", c.fullHash]], cx) },
-      { label: "Cherry-Pick Commit", icon: "mods/workspace-chrome/plus.svg", disabled: c.isHead, onClick: (cx) => this.runGitAction([["cherry-pick", c.fullHash]], cx) },
-      { label: "Revert Commit", icon: "mods/changes-panel/discard.svg", onClick: (cx) => this.askRevertCommit(c, cx) },
+      { label: "Checkout Commit", icon: "mods/workspace-chrome/git-branch.svg", disabled: this.isBare || c.isHead, onClick: (cx) => this.runGitAction([["checkout", c.fullHash]], cx) },
+      { label: "Cherry-Pick Commit", icon: "mods/workspace-chrome/plus.svg", disabled: this.isBare || c.isHead, onClick: (cx) => this.runGitAction([["cherry-pick", c.fullHash]], cx) },
+      { label: "Revert Commit", icon: "mods/changes-panel/discard.svg", disabled: this.isBare, onClick: (cx) => this.askRevertCommit(c, cx) },
       { sep: true },
-      { label: "Reset Soft to Commit", icon: "mods/workspace-chrome/clock.svg", disabled: c.isHead, onClick: (cx) => this.askResetCommit(c, "soft", cx) },
-      { label: "Reset Hard to Commit", icon: "mods/changes-panel/discard.svg", danger: true, disabled: c.isHead, onClick: (cx) => this.askResetCommit(c, "hard", cx) },
+      { label: "Reset Soft to Commit", icon: "mods/workspace-chrome/clock.svg", disabled: this.isBare || c.isHead, onClick: (cx) => this.askResetCommit(c, "soft", cx) },
+      { label: "Reset Hard to Commit", icon: "mods/changes-panel/discard.svg", danger: true, disabled: this.isBare || c.isHead, onClick: (cx) => this.askResetCommit(c, "hard", cx) },
     ];
   }
 
   branchMenuItems(b) {
     return [
-      { label: "Checkout Branch", icon: "mods/workspace-chrome/check.svg", disabled: b.current, onClick: (cx) => this.checkoutBranch(b.name, cx) },
-      { label: "Merge into Current", icon: "mods/workspace-chrome/git-branch.svg", disabled: b.current, onClick: (cx) => this.mergeBranch(b.name, cx) },
-      { label: "Rebase Current onto Branch", icon: "mods/workspace-chrome/layers.svg", disabled: b.current, onClick: (cx) => this.askRebaseBranch(b.name, cx) },
+      { label: "Checkout Branch", icon: "mods/workspace-chrome/check.svg", disabled: this.isBare || b.current, onClick: (cx) => this.checkoutBranch(b.name, cx) },
+      { label: "Merge into Current", icon: "mods/workspace-chrome/git-branch.svg", disabled: this.isBare || b.current, onClick: (cx) => this.mergeBranch(b.name, cx) },
+      { label: "Rebase Current onto Branch", icon: "mods/workspace-chrome/layers.svg", disabled: this.isBare || b.current, onClick: (cx) => this.askRebaseBranch(b.name, cx) },
       { sep: true },
       { label: "Push Branch", icon: "mods/workspace-chrome/git-compare.svg", onClick: (cx) => this.pushBranch(b, cx) },
       { label: "Copy Branch Name", icon: "assets/octicons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(b.name) },
@@ -1285,7 +1334,7 @@ export default class Changes extends View {
     const bare = props()?.bare === true;
 
     const total = this.staged.length + this.unstaged.length;
-    const enabled = Boolean(this.message.trim() && this.root && total > 0 && !this.busy && !this.loading);
+    const enabled = Boolean(!this.isBare && this.message.trim() && this.root && total > 0 && !this.busy && !this.loading);
 
     const stagedH = this.staged.length ? this.staged.length * 25 + (this.staged.length - 1) * 2 : 0;
     const changesH = this.unstaged.length ? this.unstaged.length * 25 + (this.unstaged.length - 1) * 2 : 0;
@@ -1297,7 +1346,7 @@ export default class Changes extends View {
       + (this.collapsed.branches ? 0 : branchesH)
       + (this.collapsed.remotes ? 0 : remotesH)
       + (this.collapsed.stashes ? 0 : stashesH);
-    const topChromeH = (bare ? 32 : 42) + 84 + (this.note ? 20 : 0) + (this.pendingDiscard ? 90 : 0);
+    const topChromeH = (bare ? 32 : 42) + (this.isBare ? 12 : 84) + (this.note ? 20 : 0) + (this.pendingDiscard ? 90 : 0);
     const availBelowTop = Math.max(160, this.panelHeight - topChromeH - otherBottomH - 29);
     const changesDesiredH = total === 0
       ? 34
@@ -1316,7 +1365,7 @@ export default class Changes extends View {
 
     const branchHeaderMenu = [
       { label: "Fetch & Prune", icon: "mods/workspace-chrome/git-branch.svg", onClick: (cx) => this.runGitAction([["fetch", "--prune"]], cx) },
-      { label: "Pull (Fast-Forward)", icon: "mods/workspace-chrome/archive.svg", onClick: (cx) => this.runGitAction([["pull", "--ff-only"]], cx) },
+      { label: "Pull (Fast-Forward)", icon: "mods/workspace-chrome/archive.svg", disabled: this.isBare, onClick: (cx) => this.runGitAction([["pull", "--ff-only"]], cx) },
       { sep: true },
       { label: "Refresh", icon: "mods/changes-panel/refresh.svg", local: true, onClick: (cx) => this.refresh(cx, true) },
     ];
@@ -1345,7 +1394,7 @@ export default class Changes extends View {
             .size_full()
             .on_item_click((name, cx) => {
               const b = this.extra.branches.find((br) => br.name === name);
-              if (b && !b.current) this.checkoutBranch(b.name, cx);
+              if (b && !b.current && !this.isBare) this.checkoutBranch(b.name, cx);
             })
             .on_item_secondary_click((name) => {
               this._ctxPending = { kind: "branch", key: name };
@@ -1369,7 +1418,7 @@ export default class Changes extends View {
           return this.renderContextMenu(`remote-${r.name}`, row, [
             { label: "Fetch from Remote", icon: "mods/workspace-chrome/git-branch.svg", onClick: (cx) => this.runGitAction([["fetch", r.name]], cx) },
             { label: "Fetch & Prune", icon: "mods/workspace-chrome/layers.svg", onClick: (cx) => this.runGitAction([["fetch", "--prune", r.name]], cx) },
-            { label: "Pull Current Branch", icon: "mods/workspace-chrome/archive.svg", disabled: !this.branch, onClick: (cx) => this.runGitAction([["pull", "--ff-only", r.name, this.branch]], cx) },
+            { label: "Pull Current Branch", icon: "mods/workspace-chrome/archive.svg", disabled: this.isBare || !this.branch, onClick: (cx) => this.runGitAction([["pull", "--ff-only", r.name, this.branch]], cx) },
             { label: "Push Current Branch", icon: "mods/workspace-chrome/check.svg", disabled: !this.branch, onClick: (cx) => this.runGitAction([["push", r.name, this.branch]], cx) },
             { sep: true },
             { label: "Copy Remote URL", icon: "assets/octicons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(r.url) },
@@ -1381,8 +1430,8 @@ export default class Changes extends View {
       : [div().py(4).text_size(11.5).text_color(t.dim).child("No remotes")];
 
     const stashHeaderMenu = [
-      { label: "Stash Changes", icon: "mods/workspace-chrome/archive.svg", disabled: total === 0, onClick: (cx) => this.stashPush(false, cx) },
-      { label: "Stash Including Untracked", icon: "mods/workspace-chrome/plus.svg", disabled: total === 0, onClick: (cx) => this.stashPush(true, cx) },
+      { label: "Stash Changes", icon: "mods/workspace-chrome/archive.svg", disabled: this.isBare || total === 0, onClick: (cx) => this.stashPush(false, cx) },
+      { label: "Stash Including Untracked", icon: "mods/workspace-chrome/plus.svg", disabled: this.isBare || total === 0, onClick: (cx) => this.stashPush(true, cx) },
       ...(this.extra.stashes.length > 0 ? [
         { sep: true },
         { label: "Clear All Stashes", icon: "mods/changes-panel/discard.svg", danger: true, onClick: (cx) => this.askClearStashes(cx) },
@@ -1406,8 +1455,8 @@ export default class Changes extends View {
             .child(div().flex_none().text_color(t.dim).child(String(s.ref ?? "")))
             .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(String(s.msg ?? "")));
           return this.renderContextMenu(`stash-${s.ref}`, row, [
-            { label: "Apply Stash", icon: "mods/workspace-chrome/check.svg", onClick: (cx) => this.applyStash(s.ref, cx) },
-            { label: "Pop Stash", icon: "mods/workspace-chrome/archive.svg", onClick: (cx) => this.popStash(s.ref, cx) },
+            { label: "Apply Stash", icon: "mods/workspace-chrome/check.svg", disabled: this.isBare, onClick: (cx) => this.applyStash(s.ref, cx) },
+            { label: "Pop Stash", icon: "mods/workspace-chrome/archive.svg", disabled: this.isBare, onClick: (cx) => this.popStash(s.ref, cx) },
             { label: "View Changes", icon: "mods/workspace-chrome/git-compare.svg", local: true, disabled: !s.fullHash, onClick: () => this.openStashTab(s) },
             { label: "Copy Stash Ref", icon: "assets/octicons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(s.ref) },
             { sep: true },
@@ -1455,28 +1504,29 @@ export default class Changes extends View {
         .when(bare, (el) => el.text_size(12.5))
         .when(!bare, (el) => el.border_b(1).border_color(t.border))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Source Control"))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12 : 11.5).text_color(t.dim).tooltip(this.root ?? "").child(String(this.branch ?? this.root?.split(/[\\/]/).pop() ?? "")))
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12 : 11.5).text_color(t.dim).tooltip(this.root ?? "").child(String(this.isBare ? (this.branch ? `${this.branch} (bare)` : "bare") : (this.branch ?? this.root?.split(/[\\/]/).pop() ?? ""))))
         .child(div().id("changes-refresh").size(24).flex().items_center().justify_center().rounded(5).flex_none()
           .tooltip("Refresh source control")
           .when(!this.refreshing && !this.busy, (el) => el.cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
             .on_click((_e, cx) => this.refresh(cx, true)))
           .when(Boolean(this.refreshing || this.busy), (el) => el.text_color(t.dim).opacity(0.45))
           .child(svg("mods/changes-panel/refresh.svg").size(14))))
-      // Top commit input + full-width Commit button
-      .child(v_flex().flex_none().px(10).pt(4).pb(8).gap(8)
-        .child(div().id("commit-message").w_full().h(32).px(10).flex().items_center().rounded(6).bg(t.input ?? t.raised).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
-        .child(h_flex().id("commit").w_full().h(30).gap(6).items_center().justify_center().rounded(6)
-          .bg(enabled ? t.accent : t.raised)
-          .border_1().border_color(enabled ? t.accent : t.border)
-          .text_color(enabled ? (t.accent_foreground ?? t.solid_foreground) : t.muted)
-          .text_size(12.5).font_medium()
-          .tooltip(commitTip)
-          .when(enabled, (e) => e.cursor_pointer())
-          .on_click((_e, cx) => this.commit(cx))
-          .child(svg("mods/workspace-chrome/check.svg").size(13).flex_none().text_color(enabled ? (t.accent_foreground ?? t.solid_foreground) : t.muted))
-          .child(this.busy ? "Committing…" : "Commit"))
+      // Top commit input + full-width Commit button (hidden on bare repos; notes/confirmations stay visible)
+      .child(v_flex().flex_none().px(10).pt(4).pb(this.isBare && !this.note && !this.pendingDiscard ? 0 : 8).gap(8)
+        .when(!this.isBare, (box) => box
+          .child(div().id("commit-message").w_full().h(32).px(10).flex().items_center().rounded(6).bg(t.input ?? t.raised).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
+          .child(h_flex().id("commit").w_full().h(30).gap(6).items_center().justify_center().rounded(6)
+            .bg(enabled ? t.accent : t.raised)
+            .border_1().border_color(enabled ? t.accent : t.border)
+            .text_color(enabled ? (t.accent_foreground ?? t.solid_foreground) : t.muted)
+            .text_size(12.5).font_medium()
+            .tooltip(commitTip)
+            .when(enabled, (e) => e.cursor_pointer())
+            .on_click((_e, cx) => this.commit(cx))
+            .child(svg("mods/workspace-chrome/check.svg").size(13).flex_none().text_color(enabled ? (t.accent_foreground ?? t.solid_foreground) : t.muted))
+            .child(this.busy ? "Committing…" : "Commit")))
         .when(Boolean(this.note), (el) => el.child(div().text_size(11).text_color(t.ansi1).child(String(this.note ?? ""))))
         .when(Boolean(this.pendingDiscard), (el) => {
           const req = this.pendingDiscard;

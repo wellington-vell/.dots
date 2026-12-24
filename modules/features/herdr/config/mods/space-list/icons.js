@@ -138,7 +138,15 @@ function scoreCandidate(relPath) {
 }
 
 const SCAN_SCRIPT = `
-root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+root=$(git rev-parse --show-toplevel 2>/dev/null)
+if [ -z "$root" ]; then
+  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  case "$common" in
+    */.git) root=\${common%/.git} ;;
+    */.bare) root=\${common%/.bare} ;;
+    *) root=\${common:-$(pwd)} ;;
+  esac
+fi
 printf 'ROOT\t%s\n' "$root"
 for d in "" public static assets src src/assets app web web/public docs docs/public resources icons images img media client/public frontend/public apps/*/public apps/*/src/assets; do
   dir="$root\${d:+/$d}"

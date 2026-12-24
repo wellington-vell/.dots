@@ -1365,3 +1365,167 @@ test("viewer overlays: file-view, github-view, insights, and linear-view expose 
     assert.deepEqual(herdr.log.closedOverlays, [props.overlay], `${mod} Escape should close overlay`);
   }
 });
+
+test("bare-repo hub space: status-bar, github-panel, panel-rail, quick-open, changes-panel, and space menu all resolve the repo", async () => {
+  const hubDir = "/src/sepro-bare";
+  const spacesList = [{ id: "sp0", name: "sepro", folder: hubDir, active: true, tabs: [{ id: "t0", active: true, title: "sh", panes: 1 }] }];
+  const panesList = [{ pane: "p0", tab: "t0", cwd: hubDir, kind: "terminal", active: true }];
+  const focusedState = { pane: "p0", cwd: hubDir, terminal: "term0" };
+  let gitStatusCalls = 0;
+
+  const bareExec = async (cmd, args, opts) => {
+    if (cmd === "git" && args.includes("--show-toplevel")) {
+      return { code: 128, stdout: "", stderr: "fatal: this operation must be run in a work tree\n" };
+    }
+    if (cmd === "git" && args.includes("--git-common-dir")) {
+      return { code: 0, stdout: `${hubDir}/.git\n`, stderr: "" };
+    }
+    if (cmd === "git" && args.includes("get-url")) {
+      return { code: 0, stdout: "https://github.com/sepro-dev/sepro.git\n", stderr: "" };
+    }
+    if (cmd === "git" && args.includes("status")) {
+      gitStatusCalls++;
+      return { code: 128, stdout: "", stderr: "fatal: this operation must be run in a work tree\n" };
+    }
+    if (cmd === "git" && args.includes("--verify") && args.includes("HEAD")) {
+      return { code: 0, stdout: "0123456789abcdef0123456789abcdef01234567\n", stderr: "" };
+    }
+    if (cmd === "git" && args.includes("symbolic-ref")) {
+      return { code: 0, stdout: "main\n", stderr: "" };
+    }
+    if (cmd === "git" && args.includes("branch")) {
+      return { code: 0, stdout: "*\tmain\n \tfeat/x\n", stderr: "" };
+    }
+    if (cmd === "git" && args.includes("remote") && args.includes("-v")) {
+      return { code: 0, stdout: "origin\thttps://github.com/sepro-dev/sepro.git (fetch)\n", stderr: "" };
+    }
+    if (cmd === "git" && args.includes("log")) {
+      return { code: 0, stdout: "0123456789abcdef0123456789abcdef01234567\x1f0123456\x1f\x1fHEAD -> main\x1f1700000000\x1fdev\x1f1h\x1f2026-12-24\x1finit\0", stderr: "" };
+    }
+    if (cmd === "git" && args.includes("worktree")) {
+      return {
+        code: 0,
+        stdout: [
+          `worktree ${hubDir}`,
+          "bare",
+          "",
+          `worktree ${hubDir}/main`,
+          "HEAD 0123456789abcdef0123456789abcdef01234567",
+          "branch refs/heads/main",
+          "",
+        ].join("\n"),
+        stderr: "",
+      };
+    }
+    if (cmd === "python3" && (args[1] === "snapshot" || args[1] === "sync")) {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          repo: "sepro-dev/sepro",
+          prs: [{ kind: "pr", number: 42, title: "Bare hub PR", state: "OPEN", repo: hubDir, repoName: "sepro-dev/sepro", labels: [], updatedAt: 2000 }],
+          issues: [{ kind: "issue", number: 99, title: "Bare hub issue", state: "OPEN", repo: hubDir, repoName: "sepro-dev/sepro", labels: [], updatedAt: 2000 }],
+          prTotal: 1,
+          issueTotal: 1,
+          prHasMore: false,
+          issueHasMore: false,
+          pageSize: 30,
+          totalIndexed: 2,
+          commentsIndexed: 0,
+          syncedAt: 2000,
+          backfillDone: true,
+        }),
+        stderr: "",
+      };
+    }
+    if (cmd === "python3" && args[1] === "query") {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          items: [{ kind: "pr", number: 42, title: "Bare hub PR", state: "OPEN", repo: hubDir, repoName: "sepro-dev/sepro", labels: [], updatedAt: 2000 }],
+          total: 1,
+        }),
+        stderr: "",
+      };
+    }
+    if (cmd === "gh" && args[0] === "search") return { code: 0, stdout: "[]", stderr: "" };
+    if (cmd === "rg") return { code: 0, stdout: "main/package.json\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  // 1. status-bar resolves the bare hub root and publishes hub.github for it.
+  const sb = await mount("status-bar", {
+    over: { spaces: spacesList, panes: panesList, focused: focusedState, shared: {}, exec: bareExec },
+  });
+  sb.view.refresh(sb.cx, false);
+  await flush();
+  const gh = herdr.state.shared["hub.github"];
+  assert.equal(gh?.spaceRepos?.sp0, hubDir, "status-bar must map the bare-hub space to its hub root");
+  assert.equal(gh?.repos?.[hubDir]?.name, "sepro-dev/sepro");
+  assert.equal(gh?.repos?.[hubDir]?.prTotal, 1);
+  assert.equal(gh?.repos?.[hubDir]?.issueTotal, 1);
+
+  // 2. github-panel renders the PRs instead of "No GitHub repository in this space".
+  const gp = await mount("github-panel", {
+    over: { spaces: spacesList, panes: panesList, focused: focusedState, shared: { "hub.github": gh }, exec: bareExec },
+  });
+  const gpText = texts(gp.render()).join(" ");
+  assert.ok(!gpText.includes("No GitHub repository in this space"), "github-panel must recognize bare hub repo");
+  assert.ok(gpText.includes("Bare hub PR"), "github-panel must render cached PRs for bare hub");
+
+  // 3. panel-rail shows GitHub count and skips `git status` on the bare hub.
+  gitStatusCalls = 0;
+  const rail = await mount("panel-rail", {
+    over: { spaces: spacesList, panes: panesList, focused: focusedState, shared: { "hub.github": gh }, exec: bareExec },
+  });
+  rail.view.refreshChanges(rail.cx);
+  await flush();
+  const railText = texts(rail.render()).join(" ");
+  assert.ok(railText.includes("2"), "panel-rail GitHub badge should show PR + issue count (2)");
+  assert.equal(gitStatusCalls, 0, "panel-rail must not run git status on a bare hub");
+
+  // 4. quick-open # mode finds the bare hub's PRs.
+  const qo = await mount("quick-open", {
+    props: { overlay: "ov-qo" },
+    over: { spaces: spacesList, panes: panesList, focused: focusedState, shared: { "hub.github": gh }, exec: bareExec },
+  });
+  await flush();
+  qo.view.input.set_value("#42");
+  qo.view.input.emit("change", qo.cx);
+  await qo.advance(50);
+  await flush();
+  const qoText = texts(qo.render()).join(" ");
+  assert.ok(!qoText.includes("No GitHub repository in this space"), "quick-open # mode must find bare hub repo");
+  assert.ok(qoText.includes("Bare hub PR"));
+
+  // 5. changes-panel recognizes the bare hub (shows bare notice + graph/branches, hides commit box, skips git status).
+  gitStatusCalls = 0;
+  const cp = await mount("changes-panel", {
+    over: { spaces: spacesList, panes: panesList, focused: focusedState, shared: {}, exec: bareExec },
+  });
+  await flush();
+  const cpTree = cp.render();
+  const cpText = texts(cpTree).join(" ");
+  assert.equal(cp.view.isBare, true);
+  assert.equal(cp.view.root, hubDir);
+  assert.equal(gitStatusCalls, 0, "changes-panel must not run git status on a bare hub");
+  assert.ok(!cpText.includes("Not a git repository"), "changes-panel must not treat bare hub as non-repo");
+  assert.ok(cpText.includes("Bare repository"), "changes-panel should explain bare repo state");
+  assert.equal(byId(cpTree, "commit"), undefined, "commit button should be hidden on bare hub");
+  assert.equal(cp.view.extra.graph.length, 1, "commit graph should still load on bare hub");
+
+  // 6. space-list context menu on a bare hub exposes New/Open worktree pointing at the linked main worktree, without Remove worktree.
+  const menu = await mount("space-list", {
+    props: { overlayMode: "context-menu", overlay: "ov-menu", spaceId: "sp0", spaceName: "sepro", folder: hubDir, gitKind: "bare" },
+    over: { spaces: spacesList, panes: panesList, focused: focusedState, shared: {}, exec: bareExec },
+  });
+  await flush();
+  const menuTree = menu.render();
+  assert.ok(byId(menuTree, "sm-wt-new"), "bare hub context menu should offer New worktree");
+  assert.ok(byId(menuTree, "sm-wt-open"), "bare hub context menu should offer Open worktree");
+  assert.equal(byId(menuTree, "sm-wt-rm"), undefined, "bare hub context menu must not offer Remove worktree");
+  herdr.log.overlays.length = 0;
+  clickId(menuTree, "sm-wt-open", menu.cx);
+  assert.equal(herdr.log.overlays.at(-1)?.props?.folder, `${hubDir}/main`, "worktree overlay should receive linked worktree folder");
+});

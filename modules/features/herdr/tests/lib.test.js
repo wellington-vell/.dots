@@ -7,7 +7,7 @@ import { calls, log, state, resetCalls, setShared } from "./support/fake-herdr.j
 import { publish, published } from "../lib/published.js";
 import { nextReading, publishReading, systemReading } from "../lib/system-feed.js";
 import { cleanForMatch, extractNeedles } from "../lib/terminal-jump.js";
-import { changesState, clearGitRoot, location, narrow, nextChanges, openTabOrSpace, panelHidden, publishChanges, refreshDue, resolveGitRoot, shortcuts } from "../lib/workspace.js";
+import { bareHubRoot, changesState, clearGitRoot, location, narrow, nextChanges, openTabOrSpace, panelHidden, publishChanges, refreshDue, resolveGitRepo, resolveGitRoot, shortcuts } from "../lib/workspace.js";
 import { parsePorcelainV2 } from "../config/mods/changes-panel/main.js";
 import { isRelevantGitChange, parseTrackCounts } from "../config/mods/space-list/main.js";
 import { analyzeBottlenecks } from "../config/mods/usage-meter/insights.js";
@@ -383,19 +383,65 @@ test("status-bar: slugOf skips gh repo view when repo has no origin remote", asy
   assert.equal(cmds.some((c) => c[0] === "gh"), false, "must not spawn gh repo view when origin remote is absent");
 });
 
-test("resolveGitRoot: caches bare-repo non-worktree errors without re-spawning git", async () => {
+test("bareHubRoot: normalizes .git, .bare, and standalone bare git dirs", () => {
+  assert.equal(bareHubRoot("/home/well/Projects/sepro/.git"), "/home/well/Projects/sepro");
+  assert.equal(bareHubRoot("/home/well/Projects/sepro/.git/"), "/home/well/Projects/sepro");
+  assert.equal(bareHubRoot("/home/well/Projects/foo/.bare"), "/home/well/Projects/foo");
+  assert.equal(bareHubRoot("/srv/git/bar.git"), "/srv/git/bar.git");
+  assert.equal(bareHubRoot(""), null);
+});
+
+test("resolveGitRoot / resolveGitRepo: handles bare-repo hubs while keeping worktree-only callers null", async () => {
   clearGitRoot("/repo/bare-hub");
+  clearGitRoot("/repo/bare-first");
+  clearGitRoot("/repo/bare-dotbare");
+  clearGitRoot("/tmp/plain-dir");
   let runs = 0;
-  state.exec = async () => {
+  state.exec = async (_cmd, args, opts) => {
     runs++;
-    return { code: 128, stdout: "", stderr: "fatal: this operation must be run in a work tree\n" };
+    if (opts?.cwd === "/tmp/plain-dir") {
+      return { code: 128, stdout: "", stderr: "fatal: not a git repository (or any of the parent directories): .git\n" };
+    }
+    if (args.includes("--show-toplevel")) {
+      return { code: 128, stdout: "", stderr: "fatal: this operation must be run in a work tree\n" };
+    }
+    if (args.includes("--git-common-dir")) {
+      if (opts?.cwd === "/repo/bare-dotbare") return { code: 0, stdout: "/repo/bare-dotbare/.bare\n", stderr: "" };
+      return { code: 0, stdout: `${opts?.cwd}/.git\n`, stderr: "" };
+    }
+    return { code: 1, stdout: "", stderr: "unexpected" };
   };
+
+  // Worktree-only caller caches non-worktree error without re-spawning git.
   assert.equal(await resolveGitRoot("/repo/bare-hub"), null);
   assert.equal(await resolveGitRoot("/repo/bare-hub"), null);
   assert.equal(runs, 1);
+
+  // Repo-capable caller upgrades the barePending cache entry via a single --git-common-dir call.
+  assert.equal(await resolveGitRepo("/repo/bare-hub"), "/repo/bare-hub");
+  assert.equal(runs, 2);
+  assert.equal(await resolveGitRepo("/repo/bare-hub"), "/repo/bare-hub");
+  assert.equal(await resolveGitRoot("/repo/bare-hub"), null);
+  assert.equal(runs, 2, "both callers hit cache after bare root is resolved");
+
+  // Calling resolveGitRepo first populates both repo and worktree=null in cache.
+  runs = 0;
+  assert.equal(await resolveGitRepo("/repo/bare-first"), "/repo/bare-first");
+  assert.equal(runs, 2);
+  assert.equal(await resolveGitRoot("/repo/bare-first"), null);
+  assert.equal(runs, 2, "subsequent resolveGitRoot hits cache with 0 extra spawns");
+
+  // .bare layout resolves to its parent hub directory.
+  assert.equal(await resolveGitRepo("/repo/bare-dotbare"), "/repo/bare-dotbare");
+
+  // Plain non-git directories fail in 1 git call for both resolveGitRepo and resolveGitRoot.
+  runs = 0;
+  assert.equal(await resolveGitRepo("/tmp/plain-dir"), null);
+  assert.equal(await resolveGitRoot("/tmp/plain-dir"), null);
+  assert.equal(runs, 1, "non-git dir must not run --git-common-dir fallback");
 });
 
-test("space-list: isRelevantGitChange ignores index/object churn and bare repos are not marked unsure", async () => {
+test("space-list: isRelevantGitChange ignores index/object churn, recognizes bare hubs, and nests linked worktrees under them", async () => {
   assert.equal(isRelevantGitChange(["/repo/.git/index", "/repo/.git/index.lock", "/repo/.git/objects/ab/cd"], "/repo/.git"), false);
   assert.equal(isRelevantGitChange(["/repo/.git/COMMIT_EDITMSG"], "/repo/.git"), false);
   assert.equal(isRelevantGitChange(["/repo/.git/HEAD"], "/repo/.git"), true);
@@ -403,23 +449,64 @@ test("space-list: isRelevantGitChange ignores index/object churn and bare repos 
   assert.equal(isRelevantGitChange(["/repo/.git/packed-refs"], "/repo/.git"), true);
   assert.equal(isRelevantGitChange(["/repo/.git/worktrees/wt1/HEAD"], "/repo/.git"), true);
 
-  let revParseCalls = 0;
+  let nonRepoCalls = 0;
+  const spacesList = [
+    { id: "sp-hub", name: "sepro", folder: "/repo/bare-hub", active: true, tabs: [] },
+    { id: "sp-wt", name: "main", folder: "/repo/bare-hub/main", active: false, tabs: [] },
+  ];
   const m = await mount("space-list", {
     over: {
-      exec: async (cmd, args) => {
+      spaces: spacesList,
+      panes: [],
+      exec: async (cmd, args, opts) => {
         if (cmd === "git" && args.includes("rev-parse")) {
-          revParseCalls++;
-          return { code: 128, stdout: "", stderr: "fatal: this operation must be run in a work tree\n" };
+          if (opts?.cwd === "/tmp/not-git") {
+            nonRepoCalls++;
+            return { code: 128, stdout: "", stderr: "fatal: not a git repository (or any of the parent directories): .git\n" };
+          }
+          if (opts?.cwd === "/repo/bare-hub") {
+            if (args.includes("--show-toplevel")) {
+              return { code: 128, stdout: "", stderr: "fatal: this operation must be run in a work tree\n" };
+            }
+            return { code: 0, stdout: "/repo/bare-hub/.git\n/repo/bare-hub/.git\n", stderr: "" };
+          }
+          if (opts?.cwd === "/repo/bare-hub/main") {
+            return { code: 0, stdout: "/repo/bare-hub/main\n/repo/bare-hub/.git\n/repo/bare-hub/.git/worktrees/main\n", stderr: "" };
+          }
         }
+        if (cmd === "git" && args.includes("symbolic-ref")) return { code: 0, stdout: "refs/heads/main\n", stderr: "" };
+        if (cmd === "git" && args.includes("for-each-ref")) return { code: 0, stdout: "\n", stderr: "" };
         return { code: 0, stdout: "", stderr: "" };
       },
     },
   });
-  const key = JSON.stringify([null, "/repo/bare-hub"]);
-  assert.equal(await m.view.check(key, m.cx), true);
-  assert.equal(m.view.git[key], null);
-  assert.equal(m.view.unsure.has(key), false, "bare repo must not stay unsure and re-poll every minute");
-  assert.equal(revParseCalls, 1, "single combined rev-parse suffices");
+
+  // Non-repo is cached as null in 1 rev-parse and not marked unsure.
+  const plainKey = JSON.stringify([null, "/tmp/not-git"]);
+  assert.equal(await m.view.check(plainKey, m.cx), true);
+  assert.equal(m.view.git[plainKey], null);
+  assert.equal(m.view.unsure.has(plainKey), false);
+  assert.equal(nonRepoCalls, 1, "single combined rev-parse suffices for non-repo");
+
+  // Bare hub resolves with bare: true, linked: false, and is not marked unsure.
+  const hubKey = JSON.stringify([null, "/repo/bare-hub"]);
+  assert.equal(await m.view.check(hubKey, m.cx), true);
+  assert.equal(m.view.git[hubKey]?.bare, true);
+  assert.equal(m.view.git[hubKey]?.linked, false);
+  assert.equal(m.view.git[hubKey]?.name, "bare-hub");
+  assert.equal(m.view.git[hubKey]?.branch, null);
+  assert.equal(m.view.git[hubKey]?.repo, JSON.stringify([null, "/repo/bare-hub/.git"]));
+  assert.equal(m.view.unsure.has(hubKey), false, "bare hub must not stay unsure");
+
+  // Linked worktree resolves with linked: true and nests under the bare hub space.
+  const wtKey = JSON.stringify([null, "/repo/bare-hub/main"]);
+  assert.equal(await m.view.check(wtKey, m.cx), true);
+  assert.equal(m.view.git[wtKey]?.linked, true);
+  const rows = m.view.ordered(spacesList, [], []);
+  assert.equal(rows[0].w.id, "sp-hub");
+  assert.equal(rows[0].tree, null);
+  assert.equal(rows[1].w.id, "sp-wt");
+  assert.equal(rows[1].tree, "└─", "linked worktree must nest under its bare hub space");
 });
 
 test("insights: summaryOnly matches full analysis top factor and headline without devTools payload", () => {

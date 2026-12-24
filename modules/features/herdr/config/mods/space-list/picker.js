@@ -46,6 +46,23 @@ export function openSpaceIconPicker(space, repoKey = null) {
   });
 }
 
+function pickLinkedWorktree(porcelain) {
+  let fallback = null;
+  for (const block of String(porcelain || "").split(/\n\n+/)) {
+    const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+    const wtLine = lines.find((l) => l.startsWith("worktree "));
+    if (!wtLine) continue;
+    if (lines.some((l) => l === "bare" || l.startsWith("prunable"))) continue;
+    const wtPath = wtLine.slice(9).trim();
+    if (!wtPath) continue;
+    const branchLine = lines.find((l) => l.startsWith("branch "));
+    const branch = branchLine ? branchLine.slice(7).trim().replace(/^refs\/heads\//, "") : "";
+    if (branch === "main" || branch === "master") return wtPath;
+    if (!fallback) fallback = wtPath;
+  }
+  return fallback;
+}
+
 // ── Context menu on right-click of a space ─────────────────────────────────
 export class SpaceContextMenu {
   init(_p, cx) {
@@ -58,19 +75,34 @@ export class SpaceContextMenu {
     this.repoKey = p.repoKey ?? null;
     this.isPinned = Boolean(p.isPinned);
     this.isWorktree = Boolean(p.isWorktree);
-    this.gitKind = p.gitKind ?? null; // "main" | "linked" | null
+    this.gitKind = p.gitKind ?? null; // "main" | "linked" | "bare" | null
+    this.worktreeFolder = null;
     this.handle = cx.focus_handle();
     this.handle.focus();
+    const resolveBareWorktree = async () => {
+      const wt = await exec("git", ["--no-optional-locks", "worktree", "list", "--porcelain"], { cwd: this.folder, on: this.machine }).catch(() => null);
+      if (wt?.code === 0) this.worktreeFolder = pickLinkedWorktree(wt.stdout);
+    };
     if (!this.gitKind && this.folder) {
       cx.spawn(async (cx) => {
         const [top, common] = await Promise.all([
-          exec("git", ["rev-parse", "--show-toplevel"], { cwd: this.folder, on: this.machine }).catch(() => null),
-          exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: this.folder, on: this.machine }).catch(() => null),
+          exec("git", ["--no-optional-locks", "rev-parse", "--show-toplevel"], { cwd: this.folder, on: this.machine }).catch(() => null),
+          exec("git", ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: this.folder, on: this.machine }).catch(() => null),
         ]);
-        if (top?.code === 0 && common?.code === 0) {
-          this.gitKind = common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
+        if (common?.code === 0 && common.stdout.trim()) {
+          if (top?.code === 0) {
+            this.gitKind = common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
+          } else {
+            this.gitKind = "bare";
+            await resolveBareWorktree();
+          }
           cx.notify();
         }
+      });
+    } else if (this.gitKind === "bare" && this.folder) {
+      cx.spawn(async (cx) => {
+        await resolveBareWorktree();
+        if (this.worktreeFolder) cx.notify();
       });
     }
   }
@@ -146,15 +178,15 @@ export class SpaceContextMenu {
           rebuildNixos(this.folder, this.spaceId);
         }),
       ))
-      .when(Boolean(this.gitKind), (el) => el
+      .when(this.gitKind === "main" || this.gitKind === "linked" || (this.gitKind === "bare" && Boolean(this.worktreeFolder)), (el) => el
         .child(div().h(1).my(3).mx(6).bg(t.border))
         .child(item("sm-wt-new", "git-branch", "New worktree", false, () => {
           this.dismiss();
-          openOverlay({ mod: "worktree", kind: "dialog", width: 460, height: 340, props: { space: this.spaceId, action: "new" } });
+          openOverlay({ mod: "worktree", kind: "dialog", width: 460, height: 340, props: { space: this.spaceId, action: "new", ...(this.worktreeFolder ? { folder: this.worktreeFolder } : {}) } });
         }))
         .child(item("sm-wt-open", "folder", "Open worktree", false, () => {
           this.dismiss();
-          openOverlay({ mod: "worktree", kind: "dialog", width: 460, height: 340, props: { space: this.spaceId, action: "open" } });
+          openOverlay({ mod: "worktree", kind: "dialog", width: 460, height: 340, props: { space: this.spaceId, action: "open", ...(this.worktreeFolder ? { folder: this.worktreeFolder } : {}) } });
         }))
         .when(this.gitKind === "linked", (el2) => el2.child(
           item("sm-wt-rm", "x", "Remove worktree", true, () => {

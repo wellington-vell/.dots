@@ -8,7 +8,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, HoverCard } from "gpui-base";
 import { spaces, machines, panes, agents, focused, props, run, openOverlay, exec, hc, notify, theme, shared, setShared, setAgentOrder, watchFolder, window, nextCommand, checking } from "herdr";
 import { published } from "./lib/published.js";
-import { cleanAgentTitle, liveRecords, narrow, relatedTerminals, shortcuts, toggleSidebar, wheelStep } from "./lib/workspace.js";
+import { bareHubRoot, cleanAgentTitle, liveRecords, narrow, relatedTerminals, shortcuts, toggleSidebar, wheelStep } from "./lib/workspace.js";
 import {
   MARK,
   normPath,
@@ -77,9 +77,11 @@ function sameGitInfo(a, b) {
   if (a === b) return true;
   if (!a || !b) return false;
   return a.name === b.name && a.branch === b.branch && a.ahead === b.ahead
-    && a.behind === b.behind && a.repo === b.repo && a.linked === b.linked;
+    && a.behind === b.behind && a.repo === b.repo && a.linked === b.linked
+    && Boolean(a.bare) === Boolean(b.bare);
 }
 
+const BARE_WORKTREE_RE = /must be run in a work tree|bare repository/i;
 const NON_WORKTREE_RE = /not a git repository|must be run in a work tree|bare repository/i;
 const GIT_REF_CHANGE_RE = /^(?:HEAD|packed-refs|FETCH_HEAD|config|refs(?:\/|$)|worktrees\/[^/]+\/HEAD$)/;
 
@@ -464,7 +466,7 @@ export default class Spaces extends View {
     try {
       const [on, common] = JSON.parse(g.repo);
       if (!common) return null;
-      const root = common.endsWith("/.git") ? common.slice(0, -5) : common;
+      const root = bareHubRoot(common) ?? common;
       return appearanceKey(on ?? w.machine, root);
     } catch {
       return null;
@@ -780,6 +782,16 @@ export default class Spaces extends View {
       let gitDir = prev?._gitDir ?? null;
       let fullRef = null;
 
+      if (prev?.bare && repo) {
+        const localHead = !on && gitDir ? await readLocalHead(gitDir) : null;
+        if (localHead?.ok) {
+          if (!on) this.watch(repo, cx);
+          return !hadKey;
+        }
+        repo = null;
+        gitDir = null;
+      }
+
       if (top && repo) {
         const localHead = !on && gitDir ? await readLocalHead(gitDir) : null;
         if (localHead?.ok) {
@@ -805,6 +817,35 @@ export default class Spaces extends View {
           { cwd, on },
         );
         if (combined.code !== 0) {
+          if (BARE_WORKTREE_RE.test(combined.stderr ?? "")) {
+            const bareRes = await exec(
+              "git",
+              ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir"],
+              { cwd, on },
+            );
+            if (bareRes.code === 0) {
+              const bareLines = bareRes.stdout.replace(/\n$/, "").split("\n");
+              const bareRepo = bareLines[0]?.trim() || null;
+              const bareGitDir = bareLines[1]?.trim() || bareRepo;
+              if (bareRepo) {
+                const info = {
+                  name: repoName(bareRepo),
+                  branch: null,
+                  ahead: 0,
+                  behind: 0,
+                  repo: JSON.stringify([on, bareRepo]),
+                  linked: false,
+                  bare: true,
+                  _top: null,
+                  _repo: bareRepo,
+                  _gitDir: bareGitDir,
+                };
+                this.git[key] = info;
+                if (!on) this.watch(bareRepo, cx);
+                return !hadKey || !sameGitInfo(prev, info);
+              }
+            }
+          }
           if (!NON_WORKTREE_RE.test(combined.stderr ?? "")) {
             this.unsure.add(key);
             this.git[key] ??= null;
@@ -921,7 +962,7 @@ export default class Spaces extends View {
         repoKey: this.repoAppearanceKey(w, g),
         isPinned: Boolean(this.pinForSpace(w, ps)),
         isWorktree: Boolean(tree),
-        gitKind: g ? (g.linked ? "linked" : "main") : null,
+        gitKind: g ? (g.linked ? "linked" : g.bare ? "bare" : "main") : null,
       },
     });
   }
@@ -1683,7 +1724,7 @@ export default class Spaces extends View {
   // and master/main go: nearly every space is on one. When the row is full, it
   // and the name both start from their text's width and give way in proportion.
   gitTail(g, tree, name, t, key, rowKey) {
-    const raw = g.branch ?? "detached";
+    const raw = g.bare ? "" : (g.branch ?? "detached");
     const fullName = name.toLowerCase();
     const emoji = EMOJI.exec(name)?.[0];
     const label = emoji ? name.slice(emoji.length).trim().toLowerCase() : fullName;
@@ -1691,13 +1732,13 @@ export default class Spaces extends View {
       const text = a.toLowerCase();
       return text === fullName || text === label;
     };
-    const branch = same(raw) || raw === "master" || raw === "main" ? "" : raw;
+    const branch = !raw || same(raw) || raw === "master" || raw === "main" ? "" : raw;
     const repo = tree || same(g.name) ? "" : g.name;
     const whereText = [repo, branch].filter(Boolean).join(" \u00b7 ");
     const syncing = key ? this.gitSyncing.get(key) : null;
     const busy = Boolean(syncing);
-    const showAhead = g.ahead > 0 || syncing === "push";
-    const showBehind = g.behind > 0 || syncing === "pull";
+    const showAhead = !g.bare && (g.ahead > 0 || syncing === "push");
+    const showBehind = !g.bare && (g.behind > 0 || syncing === "pull");
 
     const syncBtn = (action, glyphChar, count, color) => {
       const active = syncing === action;

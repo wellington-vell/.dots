@@ -282,55 +282,120 @@ export const cleanAgentTitle = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳
 // the folder watch would see it, and every refresh would start the next one.
 export const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 
-// In-VM cache of git toplevel roots so panel-rail, changes-panel, files-panel, and status-bar
-// don't re-spawn `git rev-parse --show-toplevel` on every poll or folder-watch tick.
-// Only plain `{ root, at }` results are shared in globalThis; in-flight Promises stay module-local
+// In-VM cache of git roots so panel-rail, changes-panel, files-panel, and status-bar
+// don't re-spawn `git rev-parse` on every poll or folder-watch tick.
+// Only plain cache objects are shared in globalThis; in-flight Promises stay module-local
 // so hot-reloading one mod can never leave a dead Promise blocking another mod.
 const GIT_ROOT_TTL = 5 * 60_000;
 const GIT_ROOT_ERR_TTL = 60_000;
-const NON_WORKTREE_RE = /not a git repository|must be run in a work tree|bare repository|no such file or directory|cannot change to/i;
-const gitRootCache = globalThis[Symbol.for("herdr.gitRoots.v1")] ??= new Map();
+const BARE_WORKTREE_RE = /must be run in a work tree|bare repository/i;
+const NON_REPO_RE = /not a git repository|no such file or directory|cannot change to/i;
+delete globalThis[Symbol.for("herdr.gitRoots.v1")];
+const gitRootCache = globalThis[Symbol.for("herdr.gitRoots.v2")] ??= new Map();
 delete globalThis[Symbol.for("herdr.gitRootsPending.v1")];
 const gitRootPending = new Map();
+
+function resolveAbsPath(base, rel) {
+  if (!rel) return null;
+  if (rel.startsWith("/")) return rel.replace(/\/+$/, "") || "/";
+  const parts = `${String(base || "").replace(/\/+$/, "")}/${rel}`.split("/");
+  const out = [];
+  for (const p of parts) {
+    if (!p || p === ".") continue;
+    if (p === "..") out.pop();
+    else out.push(p);
+  }
+  return `/${out.join("/")}`;
+}
+
+// Repository hub root from a git common dir:
+//   /proj/.git  -> /proj
+//   /proj/.bare -> /proj
+//   /proj.git   -> /proj.git
+export function bareHubRoot(commonDir) {
+  const dir = String(commonDir || "").replace(/\/+$/, "");
+  if (!dir) return null;
+  if (dir.endsWith("/.git")) return dir.slice(0, -5) || "/";
+  if (dir.endsWith("/.bare")) return dir.slice(0, -6) || "/";
+  return dir;
+}
 
 export function clearGitRoot(cwd, on = null) {
   if (!cwd) return;
   gitRootCache.delete(JSON.stringify([on ?? null, cwd]));
 }
 
-export async function resolveGitRoot(cwd, on = null, { force = false, timeout = 8_000 } = {}) {
+export async function resolveGitRoot(cwd, on = null, { force = false, timeout = 8_000, allowBare = false } = {}) {
   if (!cwd) return null;
   const cacheKey = JSON.stringify([on ?? null, cwd]);
+  const pendingKey = JSON.stringify([on ?? null, cwd, Boolean(allowBare)]);
   const now = Date.now();
+  let cached = null;
   if (!force) {
-    const cached = gitRootCache.get(cacheKey);
-    if (cached && now - cached.at < (cached.ttl ?? GIT_ROOT_TTL)) return cached.root;
-    const inflight = gitRootPending.get(cacheKey);
+    cached = gitRootCache.get(cacheKey) ?? null;
+    if (cached && now - cached.at < (cached.ttl ?? GIT_ROOT_TTL)) {
+      if (!allowBare) return cached.worktree ?? null;
+      if (!cached.barePending) return cached.repo ?? null;
+    } else {
+      cached = null;
+    }
+    const inflight = gitRootPending.get(pendingKey);
     if (inflight) return inflight;
   } else {
     gitRootCache.delete(cacheKey);
   }
   const p = (async () => {
     try {
+      const store = (entry) => {
+        if (gitRootCache.size > 256) gitRootCache.clear();
+        gitRootCache.set(cacheKey, entry);
+      };
+      const resolveBare = async () => {
+        const c = await exec("git", ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on, timeout });
+        if (c?.code === 0) {
+          const common = resolveAbsPath(cwd, c.stdout.trim());
+          const repo = bareHubRoot(common);
+          store({ worktree: null, repo, barePending: false, at: Date.now(), ttl: GIT_ROOT_TTL });
+          return repo;
+        }
+        const ttl = NON_REPO_RE.test(c?.stderr ?? "") ? GIT_ROOT_TTL : GIT_ROOT_ERR_TTL;
+        store({ worktree: null, repo: null, barePending: false, at: Date.now(), ttl });
+        return null;
+      };
+
+      if (allowBare && cached?.barePending) {
+        return await resolveBare();
+      }
+
       const r = await exec("git", ["--no-optional-locks", "rev-parse", "--show-toplevel"], { cwd, on, timeout });
       if (r?.code === 0) {
         const root = r.stdout.trim() || null;
-        if (gitRootCache.size > 256) gitRootCache.clear();
-        gitRootCache.set(cacheKey, { root, at: Date.now(), ttl: GIT_ROOT_TTL });
+        store({ worktree: root, repo: root, barePending: false, at: Date.now(), ttl: GIT_ROOT_TTL });
         return root;
       }
-      const ttl = NON_WORKTREE_RE.test(r?.stderr ?? "") ? GIT_ROOT_TTL : GIT_ROOT_ERR_TTL;
-      if (gitRootCache.size > 256) gitRootCache.clear();
-      gitRootCache.set(cacheKey, { root: null, at: Date.now(), ttl });
+      const stderr = r?.stderr ?? "";
+      if (BARE_WORKTREE_RE.test(stderr)) {
+        if (!allowBare) {
+          store({ worktree: null, repo: null, barePending: true, at: Date.now(), ttl: GIT_ROOT_TTL });
+          return null;
+        }
+        return await resolveBare();
+      }
+      const ttl = NON_REPO_RE.test(stderr) ? GIT_ROOT_TTL : GIT_ROOT_ERR_TTL;
+      store({ worktree: null, repo: null, barePending: false, at: Date.now(), ttl });
       return null;
     } catch {
       return null;
     } finally {
-      if (gitRootPending.get(cacheKey) === p) gitRootPending.delete(cacheKey);
+      if (gitRootPending.get(pendingKey) === p) gitRootPending.delete(pendingKey);
     }
   })();
-  gitRootPending.set(cacheKey, p);
+  gitRootPending.set(pendingKey, p);
   return p;
+}
+
+export function resolveGitRepo(cwd, on = null, opts = {}) {
+  return resolveGitRoot(cwd, on, { ...opts, allowBare: true });
 }
 
 // How many files changed in the folder at `key`, for the badge on the Changes button.
