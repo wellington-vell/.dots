@@ -158,7 +158,6 @@ export async function antigravityUsage() {
     const prefix = shortGroup(g.name);
     const buckets = [...(g.buckets ?? [])].sort((a, b) => (rank[a.window] ?? 9) - (rank[b.window] ?? 9));
     for (const b of buckets) {
-      if (b.window === "5h") continue;
       const rem = Number(b.remaining_fraction);
       if (!Number.isFinite(rem)) continue;
       windows.push({
