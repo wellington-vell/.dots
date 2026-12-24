@@ -1310,6 +1310,32 @@ export default class GhView extends RichView {
               url: cIssue.html_url,
             };
           });
+          // Prewarm inline token caches before notifying so render() never parses markdown.
+          const cBaseCtx = {
+            repoName: p.repoName || "",
+            number: p.number || null,
+            title: cIssue.title || p.title || "",
+            state: cPr?.state || (cIssue.state || "open").toUpperCase(),
+            isDraft: Boolean(cPr?.isDraft),
+          };
+          const cCtxFor = (parsed) => ({
+            ...cBaseCtx,
+            htmlLinks: parsed?.htmlLinks || new Map(),
+            refDefs: parsed?.refDefs || null,
+            footnoteIndex: parsed?.blocks?.footnoteIndex || null,
+          });
+          const yieldCacheTick = () => new Promise((r) => cxCache.timer.after(0, () => r()));
+          let sliceStart = Date.now();
+          prewarmBlocks(cBody.blocks, cCtxFor(cBody));
+          for (const item of cTimeline) {
+            if (Date.now() - sliceStart >= 12) {
+              await yieldCacheTick();
+              if (this.seq !== seq || this.issue) return;
+              sliceStart = Date.now();
+            }
+            if (item.parsed) prewarmBlocks(item.parsed.blocks, cCtxFor(item.parsed));
+          }
+          if (this.seq !== seq || this.issue) return;
           this.issue = cIssue;
           if (cPr) {
             this.pr = cPr;
@@ -2295,6 +2321,77 @@ export default class GhView extends RichView {
           }
         }
 
+        // Prewarm inline token caches BEFORE assigning state or calling setShared()
+        // so an intervening redraw can never cold-parse markdown inside render().
+        const yieldTick = () => new Promise((r) => cx.timer.after(0, () => r()));
+        const ghPalette = ghTheme(theme());
+        const codeQueue = [];
+        const mermaidQueue = [];
+        const collectCode = (blocks) => {
+          for (const b of blocks ?? []) {
+            if (b.type === "code" && b.lang) codeQueue.push({ code: b.code, lang: b.lang });
+            else if (b.type === "mermaid") mermaidQueue.push(b.code);
+            else if (b.type === "blockquote") collectCode(b.blocks);
+            else if (b.type === "details" && b.open) collectCode(b.blocks);
+            else if (b.type === "list") for (const it of b.items ?? []) collectCode(it.children);
+          }
+        };
+        const hunkLang = (path) => {
+          const ext = String(path || "").split(".").pop()?.toLowerCase() || "";
+          return ext && ext !== path?.toLowerCase() ? ext : "";
+        };
+        const collectThreadHunk = (th) => {
+          if (!th?.hunk?.length) return;
+          const lang = hunkLang(th.path);
+          if (!lang) return;
+          codeQueue.push({ code: th.hunk.map((r) => r.text).join("\n"), lang });
+        };
+        const baseCtx = {
+          repoName: this.p?.repoName || "",
+          number: this.p?.number || null,
+          title: issue.title || this.p?.title || "",
+          state: pr?.state || (issue.state || "open").toUpperCase(),
+          isDraft: Boolean(pr?.isDraft),
+        };
+        const ctxFor = (parsed) => ({
+          ...baseCtx,
+          htmlLinks: parsed?.htmlLinks || new Map(),
+          refDefs: parsed?.refDefs || null,
+          footnoteIndex: parsed?.blocks?.footnoteIndex || null,
+        });
+        let sliceStart = Date.now();
+        prewarmBlocks(bodyParsed.blocks, ctxFor(bodyParsed));
+        collectCode(bodyParsed.blocks);
+        for (const item of groupedTimeline) {
+          if (item.kind === "commit_group" || item.kind === "stack_event" || item.kind === "timeline_event" || item.kind === "mention_group") continue;
+          if (Date.now() - sliceStart >= 12) {
+            await yieldTick();
+            if (this.seq !== seq) return;
+            sliceStart = Date.now();
+          }
+          if (item.parsed) {
+            prewarmBlocks(item.parsed.blocks, ctxFor(item.parsed));
+            collectCode(item.parsed.blocks);
+          }
+          if (item.kind === "review") {
+            for (const th of item.threads ?? []) {
+              if (collapsedThreads.has(th.id)) continue;
+              collectThreadHunk(th);
+              for (const c of th.comments ?? []) {
+                prewarmBlocks(c.parsed.blocks, ctxFor(c.parsed));
+                collectCode(c.parsed.blocks);
+              }
+            }
+          } else if (item.kind === "thread" && !collapsedThreads.has(item.id)) {
+            collectThreadHunk(item);
+            for (const c of item.comments ?? []) {
+              prewarmBlocks(c.parsed.blocks, ctxFor(c.parsed));
+              collectCode(c.parsed.blocks);
+            }
+          }
+        }
+        if (this.seq !== seq) return;
+
         this.issue = issue;
         this.pr = pr && this.restPrFiles?.length
           ? { ...pr, files: this.restPrFiles }
@@ -2382,71 +2479,6 @@ export default class GhView extends RichView {
         }
 
         this.loadLinearIssues(seq, cx);
-
-        // Prewarm inline token caches outside render() so render() never parses markdown.
-        const yieldTick = () => new Promise((r) => cx.timer.after(0, () => r()));
-        const ghPalette = ghTheme(theme());
-        const codeQueue = [];
-        const mermaidQueue = [];
-        const collectCode = (blocks) => {
-          for (const b of blocks ?? []) {
-            if (b.type === "code" && b.lang) codeQueue.push({ code: b.code, lang: b.lang });
-            else if (b.type === "mermaid") mermaidQueue.push(b.code);
-            else if (b.type === "blockquote") collectCode(b.blocks);
-            else if (b.type === "details" && b.open) collectCode(b.blocks);
-            else if (b.type === "list") for (const it of b.items ?? []) collectCode(it.children);
-          }
-        };
-        const hunkLang = (path) => {
-          const ext = String(path || "").split(".").pop()?.toLowerCase() || "";
-          return ext && ext !== path?.toLowerCase() ? ext : "";
-        };
-        const collectThreadHunk = (th) => {
-          if (!th?.hunk?.length) return;
-          const lang = hunkLang(th.path);
-          if (!lang) return;
-          codeQueue.push({ code: th.hunk.map((r) => r.text).join("\n"), lang });
-        };
-        const baseCtx = {
-          repoName: this.p?.repoName || "",
-          number: this.p?.number || null,
-          title: issue.title || this.p?.title || "",
-          state: pr?.state || (issue.state || "open").toUpperCase(),
-          isDraft: Boolean(pr?.isDraft),
-        };
-        const ctxFor = (parsed) => ({
-          ...baseCtx,
-          htmlLinks: parsed?.htmlLinks || new Map(),
-          refDefs: parsed?.refDefs || null,
-          footnoteIndex: parsed?.blocks?.footnoteIndex || null,
-        });
-        prewarmBlocks(bodyParsed.blocks, ctxFor(bodyParsed));
-        collectCode(bodyParsed.blocks);
-        for (const item of groupedTimeline) {
-          if (item.kind === "commit_group" || item.kind === "stack_event" || item.kind === "timeline_event" || item.kind === "mention_group") continue;
-          await yieldTick();
-          if (this.seq !== seq) return;
-          if (item.parsed) {
-            prewarmBlocks(item.parsed.blocks, ctxFor(item.parsed));
-            collectCode(item.parsed.blocks);
-          }
-          if (item.kind === "review") {
-            for (const th of item.threads ?? []) {
-              if (collapsedThreads.has(th.id)) continue;
-              collectThreadHunk(th);
-              for (const c of th.comments ?? []) {
-                prewarmBlocks(c.parsed.blocks, ctxFor(c.parsed));
-                collectCode(c.parsed.blocks);
-              }
-            }
-          } else if (item.kind === "thread" && !collapsedThreads.has(item.id)) {
-            collectThreadHunk(item);
-            for (const c of item.comments ?? []) {
-              prewarmBlocks(c.parsed.blocks, ctxFor(c.parsed));
-              collectCode(c.parsed.blocks);
-            }
-          }
-        }
 
         this.loading = false;
         cx.notify();

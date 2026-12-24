@@ -6,7 +6,7 @@ import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, settings, checking, openOverlay, nextCommand } from "herdr";
 import { fetchMedia, fetchAvatar, prepareVideoClip } from "./media.js";
-import { renderMarkdownBlocks, renderInlineText } from "./markdown.js";
+import { renderMarkdownBlocks, renderInlineText, prewarmBlocks } from "./markdown.js";
 import { blockActions, copyWithFeedback, initBlocks } from "./blocks.js";
 import { highlightCode, highlightKey } from "./highlight.js";
 import { renderMermaidDiagram, mermaidKey } from "./diagrams.js";
@@ -133,11 +133,12 @@ export class RichView extends View {
     });
   }
 
-  toggleDetails(detKey, defaultOpen, cx, innerBlocks = null) {
+  toggleDetails(detKey, defaultOpen, cx, innerBlocks = null, ctx = null) {
     const cur = this.openDetails.has(detKey) ? this.openDetails.get(detKey) : Boolean(defaultOpen);
     const next = !cur;
     this.openDetails.set(detKey, next);
     if (next && innerBlocks?.length) {
+      if (ctx) prewarmBlocks(innerBlocks, ctx);
       const pal = this.palette();
       const walk = (bs) => {
         for (const b of bs ?? []) {
@@ -509,7 +510,7 @@ export class RichView extends View {
       scopeId,
       ctx,
       openUrl: (u) => this.openLink(u),
-      toggleDetails: (detKey, defOpen, cx2, innerBlocks) => this.toggleDetails(detKey, defOpen, cx2, innerBlocks),
+      toggleDetails: (detKey, defOpen, cx2, innerBlocks) => this.toggleDetails(detKey, defOpen, cx2, innerBlocks, ctx),
       ...blockActions(this, (entry) => this.openLightbox([entry])),
       zoom: settings().zoom || 1,
       onToggleTask: taskTarget

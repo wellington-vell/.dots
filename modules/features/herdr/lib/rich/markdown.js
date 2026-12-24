@@ -881,9 +881,23 @@ function resolveSmartLink(url, explicitLabel, ctx) {
 // GitHub plain-text reference autolinks:
 // #123, GH-123, repo#123, owner/repo#123, commit SHAs (7-40 hex with >=1 a-f, optional repo@),
 // and @user / @org/team.
+// Anchor on the rare trigger characters (#, @, GH-, 7+ hex) instead of scanning an optional
+// repo qualifier at every word start, which backtracks heavily in QuickJS.
 const GH_REF_CANDIDATE = /#\d|@|GH-\d|[a-f\d]{7}/i;
-const GH_REF_RE =
-  /(?<![\w./\\-])(?:([\w.-]+\/[\w.-]+|[\w-]+)?#([1-9]\d*)|(?:([\w.-]+\/[\w.-]+|[\w-]+)@)?([a-f\d]{7,40})(?![\w/\\@-]|\.{1,3}\w)|@([a-z\d](?:[a-z\d-]*[a-z\d])?(?:\/[a-z\d][a-z\d-]*)?)|GH-([1-9]\d*))(?![\w])/gi;
+const GH_REF_TRIGGER_RE =
+  /#([1-9]\d*)(?!\w)|@([a-z\d](?:[a-z\d-]*[a-z\d])?(?:\/[a-z\d][a-z\d-]*)?)(?!\w)|GH-([1-9]\d*)(?!\w)|([a-f\d]{7,40})(?![\w/\\@-]|\.{1,3}\w|#[1-9]\d*(?!\w))/gi;
+const GH_PREV_BAD_RE = /[\w./\\-]/;
+const GH_QUAL_RE = /^(?:[\w.-]+\/[\w.-]+|[\w-]+)$/;
+const GH_SHA_FULL_RE = /^[a-f\d]{7,40}$/i;
+const GH_SHA_BAD_NEXT_RE = /^[\w/\\@-]|^\.{1,3}\w/;
+
+function findRepoQualifier(str, symIdx, minIdx) {
+  let start = symIdx;
+  while (start > 0 && GH_PREV_BAD_RE.test(str[start - 1])) start--;
+  if (start === symIdx || start < minIdx) return null;
+  const qual = str.slice(start, symIdx);
+  return GH_QUAL_RE.test(qual) ? { qual, start } : null;
+}
 
 function emitTextWithGitHubRefs(rawText, ctx, style, outTokens) {
   const expanded = expandGithubEmojiAliases(unescapeHtml(rawText));
@@ -900,12 +914,44 @@ function emitTextWithGitHubRefs(rawText, ctx, style, outTokens) {
     qual?.includes("/") ? qual : qual ? `${owner}/${qual}` : `${owner}/${repo}`;
 
   let last = 0;
-  for (const m of expanded.matchAll(GH_REF_RE)) {
-    const [matched, issueRepo, num, commitRepo, sha, mention, ghNum] = m;
-    if (sha && !/[a-f]/i.test(sha)) continue; // skip pure-digit numbers
+  for (const m of expanded.matchAll(GH_REF_TRIGGER_RE)) {
+    const [rawMatch, num, atBody, ghNum, bareSha] = m;
+    let start = m.index;
+    const end = m.index + rawMatch.length;
+    let issueRepo = null;
+    let commitRepo = null;
+    let sha = bareSha || null;
+    let mention = null;
 
-    if (m.index > last) {
-      outTokens.push({ kind: "text", text: expanded.slice(last, m.index), ...style });
+    if (num) {
+      const prevBad = start > 0 && GH_PREV_BAD_RE.test(expanded[start - 1]);
+      if (prevBad) {
+        const q = findRepoQualifier(expanded, start, last);
+        if (!q) continue;
+        issueRepo = q.qual;
+        start = q.start;
+      }
+    } else if (atBody) {
+      const prevBad = start > 0 && GH_PREV_BAD_RE.test(expanded[start - 1]);
+      if (prevBad) {
+        const q = findRepoQualifier(expanded, start, last);
+        if (!q || !GH_SHA_FULL_RE.test(atBody) || !/[a-f]/i.test(atBody)) continue;
+        if (GH_SHA_BAD_NEXT_RE.test(expanded.slice(end, end + 4))) continue;
+        commitRepo = q.qual;
+        sha = atBody;
+        start = q.start;
+      } else {
+        mention = atBody;
+      }
+    } else if (ghNum) {
+      if (start > 0 && GH_PREV_BAD_RE.test(expanded[start - 1])) continue;
+    } else if (sha) {
+      if ((start > 0 && GH_PREV_BAD_RE.test(expanded[start - 1])) || !/[a-f]/i.test(sha)) continue;
+    }
+
+    const matched = start === m.index ? rawMatch : expanded.slice(start, end);
+    if (start > last) {
+      outTokens.push({ kind: "text", text: expanded.slice(last, start), ...style });
     }
     if (num || ghNum) {
       const targetRepo = resolveRepo(issueRepo);
@@ -936,7 +982,7 @@ function emitTextWithGitHubRefs(rawText, ctx, style, outTokens) {
         ...style,
       });
     }
-    last = m.index + matched.length;
+    last = end;
   }
   if (last < expanded.length) {
     outTokens.push({ kind: "text", text: expanded.slice(last), ...style });
@@ -944,6 +990,7 @@ function emitTextWithGitHubRefs(rawText, ctx, style, outTokens) {
 }
 
 const DEFAULT_STYLE = { bold: false, italic: false, strike: false, sup: false, sub: false };
+const INLINE_SPECIAL_RE = /[\n\\`$<\[\]*_~]|https?:\/\//g;
 
 // Where the single ~ or * at `i` is closed again, skipping code. -1 when it is not.
 function closingMark(s, i) {
@@ -971,6 +1018,17 @@ export function parseInline(text, ctx = {}, style = DEFAULT_STYLE) {
 
   let i = 0;
   while (i < s.length) {
+    INLINE_SPECIAL_RE.lastIndex = i;
+    const hit = INLINE_SPECIAL_RE.exec(s);
+    if (!hit) {
+      buf += s.slice(i);
+      break;
+    }
+    const nextIdx = hit.index;
+    if (nextIdx > i) {
+      buf += s.slice(i, nextIdx);
+      i = nextIdx;
+    }
     const ch = s[i];
 
     // Newline (hard break via 2 trailing spaces OR trailing backslash)
@@ -1054,7 +1112,7 @@ export function parseInline(text, ctx = {}, style = DEFAULT_STYLE) {
     }
 
     // Inline HTML tags
-    if (ch === "<") {
+    if (ch === "<" && i + 1 < s.length && /[a-zA-Z]/.test(s[i + 1]) && s.indexOf(">", i + 2) !== -1) {
       const rest = s.slice(i);
       const brM = rest.match(/^<br\s*\/?>/i);
       if (brM) { flushText(); tokens.push({ kind: "br" }); i += brM[0].length; continue; }
@@ -1477,7 +1535,13 @@ function getCachedInlineLines(rawText, ctx, phraseMax) {
     else rawLines[rawLines.length - 1].push(tok);
   }
   cached = rawLines.map((ln) => buildLineClusters(ln, phraseMax));
-  if (inlineClusterCache.size > 4000) inlineClusterCache.clear();
+  if (inlineClusterCache.size >= 4000) {
+    let drop = 1000;
+    for (const k of inlineClusterCache.keys()) {
+      inlineClusterCache.delete(k);
+      if (--drop <= 0) break;
+    }
+  }
   inlineClusterCache.set(key, cached);
   return cached;
 }
@@ -1592,6 +1656,8 @@ export function prewarmBlocks(blocks, ctx, phraseMax = 24) {
       if (b.open) prewarmBlocks(b.blocks, ctx, phraseMax);
     } else if (b.type === "footnotes") {
       for (const fn of b.items) prewarmBlocks(fn.blocks, ctx, phraseMax);
+    } else if (b.type === "media_grid") {
+      for (const r of b.rows ?? []) for (const c of r) if (c?.text) getCachedInlineLines(c.text, ctx, phraseMax);
     }
   }
 }

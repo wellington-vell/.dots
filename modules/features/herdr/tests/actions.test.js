@@ -180,6 +180,27 @@ test("markdown: emphasis needs a matching end outside code", () => {
   assert.equal(parseInline("*a `*` b*").every((t) => t.italic), true);
 });
 
+test("markdown: github refs match issues, commits and mentions without false positives", () => {
+  const ctx = { repoName: "org/app", number: 12, state: "OPEN", isDraft: false };
+  const refs = (s) => parseInline(s, ctx)
+    .filter((t) => t.kind === "link" || t.kind === "mention")
+    .map((t) => [t.kind, t.label ?? t.text, t.url]);
+  assert.deepEqual(refs("see #12, GH-45, web#9, x/y#3, abcdef1, x/y@abcdef123, @alice and @org/team"), [
+    ["link", "#12", "https://github.com/org/app/issues/12"],
+    ["link", "GH-45", "https://github.com/org/app/issues/45"],
+    ["link", "web#9", "https://github.com/org/web/issues/9"],
+    ["link", "x/y#3", "https://github.com/x/y/issues/3"],
+    ["link", "abcdef1", "https://github.com/org/app/commit/abcdef1"],
+    ["link", "x/y@abcdef1", "https://github.com/x/y/commit/abcdef123"],
+    ["mention", "@alice", "https://github.com/alice"],
+    ["mention", "@org/team", "https://github.com/orgs/org/teams/team"],
+  ]);
+  assert.deepEqual(refs("user@example.com 1234567 a/b/c#1 foo.bar#2 x/y@abcdef1.txt"), []);
+  assert.deepEqual(refs("abcdef1#99"), [
+    ["link", "abcdef1#99", "https://github.com/org/abcdef1/issues/99"],
+  ]);
+});
+
 test("markdown: every way to write an image is found", () => {
   const { mediaList } = parseRichBody([
     "![one](https://x.dev/1.png)", "[![two](https://x.dev/2.png)](https://x.dev)", "![three][ref]", `<img src="https://x.dev/4.png" alt="four">`,
