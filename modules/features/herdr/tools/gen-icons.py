@@ -325,6 +325,8 @@ CUSTOM_FOLDER_STEMS = {
     ".herdr": "folder-herdr",
     "herdr": "folder-herdr",
     "herdr-app": "folder-herdr",
+    ".harness": "folder-harness",
+    "harness": "folder-harness",
 }
 
 CUSTOM_FOLDERS = {k: f"{v}.svg" for k, v in CUSTOM_FOLDER_STEMS.items()}
