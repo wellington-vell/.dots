@@ -30,6 +30,12 @@
       # Merged into writable ~/.claude/settings.json on activation so Claude Code
       # can still mutate runtime keys (model, plugins, theme, ...) freely.
       claudeSettingsPatch = jsonFormat.generate "claude-settings-patch.json" {
+        # No "Co-Authored-By: Claude", "Generated with" or session link in commits and PRs.
+        attribution = {
+          commit = "";
+          pr = "";
+          sessionUrl = false;
+        };
         voice = {
           enabled = true;
           mode = "tap";
