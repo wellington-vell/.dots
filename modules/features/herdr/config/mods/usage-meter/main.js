@@ -4,7 +4,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { agents, panes, spaces, shared, setShared, theme, run, props, openOverlay, closeOverlay, knownAgents, checking } from "herdr";
-import { narrow } from "./lib/workspace.js";
+import { narrow, openTabOrSpace } from "./lib/workspace.js";
 import { nextReading, resetTelemetry, systemReading, telemetrySnapshot } from "./lib/system-feed.js";
 import { analyzeBottlenecks, buildInsightsReviewTask, fmtRamMb, renderInsightsDashboard } from "./insights.js";
 
@@ -161,7 +161,7 @@ export default class Usage extends View {
     const argv = Array.isArray(chosen?.run) && chosen.run.length ? chosen.run : ["claude"];
     const overlayId = props()?.overlay ?? null;
     if (overlayId) closeOverlay(overlayId);
-    run("tab.new", {
+    openTabOrSpace({
       space: launch.space,
       name: launch.name,
       folder: launch.folder,

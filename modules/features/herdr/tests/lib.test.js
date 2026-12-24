@@ -7,7 +7,7 @@ import { calls, log, state, resetCalls, setShared } from "./support/fake-herdr.j
 import { publish, published } from "../lib/published.js";
 import { nextReading, publishReading, systemReading } from "../lib/system-feed.js";
 import { cleanForMatch, extractNeedles } from "../lib/terminal-jump.js";
-import { location, narrow, panelHidden, refreshDue, shortcuts } from "../lib/workspace.js";
+import { location, narrow, openTabOrSpace, panelHidden, refreshDue, shortcuts } from "../lib/workspace.js";
 import { cleanImageLabel, fmtDur, hashStr, isLightHex } from "../lib/rich/util.js";
 import { parseMarkdownBlocks } from "../lib/rich/markdown.js";
 import { parseHtmlDocument } from "../lib/rich/html.js";
@@ -205,4 +205,25 @@ test("html: detects JS-rendered pages and separates select options cleanly", () 
   const allText = doc.blocks.map((b) => b.text || "").join(" ");
   assert.ok(allText.includes("Com fotos | Sem fotos | Envio com falha"), allText);
   assert.ok(!allText.includes("Com fotosSem fotos"), allText);
+});
+
+test("openTabOrSpace: opens a tab in an existing space, or starts a new space when needed", () => {
+  openTabOrSpace({ space: "sp0", spaceName: ".dots", machine: "", name: "perf · fix herdr", folder: "/home/me/.dots", argv: ["claude"], task: "fix" });
+  assert.deepEqual(log.run.at(-1), [
+    "tab.new",
+    { space: "sp0", name: "perf · fix herdr", folder: "/home/me/.dots", argv: ["claude"], task: "fix" },
+  ]);
+
+  openTabOrSpace({ spaceName: ".dots", createSpace: true, machine: "", name: "perf · fix herdr", folder: "/home/me/.dots", argv: ["claude"], task: "fix" });
+  assert.deepEqual(log.run.at(-1), [
+    "space.new",
+    { name: ".dots", folder: "/home/me/.dots", tab: "perf · fix herdr", argv: ["claude"], task: "fix", machine: "" },
+  ]);
+
+  state.spaces = [];
+  openTabOrSpace({ name: "review", folder: "/tmp/repo", argv: ["claude"], task: "go" });
+  assert.deepEqual(log.run.at(-1), [
+    "space.new",
+    { folder: "/tmp/repo", tab: "review", argv: ["claude"], task: "go" },
+  ]);
 });

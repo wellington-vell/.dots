@@ -195,14 +195,48 @@ export function wheelStep(last, e, px = 28) {
   return step;
 }
 
+// Opens a tab in `spec.space`, or starts a new space when no space is open yet (or `spec.createSpace` is set).
+export function openTabOrSpace(spec) {
+  if (!spec) return;
+  if (spec.space) {
+    run("tab.new", {
+      space: spec.space,
+      ...(spec.name ? { name: spec.name } : {}),
+      ...(spec.folder ? { folder: spec.folder } : {}),
+      ...(spec.argv ? { argv: spec.argv } : {}),
+      ...(spec.task ? { task: spec.task } : {}),
+    });
+    return;
+  }
+  if (spec.createSpace || !spaces().length) {
+    run("space.new", {
+      ...(spec.spaceName ? { name: spec.spaceName } : {}),
+      ...(spec.folder ? { folder: spec.folder } : {}),
+      ...(spec.name ? { tab: spec.name } : {}),
+      ...(spec.argv ? { argv: spec.argv } : {}),
+      ...(spec.task ? { task: spec.task } : {}),
+      ...(spec.machine !== undefined ? { machine: spec.machine } : {}),
+    });
+    return;
+  }
+  run("tab.new", {
+    ...(spec.name ? { name: spec.name } : {}),
+    ...(spec.folder ? { folder: spec.folder } : {}),
+    ...(spec.argv ? { argv: spec.argv } : {}),
+    ...(spec.task ? { task: spec.task } : {}),
+  });
+}
+
 // Opens a tab that pulls and rebuilds this machine's configuration, in its own space when there is one.
 export function rebuildNixos(repo, space) {
   const norm = (s) => String(s || "").replace(/\/+$/, "");
   const folder = norm(repo) || `${norm(home())}/.dots`;
   space ??= spaces().find((s) => !s.machine && (norm(s.folder) === folder || s.name === ".dots"))?.id;
-  run("tab.new", {
+  openTabOrSpace({
+    space,
+    spaceName: ".dots",
+    machine: "",
     name: "NixOS Rebuild",
-    ...(space ? { space } : {}),
     folder,
     argv: [
       "bash",

@@ -28,7 +28,7 @@ import {
   invalidateGhPrefetch,
   ghPrefetchKey,
 } from "./lib/gh-prefetch.js";
-import { rebuildNixos } from "./lib/workspace.js";
+import { openTabOrSpace, rebuildNixos } from "./lib/workspace.js";
 import { folderIcon, fileIcon } from "./lib/material-icons/icons.js";
 import { buildFileTree, flattenFileTree, ancestorDirPaths, formatRenameFrom } from "./file-tree.js";
 import { InsightsView } from "./insights.js";
@@ -3301,8 +3301,11 @@ export default class GhView extends RichView {
 
     const overlayId = this.p?.overlay ?? props()?.overlay ?? null;
     if (overlayId) closeOverlay(overlayId);
-    run("tab.new", {
+    openTabOrSpace({
       space: launch.space,
+      spaceName: launch.spaceName,
+      createSpace: launch.createSpace,
+      machine: launch.machine,
       name: launch.name,
       folder: launch.folder,
       argv,
@@ -3479,8 +3482,11 @@ export default class GhView extends RichView {
       closeMe();
       if (this.p?.parentOverlay) closeOverlay(this.p.parentOverlay);
       if (launch && argv.length) {
-        run("tab.new", {
+        openTabOrSpace({
           space: launch.space,
+          spaceName: launch.spaceName,
+          createSpace: launch.createSpace,
+          machine: launch.machine,
           name: launch.name,
           folder: launch.folder,
           argv,

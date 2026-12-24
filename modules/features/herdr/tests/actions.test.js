@@ -706,6 +706,35 @@ test("github-view agent-action-menu: shows versioned Claude and Antigravity mode
   }
 });
 
+test("github-view agent-action-menu: creates a space via space.new when no space exists and closes parentOverlay", async () => {
+  herdr.state.spaces = [];
+  const agents = [{ key: "claude", name: "Claude Code", run: ["claude"] }];
+  const m = await mount("github-view", {
+    props: {
+      overlay: "popup-1",
+      parentOverlay: "perf-dialog-1",
+      role: "agent-action-menu",
+      menuTitle: "Fix Herdr Performance with…",
+      actionLabel: "Start fix",
+      agents,
+      selectedKey: "claude",
+      launch: { spaceName: ".dots", createSpace: true, machine: "", name: "perf · fix herdr", folder: "/home/me/.dots", task: "fix it" },
+    },
+  });
+  await flush();
+  clickId(m.render(), "ghv-cap-go", m.cx);
+  await flush();
+  const [cmd, args] = herdr.log.run.at(-1);
+  assert.equal(cmd, "space.new");
+  assert.equal(args.name, ".dots");
+  assert.equal(args.folder, "/home/me/.dots");
+  assert.equal(args.tab, "perf · fix herdr");
+  assert.equal(args.machine, "");
+  assert.equal(args.task, "fix it");
+  assert.ok(herdr.log.closedOverlays.includes("popup-1"));
+  assert.ok(herdr.log.closedOverlays.includes("perf-dialog-1"));
+});
+
 test("status-bar: hydrates GitHub list from local SQLite snapshot immediately while sync is running, and preserves it on sync error", async () => {
   let releaseSync;
   const syncGate = new Promise((r) => { releaseSync = r; });
