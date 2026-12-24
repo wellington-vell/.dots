@@ -94,6 +94,27 @@ function* tips(el) {
   for (const c of node.children) yield* tips(c);
 }
 
+test("panel-rail: draws the buttons of rail.json with their badges, and runs their commands", async () => {
+  const over = workspace();
+  const app = "/home/me/.config/herdr-app";
+  over.files = {
+    [`${app}/rail.json`]: JSON.stringify([
+      { id: "jobs", label: "Jobs", icon: "mods/jobs/jobs.svg", command: "mod.open", args: { name: "jobs" }, badge: "~/jobs.json" },
+      { id: "broken" },
+    ]),
+    "/home/me/jobs.json": JSON.stringify({ count: 3, tip: "3 waiting" }),
+  };
+  const { render, cx, advance } = await mount("panel-rail", { over });
+  const badge = () => texts({ $: byId(render(), "rail-extra-jobs") });
+  assert.deepEqual(badge(), ["3"]);
+  assert.equal(byId(render(), "rail-extra-broken"), undefined);
+  click(render(), "rail-extra-jobs", cx);
+  assert.deepEqual(log.run.at(-1), ["mod.open", { name: "jobs" }]);
+  state.files["/home/me/jobs.json"] = "{half";
+  await advance(5000);
+  assert.deepEqual(badge(), []);
+});
+
 test("panel-rail: shows open counts for github and linear", async () => {
   const over = workspace({ prCount: 5, issueCount: 12 });
   const { render } = await mount("panel-rail", { over });
