@@ -809,3 +809,258 @@ test("github-panel: falls back to spaceRepos when cwd is outside repo root while
   assert.equal(state.searches.get(searchKey).fetchedAt, 0, "manualRefresh should mark search bucket stale");
   assert.equal(state.searches.get(searchKey).pages[0].length, 1, "cached search rows stay visible while revalidating");
 });
+
+test("github-view: markReadyForReview bypasses warm prefetch cache and retries on stale read-replica state", async () => {
+  clearGhPrefetchCache();
+  let prViewCalls = 0;
+  let serverDraft = true;
+  let serverMergeState = "DRAFT";
+  let staleReadsLeft = 1; // Simulate one stale GitHub read-replica response right after `gh pr ready`.
+
+  const m = await mount("github-view", {
+    props: PR,
+    over: {
+      exec: (cmd, args) => {
+        if (cmd !== "gh") return { code: 0, stdout: "", stderr: "" };
+        if (args[0] === "auth" && args[1] === "token") return { code: 0, stdout: "tok\n", stderr: "" };
+        if (args[0] === "pr" && args[1] === "ready") {
+          serverDraft = false;
+          serverMergeState = "CLEAN";
+          return { code: 0, stdout: '✓ Pull request #7 is marked as "ready for review"\n', stderr: "" };
+        }
+        if (args[0] === "pr" && args[1] === "view") {
+          prViewCalls++;
+          const stale = !serverDraft && staleReadsLeft > 0;
+          if (stale) staleReadsLeft--;
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              state: "OPEN",
+              isDraft: stale ? true : serverDraft,
+              headRefName: "feat/x",
+              baseRefName: "main",
+              additions: 3,
+              deletions: 1,
+              changedFiles: 1,
+              mergeable: "MERGEABLE",
+              mergeStateStatus: stale ? "DRAFT" : serverMergeState,
+              reviewDecision: "",
+              statusCheckRollup: [],
+              files: [],
+              commits: [],
+              mergedAt: null,
+              mergedBy: null,
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "api" && args[1] === "repos/o/r/issues/7") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              number: 7,
+              title: "Fix it",
+              body: "desc",
+              state: "open",
+              html_url: "https://github.com/o/r/pull/7",
+              created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:00:00Z",
+              user: { login: "alice" },
+              labels: [],
+              assignees: [],
+              pull_request: { url: "https://api.github.com/repos/o/r/pulls/7" },
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "api" && args[1] === "graphql") {
+          const stale = !serverDraft && prViewCalls === 2;
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              data: {
+                viewer: { login: "alice" },
+                repository: {
+                  viewerPermission: "ADMIN",
+                  mergeCommitAllowed: true,
+                  pullRequest: {
+                    id: "PR_7",
+                    mergeable: "MERGEABLE",
+                    mergeStateStatus: stale ? "DRAFT" : serverMergeState,
+                    headRefOid: "abc",
+                    merged: false,
+                    timelineItems: { nodes: [] },
+                    commits: { totalCount: 0, nodes: [] },
+                    reviewThreads: { nodes: [] },
+                  },
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "[]", stderr: "" };
+      },
+    },
+  });
+  await flush();
+
+  assert.equal(prViewCalls, 1);
+  assert.equal(m.view.pr?.isDraft, true);
+  assert.ok(getFreshPrefetch("o/r", "pr", 7), "initial load populates warm prefetch cache");
+  assert.ok(byId(m.render(), "ghv-mb-ready"), "draft PR renders Ready for review button");
+
+  // Clicking Ready for review must invalidate prefetch, run a fresh fetch, and never revert to Draft.
+  clickId(m.render(), "ghv-mb-ready", m.cx);
+  await flush();
+
+  assert.equal(prViewCalls, 2, "markReadyForReview must force a live reload instead of reusing warm prefetch");
+  assert.equal(m.view.pr?.isDraft, false, "PR must stay ready even if immediate read replica is stale");
+  assert.equal(m.view.prMeta?.mergeStateStatus, "UNKNOWN", "stale DRAFT mergeStateStatus must not linger");
+  assert.equal(byId(m.render(), "ghv-mb-draft"), undefined, "Draft banner must disappear immediately");
+
+  // Quiet retry after 2s picks up final CLEAN state from GitHub.
+  await m.advance(2100);
+  await flush();
+  assert.equal(prViewCalls, 3, "stale read-replica response triggers one quiet retry");
+  assert.equal(m.view.pr?.isDraft, false);
+  assert.equal(m.view.prMeta?.mergeStateStatus, "CLEAN");
+  clearGhPrefetchCache();
+});
+
+test("space-list: drag and drop reorders agents, pins/unpins them, and moves them across spaces", async () => {
+  const over = workspace({ spaceCount: 2, agentCount: 6, finished: 0 });
+  // Ensure every agent is a top-level agent (no parent-child nesting) so all 6 are draggable rows.
+  for (const term of over.terminals) term.parent = null;
+  // Make t1 and t2 pinned so we can test pinned reorder + pin/unpin via drag.
+  over.agents[0].pinned = true; // t1 in sp0 (tb0)
+  over.agents[1].pinned = true; // t2 in sp0 (tb1)
+  // Unpinned in sp0: t3 (tb2), t5 (tb4), t6 (tb5); unpinned in sp1: t4 (tb3).
+  const m = await mount("space-list", { over });
+
+  const fire = (tree, id, handler, ev = {}) => {
+    const node = byId(tree, id);
+    assert.ok(node, `expected element #${id}`);
+    const match = node.calls.find(([name, args]) => name === handler && (handler !== "on_mouse_down" && handler !== "on_mouse_up" || args[0] === "left"));
+    assert.ok(match, `expected ${handler} on #${id}`);
+    const fn = handler === "on_mouse_down" || handler === "on_mouse_up" ? match[1][1] : match[1][0];
+    fn(ev, m.cx);
+  };
+
+  // 1. Plain click on an agent focuses its pane without moving tabs.
+  herdr.log.run.length = 0;
+  let tree = m.render();
+  fire(tree, "ag-t3", "on_mouse_down");
+  fire(tree, "ag-t3", "on_mouse_up");
+  assert.deepEqual(herdr.log.run, [["pane.focus", { pane: "p2" }]]);
+
+  // 2. Drag unpinned agent t3 (tb2) down onto t6 (tb5) in the same space -> tab.move to t6's position.
+  herdr.log.run.length = 0;
+  tree = m.render();
+  fire(tree, "ag-t3", "on_mouse_down");
+  fire(tree, "ag-t6", "on_mouse_move");
+  const midTree = m.render();
+  assert.ok(byId(midTree, "ag-t3").calls.some(([n, a]) => n === "opacity" && a[0] === 0.5), "dragged agent dims while over another target");
+  assert.equal(m.view.overAgent?.kind, "agent");
+  assert.equal(m.view.overAgent?.address, "t6");
+  assert.equal(m.view.overAgent?.after, true);
+  fire(midTree, "ag-t6", "on_mouse_up");
+  assert.deepEqual(herdr.log.run, [["tab.move", { id: "tb2", index: 5 }]]);
+
+  // 3. Drag t6 (tb5) up onto t3 (tb2) in the same space -> tab.move before t3.
+  herdr.log.run.length = 0;
+  tree = m.render();
+  fire(tree, "ag-t6", "on_mouse_down");
+  fire(tree, "ag-t3", "on_mouse_move");
+  assert.equal(m.view.overAgent?.after, false);
+  fire(m.render(), "ag-t3", "on_mouse_up");
+  assert.deepEqual(herdr.log.run, [["tab.move", { id: "tb5", index: 3 }]]);
+
+  // 4. Drag two agents that share the same tab -> pane.swap.
+  herdr.log.run.length = 0;
+  const origAgents = herdr.state.agents;
+  herdr.state.agents = origAgents.map((a, i) => (i === 4 ? { ...a, tab: "tb2" } : a));
+  tree = m.render();
+  fire(tree, "ag-t3", "on_mouse_down");
+  fire(tree, "ag-t5", "on_mouse_move");
+  fire(m.render(), "ag-t5", "on_mouse_up");
+  assert.deepEqual(herdr.log.run, [["pane.swap", { pane: "p2", target: "p4" }]]);
+  herdr.state.agents = origAgents;
+
+  // 5. Drag pinned agent t1 down onto pinned agent t2 -> reorders pinned agents and updates agentOrder.
+  herdr.log.run.length = 0;
+  tree = m.render();
+  assert.deepEqual(herdr.state.agentOrder.slice(0, 2), ["t1", "t2"]);
+  fire(tree, "ag-t1", "on_mouse_down");
+  fire(tree, "ag-t2", "on_mouse_move");
+  fire(m.render(), "ag-t2", "on_mouse_up");
+  m.render();
+  assert.deepEqual(herdr.state.agentOrder.slice(0, 2), ["t2", "t1"]);
+  assert.deepEqual(m.view.pinnedAgentOrder, ["t2", "t1"]);
+
+  // 6. Drag unpinned agent t3 onto Pinned agents header -> pins it at the top.
+  herdr.log.run.length = 0;
+  tree = m.render();
+  fire(tree, "ag-t3", "on_mouse_down");
+  fire(tree, "pinned-agents-head", "on_mouse_move");
+  assert.equal(m.view.overAgent?.kind, "pinned-head");
+  fire(m.render(), "pinned-agents-head", "on_mouse_up");
+  assert.deepEqual(herdr.log.run, [["terminal.pin", { terminal: "t3", pinned: true }]]);
+  assert.equal(m.view.pinnedAgentOrder[0], "t3");
+
+  // 7. Drag pinned agent t1 onto its own space row (sp0) -> unpins it.
+  herdr.log.run.length = 0;
+  tree = m.render();
+  fire(tree, "ag-t1", "on_mouse_down");
+  fire(tree, "space-sp0", "on_mouse_move");
+  assert.deepEqual(m.view.overAgent, { kind: "space", space: "sp0" });
+  fire(m.render(), "space-sp0", "on_mouse_up");
+  assert.deepEqual(herdr.log.run, [["terminal.pin", { terminal: "t1", pinned: false }]]);
+
+  // 8. Window mouse move without left button held cancels active drag cleanly.
+  tree = m.render();
+  fire(tree, "ag-t3", "on_mouse_down");
+  fire(tree, "space-sp1", "on_mouse_move");
+  assert.ok(m.view.pressedAgent !== null);
+  const root = byId(m.render(), "space-list");
+  root.calls.find(([n]) => n === "on_window_mouse_move")[1][0]({ pressed_button: null }, m.cx);
+  assert.equal(m.view.pressedAgent, null);
+  assert.equal(m.view.overAgent, null);
+
+  // 9. Drag unpinned agent t5 from sp0 onto space sp1 -> park, select sp1, keep, rename, focus.
+  herdr.log.run.length = 0;
+  const origRun = herdr.state.onRun;
+  // Simulate Herdr state transitions for terminal.park / space.select / terminal.keep.
+  const runLog = herdr.log.run;
+  const sp1 = herdr.state.spaces.find((s) => s.id === "sp1");
+  const movedPane = herdr.state.panes.find((p) => p.terminal === "t5");
+  tree = m.render();
+  fire(tree, "ag-t5", "on_mouse_down");
+  fire(tree, "space-sp1", "on_mouse_move");
+  fire(m.render(), "space-sp1", "on_mouse_up");
+  await flush();
+  assert.deepEqual(runLog[0], ["terminal.park", { terminal: "t5" }]);
+  // Simulate park completing.
+  herdr.state.panes = herdr.state.panes.filter((p) => p.terminal !== "t5");
+  await m.advance(40);
+  await flush();
+  assert.ok(runLog.some(([c, a]) => c === "space.select" && a.id === "sp1"));
+  // Simulate space.select completing.
+  herdr.state.spaces = herdr.state.spaces.map((s) => ({ ...s, active: s.id === "sp1" }));
+  await m.advance(120);
+  await flush();
+  assert.ok(runLog.some(([c, a]) => c === "terminal.keep" && a.terminal === "t5" && a.place === "tab"));
+  // Simulate terminal.keep creating a new tab + pane in sp1.
+  herdr.state.spaces = herdr.state.spaces.map((s) => (
+    s.id === "sp1"
+      ? { ...s, tabs: [...s.tabs, { id: "tb-moved", index: s.tabs.length + 1, name: "2", named: false, active: true, status: "working", panes: 1, zoomed: false }] }
+      : s
+  ));
+  herdr.state.panes = [...herdr.state.panes, { ...movedPane, pane: "p-moved", tab: "tb-moved" }];
+  await m.advance(40);
+  await flush();
+  assert.ok(runLog.some(([c, a]) => c === "tab.rename" && a.id === "tb-moved" && a.name === "task 4"));
+  assert.ok(runLog.some(([c, a]) => c === "pane.focus" && a.pane === "p-moved"));
+  assert.equal(m.view.movingAgent, false);
+  if (origRun) herdr.state.onRun = origRun;
+});
