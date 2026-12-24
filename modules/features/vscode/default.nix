@@ -7,6 +7,7 @@ let
   inherit (config.flake.lib) mkEditorWrapper;
 in
 {
+  # VS Code: this file packages the wrapped editor; home.nix deploys ./config.
   flake.modules.nixos.vscode =
     {
       pkgs,
@@ -29,7 +30,7 @@ in
         userExtensionsDir = ".vscode/extensions";
         extensionsDir = ".local/share/code-extensions";
         userDataDir = ".config/Code";
-        dotsPath = dots;
+        dotsPath = config.host.dotsPath;
       };
 
       vscodePackage = pkgs.symlinkJoin {
@@ -39,20 +40,9 @@ in
           vscodeBase
         ];
       };
-
-      dots = config.host.dotsPath;
     in
     {
       environment.sessionVariables.NIXOS_OZONE_WL = "1";
       environment.systemPackages = [ vscodePackage ];
-
-      hjem.extraModules = [
-        {
-          xdg.config.files = {
-            "Code/User/settings.json".source = "${dots}/config/vscode/settings.json";
-            "Code/User/keybindings.json".source = "${dots}/config/vscode/keybindings.json";
-          };
-        }
-      ];
     };
 }

@@ -163,9 +163,9 @@ binaries, or `hjem` (`modules/system/core/hjem.nix`) — no home-manager. Exampl
   the feature's NixOS module instead of `system.activationScripts`. Keep runtime-mutated
   files (e.g. Noctalia's theme outputs) out of `hjem`.
 
-Keep files under `config/` only when the app needs a non-Nix format that is
-impractical to embed (prefer in-module `pkgs.writeText` strings first). Static
-media belongs under `assets/`.
+Keep non-Nix config files inside the feature directory only when the app needs a
+non-Nix format that is impractical to embed (prefer in-module `pkgs.writeText`
+strings first). Static media belongs under `assets/`.
 
 **Never** reach `assets/` with relative `../` from a module file — nesting depth
 changes on every reorg and resolves to the wrong path (e.g. `modules/assets/...`).
@@ -197,7 +197,7 @@ is needed.
   unrelated settings.
 - **Importing a module should enable the feature.** Prefer defining the enabling config
   directly over adding `enable` options (see the the dendritic "anti-patterns" doc).
-- **Prefer NixOS options / in-module strings** over loose files under `config/` when the
+- **Prefer NixOS options / in-module strings** over loose non-Nix files when the
   app can be configured that way (see App / shell config above).
 - **Share values via the top-level config**, never via `specialArgs` pass-through.
 - **Name files after the feature**, not after the config class (`nix.nix`, not
