@@ -247,11 +247,11 @@
     "secrets": {
       "flake": false,
       "locked": {
-        "lastModified": 1798154035,
-        "narHash": "sha256-EMUgHb+smlOaGSjmBrj47RZpcw/24+J8vvqO7KYTebY=",
+        "lastModified": 1798154435,
+        "narHash": "sha256-SyyhMXzyulhLUz091Sj/W2ALKUkEltyu2t2UY2Tprxs=",
         "ref": "refs/heads/main",
-        "rev": "4ecb8ecdc86f0ac2c014755938db8bf721e95f1a",
-        "revCount": 54,
+        "rev": "206346313a39c384910a1b7985fbdffc73fcaa87",
+        "revCount": 55,
         "type": "git",
         "url": "file:///home/well/.secrets"
       },
