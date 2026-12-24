@@ -78,10 +78,10 @@
       # https://downloads.claude.ai/claude-code-releases/<ver>/manifest.zst.json
       claudeCode = unstable.claude-code.override {
         manifest = {
-          version = "2.1.355";
+          version = "2.1.357";
           platforms.linux-x64 = {
             binary = "claude.zst";
-            checksum = "e0e4c62c5d9c9ae6b8c66104ab3dedca89d8b702fddd21a219a44e4a57a18426";
+            checksum = "c81b613497998c45b2e87dfb0416a35aefbe0656a7401a05b98d4b108032d2df";
           };
         };
       };
@@ -90,10 +90,10 @@
       # Bump from
       # https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json
       antigravityCli = unstable.antigravity-cli.overrideAttrs (old: {
-        version = "1.6.2";
+        version = "1.6.3";
         src = pkgs.fetchurl {
-          url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/linux-x64/cli_linux_x64.tar.gz";
-          hash = "sha512-l85taWwE+MyHGpIJfAQ+D50JIpiWOn7Cr42bX3LYPcK2LrsGf78quNTQa7q7kUCFBNv9JPk/VX/TnUAIjNrpcQ==";
+          url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.3-6436761342181376/linux-x64/cli_linux_x64.tar.gz";
+          hash = "sha512-9UAH73qq/qNlNUWXgMRFD4a/N8QCUDqH2IA2NkVADqtj/aGfzy3rVeRRu/kBlo7OFZDmSKkeQ746wHIxTOEQTw==";
         };
         # Store paths are read-only, so the background self-updater can never
         # replace the binary; disable it instead of letting it fail on every run.
