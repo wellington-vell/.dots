@@ -3,8 +3,9 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { agents, appHome, panes, readTextFile, spaces, shared, setShared, settings, theme, run, props, openOverlay, closeOverlay, knownAgents, checking, window } from "herdr";
-import { narrow, openTabOrSpace } from "./lib/workspace.js";
+import { agents, appHome, panes, readTextFile, spaces, shared, setShared, settings, theme, run, props, openOverlay, closeOverlay, checking, window } from "herdr";
+import { narrow } from "./lib/layout-feed.js";
+import { findAgents, launchAgent, openAgentPicker, preferredAgent } from "./lib/agent-launcher.js";
 import { lastTelemetryAgents, nextReading, resetTelemetry, systemReading, telemetrySnapshot } from "./lib/system-feed.js";
 import { analyzeBottlenecks, buildInsightsReviewTask, renderInsightsDashboard } from "./insights.js";
 
@@ -146,10 +147,9 @@ export default class Usage extends View {
     }
     if (this.isDashboard && !checking()) {
       cx.spawn(async (cx2) => {
-        const machine = spaces().find((s) => s.active)?.machine ?? null;
-        const list = await knownAgents({ on: machine }).catch(() => null);
-        if (Array.isArray(list)) {
-          this.reviewAgents = list.filter((a) => a?.installed && a?.run?.length && a.key !== "opencode");
+        const list = await findAgents();
+        if (list) {
+          this.reviewAgents = list;
           cx2.notify();
         }
       });
@@ -176,13 +176,7 @@ export default class Usage extends View {
   }
 
   selectedReviewAgent() {
-    const cfg = shared("hub.ghView.agentConfig");
-    const want = String(cfg?.agent || shared("hub.ghView.conflictAgent") || "claude").toLowerCase();
-    const list = this.reviewAgents ?? [];
-    if (list.length) {
-      return list.find((a) => String(a.key || "").toLowerCase() === want) ?? list[0];
-    }
-    return { key: "claude", name: "Claude Code", run: ["claude"] };
+    return preferredAgent(this.reviewAgents) ?? { key: "claude", name: "Claude Code", run: ["claude"] };
   }
 
   reviewLaunchSpec(analysis, reading) {
@@ -198,51 +192,22 @@ export default class Usage extends View {
   }
 
   launchInsightsReview(analysis, reading) {
-    const chosen = this.selectedReviewAgent();
-    const launch = this.reviewLaunchSpec(analysis, reading);
-    const argv = Array.isArray(chosen?.run) && chosen.run.length ? chosen.run : ["claude"];
     const overlayId = props()?.overlay ?? null;
     if (overlayId) closeOverlay(overlayId);
-    openTabOrSpace({
-      space: launch.space,
-      name: launch.name,
-      folder: launch.folder,
-      argv,
-      task: launch.task,
-    });
+    launchAgent(this.selectedReviewAgent(), this.reviewLaunchSpec(analysis, reading));
   }
 
   openInsightsReviewMenu(analysis, reading) {
-    const list = this.reviewAgents ?? [];
-    if (!list.length) {
+    if (!this.reviewAgents.length) {
       this.launchInsightsReview(analysis, reading);
       return;
     }
-    const chosen = this.selectedReviewAgent();
-    const cfg = shared("hub.ghView.agentConfig") ?? { agent: chosen?.key || "claude", models: {}, efforts: {} };
-    const launch = this.reviewLaunchSpec(analysis, reading);
-    openOverlay({
-      mod: "github-view",
-      kind: "popup",
-      at: "pointer",
-      width: 340,
-      height: 410,
-      props: {
-        role: "agent-action-menu",
-        menuTitle: "Review Machine Insights with…",
-        actionLabel: "Start review",
-        agents: list.map((a) => ({
-          key: a.key,
-          name: a.name,
-          icon: a.icon,
-          tint: Boolean(a.tint),
-          run: a.run,
-        })),
-        selectedKey: chosen?.key || "",
-        agentConfig: cfg,
-        launch,
-        parentOverlay: props()?.overlay ?? null,
-      },
+    openAgentPicker({
+      title: "Review Machine Insights with…",
+      actionLabel: "Start review",
+      agents: this.reviewAgents,
+      launch: this.reviewLaunchSpec(analysis, reading),
+      parentOverlay: props()?.overlay ?? null,
     });
   }
 

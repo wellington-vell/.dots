@@ -2,7 +2,8 @@
 // Hovering a row in github-panel (or a linked issue/PR in github-view) warms the exact
 // REST + GraphQL bundle that github-view renders, deduplicating in-flight fetches so
 // opening an item is instant or awaits the already-running request.
-import { exec, checking } from "herdr";
+import { checking } from "herdr";
+import { execGh } from "./gh-client.js";
 
 export const PREFETCH_TTL_MS = 45_000;
 export const REOPEN_FRESH_MS = 10_000;
@@ -520,7 +521,7 @@ async function getToken(gh) {
 export async function fetchGhItemBundle({ repoName, number, kind, repo }) {
   const [owner, name] = String(repoName || "").split("/");
   const isPr = kind === "pr";
-  const gh = (args) => exec("gh", args, { cwd: repo || undefined, timeout: 30_000 });
+  const gh = (args) => execGh(args, { cwd: repo, timeout: 30_000 });
   const [tokenRes, issueRes, commentsRes, prRes, reviewsRes, reviewCommentsRes, detailsRes] = await Promise.all([
     getToken(gh),
     gh(["api", `repos/${owner}/${name}/issues/${number}`, "-H", "Accept: application/vnd.github.full+json"]),

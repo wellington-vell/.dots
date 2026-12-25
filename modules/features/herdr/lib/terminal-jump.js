@@ -1,5 +1,5 @@
 // Smooth scroll-to-match engine for Herdr terminals (both scrollback and alt-screen TUIs).
-// Shared between terminal-search (builds jump payload) and status-bar (runs animation after overlay closes).
+// Shared between terminal-search (builds jump payload) and tab-bar (runs animation after overlay closes).
 
 import { focused, panes, run, terminalRows } from "herdr";
 

@@ -6,6 +6,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, panes, shared, setShared, theme, run, props, openOverlay, } from "herdr";
 import { published } from "./lib/published.js";
+import { linkOf } from "./lib/linear-cache.js";
 import { openGhTab, openLinearTab } from "./lib/issue-tabs.js";
 import { renderSettingsPicker } from "./lib/settings-picker.js";
 
@@ -15,16 +16,6 @@ const PRIORITY = { 1: ["Urgent", "blocked"], 2: ["High", "working"] };
 function ago(ms) {
   const m = Math.floor((Date.now() - ms) / 60_000);
   return m < 1 ? "just now" : m < 60 ? `${m}m ago` : `${Math.floor(m / 60)}h ago`;
-}
-
-// Linear's own branch name, or any branch that carries the identifier (sep-57-…).
-export function linkOf(issue, allPanes, allSpaces) {
-  const id = issue.identifier.toLowerCase();
-  const pane = allPanes.find((p) => p.branch && (p.branch === issue.branchName || p.branch.toLowerCase().includes(id)));
-  if (!pane) return null;
-  const space = allSpaces.find((s) => s.tabs.some((t) => t.id === pane.tab));
-  const tab = space?.tabs.find((t) => t.id === pane.tab);
-  return space && tab ? { space, tab, branch: pane.branch } : null;
 }
 
 export default class Linear extends View {

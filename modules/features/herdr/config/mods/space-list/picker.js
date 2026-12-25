@@ -2,7 +2,8 @@
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { run, props, openOverlay, closeOverlay, theme, shared, setShared, spaces, panes, exec } from "herdr";
-import { rebuildNixos } from "./lib/workspace.js";
+import { hubWorktree, isLinkedWorktree, probeGitRepo } from "./lib/git.js";
+import { isDotsRepo, rebuildNixos } from "./lib/nixos.js";
 import {
   MARK,
   EXTRA_COLORS,
@@ -46,23 +47,6 @@ export function openSpaceIconPicker(space, repoKey = null) {
   });
 }
 
-function pickLinkedWorktree(porcelain) {
-  let fallback = null;
-  for (const block of String(porcelain || "").split(/\n\n+/)) {
-    const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
-    const wtLine = lines.find((l) => l.startsWith("worktree "));
-    if (!wtLine) continue;
-    if (lines.some((l) => l === "bare" || l.startsWith("prunable"))) continue;
-    const wtPath = wtLine.slice(9).trim();
-    if (!wtPath) continue;
-    const branchLine = lines.find((l) => l.startsWith("branch "));
-    const branch = branchLine ? branchLine.slice(7).trim().replace(/^refs\/heads\//, "") : "";
-    if (branch === "main" || branch === "master") return wtPath;
-    if (!fallback) fallback = wtPath;
-  }
-  return fallback;
-}
-
 // ── Context menu on right-click of a space ─────────────────────────────────
 export class SpaceContextMenu {
   init(_p, cx) {
@@ -79,32 +63,17 @@ export class SpaceContextMenu {
     this.worktreeFolder = null;
     this.handle = cx.focus_handle();
     this.handle.focus();
-    const resolveBareWorktree = async () => {
-      const wt = await exec("git", ["--no-optional-locks", "worktree", "list", "--porcelain"], { cwd: this.folder, on: this.machine }).catch(() => null);
-      if (wt?.code === 0) this.worktreeFolder = pickLinkedWorktree(wt.stdout);
-    };
-    if (!this.gitKind && this.folder) {
-      cx.spawn(async (cx) => {
-        const [top, common] = await Promise.all([
-          exec("git", ["--no-optional-locks", "rev-parse", "--show-toplevel"], { cwd: this.folder, on: this.machine }).catch(() => null),
-          exec("git", ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: this.folder, on: this.machine }).catch(() => null),
-        ]);
-        if (common?.code === 0 && common.stdout.trim()) {
-          if (top?.code === 0) {
-            this.gitKind = common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
-          } else {
-            this.gitKind = "bare";
-            await resolveBareWorktree();
-          }
-          cx.notify();
-        }
-      });
-    } else if (this.gitKind === "bare" && this.folder) {
-      cx.spawn(async (cx) => {
-        await resolveBareWorktree();
-        if (this.worktreeFolder) cx.notify();
-      });
-    }
+    if (!this.folder || (this.gitKind && this.gitKind !== "bare")) return;
+    cx.spawn(async (cx) => {
+      if (!this.gitKind) {
+        const found = await probeGitRepo(this.folder, this.machine).catch(() => null);
+        if (!found?.repo) return;
+        this.gitKind = found.bare ? "bare" : isLinkedWorktree(found) ? "linked" : "main";
+      }
+      // Git adds worktrees to a hub from any of them; the one on the hub's own branch comes first.
+      if (this.gitKind === "bare") this.worktreeFolder = await hubWorktree(this.folder, this.machine, { any: true });
+      cx.notify();
+    });
   }
 
   dismiss() {
@@ -172,7 +141,7 @@ export class SpaceContextMenu {
       .when(!this.isWorktree, (el) => el.child(
         item("sm-pin", this.isPinned ? "pin-off" : "pin", this.isPinned ? "Unpin space" : "Pin space", false, () => this.togglePin()),
       ))
-      .when(!this.machine && (this.spaceName === ".dots" || /(?:^|\/)\.dots$/.test(this.folder)), (el) => el.child(
+      .when(!this.machine && (this.spaceName === ".dots" || isDotsRepo(this.folder)), (el) => el.child(
         item("sm-rebuild", "terminal", "Pull & Rebuild NixOS", false, () => {
           this.dismiss();
           rebuildNixos(this.folder, this.spaceId);

@@ -7,64 +7,31 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex } from "gpui-base";
-import { agents, appHome, exec, checking, home, readTextFile, run, theme, shared } from "herdr";
+import { agents, appHome, checking, home, readTextFile, run, theme, shared } from "herdr";
 import { published } from "./lib/published.js";
-import { GIT_READ, changesState, location, nextChanges, publishChanges, resolveGitRoot, shortcuts, layoutNow, refreshDue, watchRoot } from "./lib/workspace.js";
+import { PANELS, closePanel, layoutNow, togglePanel } from "./lib/layout-feed.js";
+import { changesState, countStatus, nextChanges, publishChanges, repoStatus, resolveGitRoot } from "./lib/git.js";
+import { findGithubRepo } from "./lib/github-store.js";
+import { inboxCount } from "./lib/inbox.js";
+import { location } from "./lib/workspace.js";
+import { shortcuts } from "./lib/shortcuts.js";
+import { refreshDue, watchRoot } from "./lib/folder-watch.js";
 
-const PANELS = [
-  { id: "inbox", label: "Inbox", action: "tab-bar.inbox", icon: "mods/panel-rail/inbox.svg" },
-  { id: "github", label: "GitHub (Issues & PRs)", action: "tab-bar.github", icon: "mods/panel-rail/github.svg" },
-  { id: "linear", label: "Linear", action: "tab-bar.linear", icon: "assets/icons/linear.svg" },
-  { id: "files", label: "Files", action: "tab-bar.files", icon: "mods/files/file.svg" },
-  { id: "search", label: "Search", action: "tab-bar.search-open", icon: "mods/workspace-chrome/search.svg" },
-  { id: "changes", label: "Changes", action: "tab-bar.changes", icon: "mods/changes/changes.svg" },
-];
+const ICONS = {
+  inbox: "mods/panel-rail/inbox.svg",
+  github: "mods/panel-rail/github.svg",
+  linear: "assets/icons/linear.svg",
+  files: "mods/files/file.svg",
+  search: "mods/workspace-chrome/search.svg",
+  changes: "mods/changes/changes.svg",
+};
 
 const locKey = () => { const { cwd, on } = location(); return JSON.stringify({ cwd, on }); };
 
-function countPorcelain(stdout) {
-  const tokens = stdout.split("\0");
-  let count = 0;
-  for (let i = 0; i < tokens.length; i++) {
-    const entry = tokens[i];
-    if (!entry || entry.length < 4) continue;
-    const x = entry[0], y = entry[1];
-    if (x === "R" || x === "C" || y === "R" || y === "C") i++;
-    if ((x === "?" && y === "?") || x === "U" || y === "U" || (x === "A" && y === "A") || (x === "D" && y === "D")) {
-      count++;
-      continue;
-    }
-    if (x !== " ") count++;
-    if (y !== " ") count++;
-  }
-  return count;
-}
-
-// Keep in step with inbox-panel's sections.
-function inboxCount(gh) {
-  const dismissed = shared("hub.inbox.dismissed") ?? {};
-  return agents().filter((a) => a.status === "blocked" || (a.status === "done" && dismissed[a.address] !== (a.since ?? a.seq))).length +
-    (gh?.prs ?? []).filter((p) => p.ci === "fail").length +
-    (gh?.reviews ?? []).length;
-}
-
-function githubCounts(gh, { cwd, space }) {
-  const repos = gh?.repos ?? {};
-  let entry = null;
-  if (cwd) {
-    for (const [root, candidate] of Object.entries(repos)) {
-      if ((cwd === root || cwd.startsWith(`${root}/`)) && (!entry || root.length > entry.repo.length)) {
-        entry = candidate;
-      }
-    }
-  }
-  if (!entry) {
-    const mapped = space ? gh?.spaceRepos?.[space] : null;
-    entry = mapped && repos[mapped] ? repos[mapped] : null;
-  }
-  if (!entry) return { prs: 0, issues: 0, total: 0 };
-  const prs = Number(entry.prTotal ?? entry.prs?.length ?? 0) || 0;
-  const issues = Number(entry.issueTotal ?? entry.issues?.length ?? 0) || 0;
+function githubCounts(gh, loc) {
+  const { entry } = findGithubRepo(gh, loc);
+  const prs = Number(entry?.prTotal ?? entry?.prs?.length ?? 0) || 0;
+  const issues = Number(entry?.issueTotal ?? entry?.issues?.length ?? 0) || 0;
   return { prs, issues, total: prs + issues };
 }
 
@@ -132,7 +99,7 @@ export default class Rail extends View {
       const runForce = this.refreshQueuedForce;
       this.refreshQueued = false;
       this.refreshQueuedForce = false;
-      if (runForce) this.refreshChanges(cx);
+      if (runForce) this.refreshChanges(cx, true);
       else this.refreshIfDue(cx);
     });
   }
@@ -141,7 +108,7 @@ export default class Rail extends View {
     if (refreshDue(this)) this.refreshChanges(cx);
   }
 
-  refreshChanges(cx) {
+  refreshChanges(cx, force = false) {
     const { cwd, on } = location(), next = locKey();
     const prevWatch = next !== this.context?.key ? this.context?.watch : null;
     if (next !== this.context?.key) {
@@ -168,6 +135,12 @@ export default class Rail extends View {
     }
     if (this.loading) return;
     if (context.catchUp && !context.dirtyAt) context.dirtyAt = now + 1;
+    const request = {
+      after: context.dirtyAt || (context.lastStatus ?? -1) + 1,
+      visiting: force,
+      urgent: force || context.catchUp,
+      allowInactive: force,
+    };
     context.catchUp = false;
     context.pollAt = context.watchAt = now + 10000;
     this.loading = true;
@@ -176,7 +149,6 @@ export default class Rail extends View {
         await cx.sleep(0);
         prevWatch?.pending?.cancel();
         if (!this.current(context)) return;
-        const started = Date.now();
         const root = await resolveGitRoot(cwd, on);
         if (!this.current(context)) return;
         if (!root) {
@@ -185,15 +157,14 @@ export default class Rail extends View {
           return;
         }
         watchRoot(this, root, context, cx);
-        const statusRes = await exec("git", [...GIT_READ, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd: root, on });
-        if (!this.current(context)) return;
-        const finished = Date.now(), duration = finished - started;
-        const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
-        context.watchAt = finished + Math.max(1500, delay);
-        context.pollAt = finished + Math.max(context.watch ? 30000 : 10000, delay);
+        const scan = await repoStatus(root, on, request, cx, () => this.context === context);
+        if (!scan || !this.current(context)) return;
+        const { status, started } = scan;
+        context.lastStatus = started;
+        context.watchAt = scan.watchAt;
+        context.pollAt = context.watch ? Math.max(scan.pollAt, started + 30000) : scan.pollAt;
         if (context.dirtyAt <= started) context.dirtyAt = 0;
-        if (statusRes.code !== 0) return;
-        publishChanges(context.key, root, countPorcelain(statusRes.stdout));
+        if (status?.code === 0) publishChanges(context.key, root, countStatus(status.stdout));
       } catch {
       } finally {
         if (this.context === context) this.loading = false;
@@ -212,7 +183,7 @@ export default class Rail extends View {
     const { panelOpen, panel } = layoutNow();
     const gh = published("hub.github");
     const lin = published("hub.linear");
-    const count = inboxCount(gh);
+    const count = inboxCount(agents(), gh);
     const ghCount = githubCounts(gh, loc);
     const linearCount = (lin?.issues ?? []).length;
     const ch = changesState();
@@ -221,7 +192,7 @@ export default class Rail extends View {
     const { keyFor } = shortcuts();
     const closeKey = keyFor("tab-bar.panel-toggle") || keyFor("tab-bar.panel-close");
     const closeTip = closeKey ? `Close panel (${closeKey})` : "Close panel";
-    const button = ({ id, label, action, icon }) => {
+    const button = ({ id, label, action }) => {
       const on = panelOpen && panel === id;
       const badge = id === "inbox" ? count
         : id === "github" ? ghCount.total
@@ -241,8 +212,8 @@ export default class Rail extends View {
       return v_flex().id(`rail-${id}`).w(30).py(7).gap(3).flex_none().items_center().rounded(6)
         .bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted).hover(s => s.bg(t.hover))
         .tooltip(name).accessibility_label(name)
-        .on_click(() => run(`tab-bar.${id}`))
-        .child(svg(icon).size(16))
+        .on_click(() => togglePanel(id))
+        .child(svg(ICONS[id]).size(16))
         .when(counted, el => el.child(div().text_size(10.5).font_semibold().text_color(badgeColor).child(badgeText)));
     };
     const extraButton = ({ id, label, icon, command, args, badge }) => {
@@ -266,7 +237,7 @@ export default class Rail extends View {
         v_flex().id("rail-close-panel").w(30).h(28).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
           .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip(closeTip).accessibility_label(closeTip)
-          .on_click(() => run("tab-bar.panel-close"))
+          .on_click(() => closePanel())
           .child(svg("mods/workspace-chrome/x.svg").size(14))
       ));
   }

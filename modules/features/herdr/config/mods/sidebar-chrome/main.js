@@ -1,7 +1,8 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, run, props, window, updates, } from "herdr";
-import { shortcuts, narrow, toggleSidebar } from "./lib/workspace.js";
+import { shortcuts } from "./lib/shortcuts.js";
+import { narrow, toggleSidebar } from "./lib/layout-feed.js";
 
 export default class WorkspaceChrome extends View {
   button(id, label, tip, action) {

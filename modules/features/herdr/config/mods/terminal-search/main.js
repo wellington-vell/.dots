@@ -466,7 +466,7 @@ export default class TerminalSearch extends View {
     });
     setShared("terminal-search.jump", payload);
     this.dismiss();
-    run("status-bar.scroll-jump");
+    run("tab-bar.scroll-jump");
   }
 
   render(cx) {

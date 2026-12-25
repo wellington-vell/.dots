@@ -11,9 +11,10 @@ const ANIM_O = { duration: 150, easing: "ease-out" };
 
 import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
-import { GIT_READ, gitPull, location, publishChanges, refreshDue, resolveGitRepo, resolveGitRoot, watchRoot } from "./lib/workspace.js";
-
-const repoScans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
+import { GIT_READ, invalidateRepoStatus, publishChanges, resolveGitRepo, resolveGitRoot } from "./lib/git.js";
+import { location } from "./lib/workspace.js";
+import { refreshDue, watchRoot } from "./lib/folder-watch.js";
+import { GitOps } from "./git-ops.js";
 
 const key = () => { const { cwd, on } = location(); return JSON.stringify({ cwd, on }); };
 
@@ -165,7 +166,9 @@ function parseRefs(raw, mode, branch, upstream) {
   return refs;
 }
 
-export default class Changes extends View {
+// herdr-perf finds the class by this shape: `extends` one name.
+const Base = GitOps(View);
+export default class Changes extends Base {
   init(_props, cx) {
     this.staged = [];
     this.unstaged = [];
@@ -383,7 +386,7 @@ export default class Changes extends View {
           return;
         }
         this.isBare = false;
-        if (force) repoScans.delete(JSON.stringify([on, root]));
+        if (force) invalidateRepoStatus(root, on);
         const git = (args) => exec("git", [...GIT_READ, ...args], { cwd: root, on });
         watchRoot(this, root, context, cx);
 
@@ -644,99 +647,6 @@ export default class Changes extends View {
     });
   }
 
-  pull(cx, ...from) {
-    const { root: cwd, on, isBare: bare, branch } = this;
-    this.runGitAction([() => gitPull({ cwd, on, bare, branch, from })], cx);
-  }
-
-  // Each step is git's arguments, or a function that runs it and resolves to exec's result.
-  runGitAction(steps, cx) {
-    if (!this.root || this.busy || this.context?.key !== key()) return;
-    const root = this.root, on = this.on, context = this.context;
-    this.busy = true;
-    this.note = null;
-    cx.spawn(async (cx) => {
-      try {
-        for (const step of steps) {
-          const r = typeof step === "function" ? await step() : await exec("git", step, { cwd: root, on });
-          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-        }
-      } catch (e) {
-        if (this.current(context)) this.note = String(e);
-      } finally {
-        this.busy = false;
-        this.refresh(cx, true);
-        cx.notify();
-      }
-    });
-    cx.notify();
-  }
-
-  stageFile(path, cx) { this.runGitAction([["add", "--", path]], cx); }
-  stageAll(cx) { this.runGitAction([["add", "-A"]], cx); }
-  unstageFile(path, cx) {
-    const cmd = this.hasHead ? ["restore", "--staged", "--", path] : ["rm", "--cached", "--", path];
-    this.runGitAction([cmd], cx);
-  }
-  unstageAll(cx) {
-    const cmd = this.hasHead ? ["reset", "HEAD", "--"] : ["rm", "-r", "--cached", "."];
-    this.runGitAction([cmd], cx);
-  }
-  askDiscardFile(f, cx) {
-    if (!f || f.staged || this.busy) return;
-    this.pendingDiscard = { kind: "file", file: f };
-    cx.notify();
-  }
-  askDiscardAll(cx) {
-    if (!this.unstaged.length || this.busy) return;
-    this.pendingDiscard = { kind: "all" };
-    cx.notify();
-  }
-  askConfirm(req, cx) {
-    if (!this.root || this.busy) return;
-    this.pendingDiscard = req;
-    cx.notify();
-  }
-  cancelDiscard(cx) {
-    if (!this.pendingDiscard) return;
-    this.pendingDiscard = null;
-    cx.notify();
-  }
-  confirmDiscard(cx) {
-    const req = this.pendingDiscard;
-    this.pendingDiscard = null;
-    if (!req || !this.root || this.busy) { cx.notify(); return; }
-    if (req.cmds?.length) {
-      this.runGitAction(req.cmds, cx);
-      return;
-    }
-    if (req.kind === "file") {
-      const f = req.file;
-      if (!f || f.staged) { cx.notify(); return; }
-      const cmds = f.fresh
-        ? [["clean", "-fd", "--", f.path]]
-        : f.status === "A"
-          ? [["rm", "-f", "--", f.path]]
-          : [["restore", "--worktree", "--", f.path]];
-      this.runGitAction(cmds, cx);
-      return;
-    }
-    if (req.kind === "all") {
-      const cmds = [];
-      if (this.unstaged.some((f) => !f.fresh)) cmds.push(["restore", "--worktree", "--", "."]);
-      if (this.unstaged.some((f) => f.fresh)) cmds.push(["clean", "-fd"]);
-      if (cmds.length) this.runGitAction(cmds, cx);
-      else cx.notify();
-      return;
-    }
-    if (req.kind === "stash-drop" && req.stash?.ref) {
-      this.runGitAction([["stash", "drop", req.stash.ref]], cx);
-      return;
-    }
-    if (req.kind === "stash-clear") {
-      this.runGitAction([["stash", "clear"]], cx);
-    }
-  }
   openStashTab(s) {
     if (!this.root || !s?.fullHash) return;
     const label = s.msg ? s.msg.slice(0, 22) : s.ref;
@@ -754,125 +664,6 @@ export default class Changes extends View {
       on: this.on,
     });
   }
-  stashPush(includeUntracked, cx) {
-    if (this.staged.length + this.unstaged.length) this.stash(includeUntracked ? ["-u"] : [], [], cx);
-  }
-  stashStaged(cx) {
-    if (this.staged.length) this.stash(["--staged"], [], cx);
-  }
-  stashFile(f, cx) {
-    if (f?.path) this.stash(["-u"], ["--", f.path, ...(f.from && f.from !== f.path ? [f.from] : [])], cx);
-  }
-  stash(flags, paths, cx) {
-    if (!this.root || this.busy) return;
-    const msg = this.message.trim();
-    if (this.collapsed.stashes) {
-      this.collapsed.stashes = false;
-      this.closingSections.delete("stashes");
-      this.saveUi();
-    }
-    this.runGitAction([["stash", "push", ...flags, ...(msg ? ["-m", msg] : []), ...paths]], cx);
-  }
-  applyStash(ref, cx) { if (ref) this.runGitAction([["stash", "apply", ref]], cx); }
-  popStash(ref, cx) { if (ref) this.runGitAction([["stash", "pop", ref]], cx); }
-  askDropStash(s, cx) {
-    if (!s?.ref || this.busy) return;
-    this.pendingDiscard = { kind: "stash-drop", stash: s };
-    cx.notify();
-  }
-  askClearStashes(cx) {
-    if (!this.extra.stashes.length || this.busy) return;
-    this.pendingDiscard = { kind: "stash-clear", count: this.extra.stashes.length };
-    cx.notify();
-  }
-  checkoutBranch(name, cx) { this.runGitAction([["checkout", name]], cx); }
-  pushBranch(b, cx) {
-    if (!b?.name) return;
-    const cmd = b.current && this.upstream ? ["push"] : ["push", "-u", "origin", b.name];
-    this.runGitAction([cmd], cx);
-  }
-  mergeBranch(name, cx) { if (name) this.runGitAction([["merge", name]], cx); }
-  askRebaseBranch(name, cx) {
-    if (!name) return;
-    this.askConfirm({
-      title: `Rebase "${this.branch ?? "HEAD"}" onto "${name}"?`,
-      detail: `Replays commits from the current branch onto ${name}.`,
-      confirmLabel: "Rebase",
-      cmds: [["rebase", name]],
-    }, cx);
-  }
-  askDeleteBranch(name, force, cx) {
-    if (!name) return;
-    this.askConfirm({
-      title: `${force ? "Force delete" : "Delete"} branch "${name}"?`,
-      detail: force
-        ? "Deletes the branch even if it has unmerged commits."
-        : "Deletes the local branch (fails if it has unmerged commits).",
-      confirmLabel: force ? "Force Delete" : "Delete Branch",
-      cmds: [["branch", force ? "-D" : "-d", name]],
-    }, cx);
-  }
-  askRemoveRemote(r, cx) {
-    if (!r?.name) return;
-    this.askConfirm({
-      title: `Remove remote "${r.name}"?`,
-      detail: r.url || "Removes this remote configuration from the repository.",
-      confirmLabel: "Remove Remote",
-      cmds: [["remote", "remove", r.name]],
-    }, cx);
-  }
-  askRevertCommit(c, cx) {
-    if (!c?.fullHash) return;
-    this.askConfirm({
-      title: `Revert commit ${c.hash}?`,
-      detail: c.subject || c.fullHash,
-      confirmLabel: "Revert",
-      cmds: [["revert", "--no-edit", c.fullHash]],
-    }, cx);
-  }
-  askResetCommit(c, mode, cx) {
-    if (!c?.fullHash) return;
-    const hard = mode === "hard";
-    this.askConfirm({
-      title: `Reset (${mode}) to ${c.hash}?`,
-      detail: hard
-        ? `Moves HEAD to ${c.hash} and discards all working tree and staged changes.`
-        : `Moves HEAD to ${c.hash} and keeps changes staged.`,
-      confirmLabel: hard ? "Reset Hard" : "Reset Soft",
-      cmds: [["reset", `--${mode}`, c.fullHash]],
-    }, cx);
-  }
-
-  commit(cx) {
-    const message = this.message.trim();
-    if (!message || !this.root || this.busy || this.loading || this.context?.key !== key()) return;
-    const hasChanges = this.staged.length > 0 || this.unstaged.length > 0;
-    if (!hasChanges) return;
-    const root = this.root, on = this.on, context = this.context;
-    const cmds = this.staged.length > 0 ? [["commit", "-m", message]] : [["add", "-A"], ["commit", "-m", message]];
-    this.busy = true;
-    this.note = null;
-    cx.spawn(async (cx) => {
-      try {
-        for (const args of cmds) {
-          const r = await exec("git", args, { cwd: root, on });
-          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-        }
-        if (this.current(context)) {
-          this.message = "";
-          this.input.set_value("");
-        }
-      } catch (e) {
-        if (this.current(context)) this.note = `Commit failed: ${e}`;
-      } finally {
-        this.busy = false;
-        this.refresh(cx, true);
-        cx.notify();
-      }
-    });
-    cx.notify();
-  }
-
   renderFileRow(f, t, light) {
     const parts = f.path.split("/");
     const name = parts.pop();
@@ -1143,14 +934,14 @@ export default class Changes extends View {
             .child(this.graphMode === "auto" ? "Auto" : "All"))
           .child(actionBtn("graph-fetch", "↓", "Fetch from remote", (cx) => this.runGitAction([["fetch"]], cx)))
           .child(actionBtn("graph-pull", "⇣", "Pull (fast-forward only)", (cx) => this.pull(cx)))
-          .child(actionBtn("graph-push", "↑", "Push to remote", (cx) => this.runGitAction([["push"]], cx)))
+          .child(actionBtn("graph-push", "↑", "Push to remote", (cx) => this.push(cx)))
           .child(actionBtn("graph-refresh", "↻", "Refresh source control", (cx) => this.refresh(cx, true)))
       ));
 
     const graphHeaderMenu = [
       { label: "Fetch", icon: "mods/workspace-chrome/git-branch.svg", onClick: (cx) => this.runGitAction([["fetch"]], cx) },
       { label: "Pull (Fast-Forward)", icon: "mods/workspace-chrome/archive.svg", onClick: (cx) => this.pull(cx) },
-      { label: "Push", icon: "mods/workspace-chrome/check.svg", onClick: (cx) => this.runGitAction([["push"]], cx) },
+      { label: "Push", icon: "mods/workspace-chrome/check.svg", onClick: (cx) => this.push(cx) },
       { sep: true },
       { label: this.graphMode === "auto" ? "Show All Branches" : "Show Auto (HEAD & Upstream)", icon: "mods/workspace-chrome/layers.svg", local: true, onClick: (cx) => this.toggleGraphMode(cx) },
       { label: "Refresh", icon: "mods/changes-panel/refresh.svg", local: true, onClick: (cx) => this.refresh(cx, true) },
@@ -1425,7 +1216,7 @@ export default class Changes extends View {
             { label: "Fetch from Remote", icon: "mods/workspace-chrome/git-branch.svg", onClick: (cx) => this.runGitAction([["fetch", r.name]], cx) },
             { label: "Fetch & Prune", icon: "mods/workspace-chrome/layers.svg", onClick: (cx) => this.runGitAction([["fetch", "--prune", r.name]], cx) },
             { label: "Pull Current Branch", icon: "mods/workspace-chrome/archive.svg", disabled: !this.branch, onClick: (cx) => this.pull(cx, r.name, this.branch) },
-            { label: "Push Current Branch", icon: "mods/workspace-chrome/check.svg", disabled: !this.branch, onClick: (cx) => this.runGitAction([["push", r.name, this.branch]], cx) },
+            { label: "Push Current Branch", icon: "mods/workspace-chrome/check.svg", disabled: !this.branch, onClick: (cx) => this.push(cx, [r.name, this.branch]) },
             { sep: true },
             { label: "Copy Remote URL", icon: "assets/octicons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(r.url) },
             { label: "Copy Remote Name", icon: "assets/octicons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(r.name) },

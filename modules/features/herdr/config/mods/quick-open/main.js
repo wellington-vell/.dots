@@ -8,6 +8,8 @@ import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
 import { openGhTab, openGhInsightsTab, openLinearTab } from "./lib/issue-tabs.js";
 import { linearCacheSearch, linearEnabled } from "./lib/linear-cache.js";
+import { published } from "./lib/published.js";
+import { findGithubRepo } from "./lib/github-store.js";
 import { ghCacheQuery } from "./lib/gh-cache.js";
 import { location } from "./lib/workspace.js";
 
@@ -123,22 +125,6 @@ function renderMatchedText(text, indexSet, offset, baseColor, hiColor) {
         : div().flex_none().text_color(baseColor).child(p.text)
     )
   );
-}
-
-function repoEntryForRoot(root, spaceId) {
-  const gh = shared("hub.github");
-  const repos = gh?.repos ?? {};
-  if (root) {
-    let best = null;
-    for (const [rpath, entry] of Object.entries(repos)) {
-      if ((root === rpath || root.startsWith(`${rpath}/`)) && (!best || rpath.length > best.repo.length)) {
-        best = entry;
-      }
-    }
-    if (best) return best;
-  }
-  const mapped = spaceId ? gh?.spaceRepos?.[spaceId] : null;
-  return mapped && repos[mapped] ? repos[mapped] : null;
 }
 
 export default class QuickOpen extends View {
@@ -288,7 +274,7 @@ export default class QuickOpen extends View {
   scheduleGhSearch(cx) {
     const dseq = ++this.ghDebounceSeq;
     const raw = (this.rawQuery ?? "").trimStart().slice(1).trim();
-    const entry = repoEntryForRoot(this.root, this.space);
+    const entry = findGithubRepo(published("hub.github"), { cwd: this.root, space: this.space }).entry;
     if ((!entry?.name && !linearEnabled()) || checking()) {
       this.ghItems = [];
       this.ghLoading = false;
@@ -399,7 +385,7 @@ export default class QuickOpen extends View {
     const { line } = parseQuery(this.rawQuery);
 
     const ghMode = this.isGhMode();
-    const ghEntry = ghMode ? repoEntryForRoot(this.root) : null;
+    const ghEntry = ghMode ? findGithubRepo(published("hub.github"), { cwd: this.root }).entry : null;
     const shown = this.activeList();
 
     const ghRowIcon = (it) => {

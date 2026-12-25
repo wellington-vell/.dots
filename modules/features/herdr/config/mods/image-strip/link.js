@@ -1,5 +1,5 @@
 // Terminal link handler: Ctrl-clicking a local image path opens it in Herdr's full-screen Lightbox.
-import { openOverlay } from "herdr";
+import { openLightbox } from "./lib/rich/lightbox.js";
 import { IMG_EXT_RE, resolveLocalPath, cacheLocalImage } from "./cache.js";
 
 export async function handleLink(click) {
@@ -15,18 +15,6 @@ export async function handleLink(click) {
   const entry = await cacheLocalImage(abs);
   if (!entry) return "pass";
 
-  openOverlay({
-    mod: "image-strip",
-    kind: "dialog",
-    frame: "none",
-    width: 1,
-    height: 1,
-    props: {
-      role: "lightbox",
-      items: [entry],
-      gallery: [entry],
-      contextTitle: abs,
-    },
-  });
+  openLightbox({ items: [entry], contextTitle: abs });
   return "handled";
 }

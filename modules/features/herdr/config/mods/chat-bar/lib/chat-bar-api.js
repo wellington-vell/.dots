@@ -1,0 +1,1 @@
+../../../../lib/chat-bar-api.js

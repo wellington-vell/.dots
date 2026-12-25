@@ -24,3 +24,37 @@ export const linearCacheSearch = (q, limit = 15) => runCache(["search", "--json"
 // body) and `closes` the GitHub issues it closes: what the caller knows and the cache may not yet.
 export const linearCacheLinks = (repoName, number, { text = "", closes = [] } = {}) =>
   runCache(["links", "--repo", repoName, "--text", text.slice(0, 20_000), "--closes", closes.join(","), String(number)], 6_000);
+
+// Whether work on branch `branch` is work on `issue`: Linear's own name for it, or one that carries the
+// identifier as "sep-57-…". Upper and lower case are the same.
+export function branchHasIssue(branch, issue) {
+  const b = String(branch || "").toLowerCase(), id = String(issue?.identifier || "").toLowerCase();
+  return Boolean(b && id) && (b === String(issue.branchName || "").toLowerCase() || b.includes(id));
+}
+
+// Where an issue is being worked on: the first pane on its branch, as { space, tab, branch }, or null.
+export function linkOf(issue, allPanes, allSpaces) {
+  const pane = allPanes.find((p) => branchHasIssue(p.branch, issue));
+  const space = pane && allSpaces.find((s) => s.tabs.some((t) => t.id === pane.tab));
+  return space ? { space, tab: space.tabs.find((t) => t.id === pane.tab), branch: pane.branch } : null;
+}
+
+// The other way round: the identifier of the issue these branches work on, or null. One named by
+// Linear wins over one that merely carries an identifier. `issues` is indexed once, as it is shared.
+const issueIndexes = new WeakMap();
+export function issueOfBranches(branches, issues) {
+  const names = branches.filter(Boolean).map((b) => b.toLowerCase());
+  if (!issues?.length || !names.length) return null;
+  let index = issueIndexes.get(issues);
+  if (!index) {
+    const known = issues.filter((i) => i?.identifier);
+    index = { byBranch: new Map(), ids: known.map((i) => [i.identifier.toLowerCase(), i.identifier]) };
+    for (const i of known) {
+      const own = (i.branchName ?? "").toLowerCase();
+      if (own && !index.byBranch.has(own)) index.byBranch.set(own, i.identifier);
+    }
+    issueIndexes.set(issues, index);
+  }
+  for (const b of names) if (index.byBranch.has(b)) return index.byBranch.get(b);
+  return index.ids.find(([id]) => names.some((b) => b.includes(id)))?.[1] ?? null;
+}

@@ -11,7 +11,6 @@ import {
   focused,
   home,
   nextCommand,
-  openOverlay,
   props,
   settings,
   shared,
@@ -20,7 +19,7 @@ import {
   watchFolder,
   window as herdrWindow,
 } from "herdr";
-import Lightbox from "./lib/rich/lightbox.js";
+import { openLightbox } from "./lib/rich/lightbox.js";
 
 const MAX_VISIBLE = 4;
 const CARD_GAP = 8;
@@ -70,13 +69,7 @@ function dismissedMap() {
 export default class ImageStrip extends View {
   init(initialProps, cx) {
     this.p = initialProps ?? props() ?? {};
-    if (this.p?.role === "lightbox") {
-      this.lightbox = new Lightbox();
-      this.lightbox.init(this.p, cx);
-      return;
-    }
 
-    this.lightbox = null;
     this.dataDir = `${appHome()}/data/image-strip`;
     this.eventsPath = `${this.dataDir}/events.json`;
     this.terminals = {};
@@ -117,7 +110,7 @@ export default class ImageStrip extends View {
           const rec = this.activeRecord();
           if (rec?.items?.length) {
             const latest = rec.items[rec.items.length - 1];
-            this.openLightbox([latest], rec.items);
+            this.showLightbox([latest], rec.items);
           }
         }
       }
@@ -203,26 +196,14 @@ export default class ImageStrip extends View {
     cx.notify();
   }
 
-  openLightbox(chosenItems, allItems) {
+  showLightbox(chosenItems, allItems) {
     const chosen = (chosenItems ?? []).filter((x) => x?.relPath).slice(0, 2).map(toLightboxEntry);
     if (!chosen.length) return;
     const gallery = (allItems ?? []).filter((x) => x?.relPath).map(toLightboxEntry);
     const title = chosen.length === 1
       ? shortPath(chosen[0].url)
       : `${chosen[0].label} vs ${chosen[1].label}`;
-    openOverlay({
-      mod: "image-strip",
-      kind: "dialog",
-      frame: "none",
-      width: 1,
-      height: 1,
-      props: {
-        role: "lightbox",
-        items: chosen,
-        gallery: gallery.length ? gallery : chosen,
-        contextTitle: title,
-      },
-    });
+    openLightbox({ items: chosen, gallery: gallery.length ? gallery : chosen, contextTitle: title });
   }
 
   handleThumbClick(item, allItems, alt, cx) {
@@ -240,23 +221,21 @@ export default class ImageStrip extends View {
       const first = this.comparePick;
       this.comparePick = null;
       cx.notify();
-      this.openLightbox([first, item], allItems);
+      this.showLightbox([first, item], allItems);
       return;
     }
     if (this.comparePick && this.comparePick.path !== item.path) {
       const first = this.comparePick;
       this.comparePick = null;
       cx.notify();
-      this.openLightbox([first, item], allItems);
+      this.showLightbox([first, item], allItems);
       return;
     }
     this.comparePick = null;
-    this.openLightbox([item], allItems);
+    this.showLightbox([item], allItems);
   }
 
   render(cx) {
-    if (this.lightbox) return this.lightbox.render(cx);
-
     // Keep zero chrome when window is hidden or no active image reads exist for the focused terminal.
     if (herdrWindow()?.visible === false) return div();
     const rec = this.activeRecord();
@@ -531,7 +510,7 @@ export default class ImageStrip extends View {
                 .on_click((_e, cx2) => {
                   this.comparePick = null;
                   cx2.notify();
-                  this.openLightbox(all.slice(-2), all);
+                  this.showLightbox(all.slice(-2), all);
                 })
                 .child("Compare"),
             ),

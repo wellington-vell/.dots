@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import * as herdr from "herdr";
 import { flush, mount } from "./support/mount.js";
 import { click, texts } from "./support/fake-gpui.js";
-import { ghCacheTouch } from "../lib/gh-cache.js";
+import { publishMutation } from "../lib/github-store.js";
 
 const ok = (value) => ({ code: 0, stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "" });
 const tool = (args) => args[0]?.split("/").at(-1);
@@ -18,7 +18,7 @@ const githubView = async (answer = ok("{}")) => {
   herdr.state.exec = async () => answer;
   return m;
 };
-const edited = () => (herdr.state.shared["hub.github.edited"] ?? []).map((e) => [e.repoName, e.repo, e.numbers]);
+const edited = () => (herdr.state.shared["hub.github.mutations"] ?? []).map((e) => [e.repoName, e.repo, e.numbers]);
 const box = { getBody: () => "- [ ] a", getParsed: () => null, setBody() {}, endpoint: "repos/o/r/issues/comments/1" };
 
 for (const [name, edit, numbers, answer] of [
@@ -58,8 +58,8 @@ test("write-through: status-bar refreshes edited items and redraws the repositor
   const m = await statusBar({ "gh-cache.py upsert": () => ok({ ok: true }), "gh-cache.py snapshot": () => snapshot("edited") });
   const [[repo, entry]] = Object.entries(herdr.state.shared["hub.github"].repos);
   const before = herdr.state.shared["hub.github"];
-  ghCacheTouch(entry.name, [3], repo);
-  ghCacheTouch(entry.name, [4, 3], repo);
+  publishMutation({ repoName: entry.name, repo, number: 3 });
+  publishMutation({ repoName: entry.name, repo, numbers: [4, 3] });
   m.render();
   await flush();
   assert.deepEqual(runs("gh-cache").filter((r) => r.startsWith("upsert")), [`upsert --repo ${entry.name} 3 4`], "together");
@@ -78,7 +78,7 @@ test("write-through: an edit made during another one's refresh waits for it", as
   let release;
   const held = new Promise((r) => { release = r; });
   const m = await statusBar({ "gh-cache.py upsert": async () => { await held; return ok({ ok: true }); }, "gh-cache.py snapshot": () => snapshot("x") });
-  for (const n of [3, 4]) { ghCacheTouch("o/r", [n]); m.render(); await flush(); }
+  for (const n of [3, 4]) { publishMutation({ repoName: "o/r", number: n }); m.render(); await flush(); }
   assert.equal(runs("gh-cache").length, 1);
   release();
   await flush();
@@ -109,19 +109,19 @@ test("linear: the cached issues are shown until Linear answers, and kept when it
   answers["linear-cache.py sync"] = () => { seen.push(herdr.state.shared["hub.linear"]); return { code: 1, stdout: JSON.stringify({ ok: false, error: "offline" }), stderr: "" }; };
   const m = await statusBar(answers);
   herdr.state.shared["hub.linear"] = {};
-  m.view.linear(m.cx);
+  m.view.linear.refresh(m.cx);
   await flush();
   assert.deepEqual([seen[0].issues[0].identifier, seen[0].running], ["COR-9", true]);
   const kept = herdr.state.shared["hub.linear"];
   assert.deepEqual([kept.issues.length, kept.at, kept.running, kept.error], [1, 5, false, "offline"]);
 
   answers["linear-cache.py sync"] = () => ok({ ok: true, teams: ["Core"], issues: [], syncedAt: 9 });
-  m.view.linear(m.cx);
+  m.view.linear.refresh(m.cx);
   await flush();
   assert.deepEqual([herdr.state.shared["hub.linear"].issues, herdr.state.shared["hub.linear"].at, herdr.state.shared["hub.linear"].error], [[], 9, null]);
 
   answers["linear-cache.py sync"] = () => ({ code: 1, stdout: JSON.stringify({ ok: false, error: "x", notConnected: true }), stderr: "" });
-  m.view.linear(m.cx);
+  m.view.linear.refresh(m.cx);
   await flush();
   assert.equal(herdr.state.shared["hub.linear"].notConnected, true);
 });

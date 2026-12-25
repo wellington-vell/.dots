@@ -3,8 +3,10 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home, settings, shared, setShared } from "herdr";
-import { layoutNow, shortcuts } from "./lib/workspace.js";
+import { panes, props, run, theme, home, settings } from "herdr";
+import { endPaneDrag, paneDrag, startPaneDrag } from "./lib/pane-drag.js";
+import { layoutNow } from "./lib/layout-feed.js";
+import { shortcuts } from "./lib/shortcuts.js";
 
 const DRAG_PX = 6;
 
@@ -27,10 +29,7 @@ export default class Pane extends View {
   }
 
   close() {
-    const cur = shared("hub.pane.drag");
-    if (cur?.pane && cur.pane === props()?.pane) {
-      setShared("hub.pane.drag", null);
-    }
+    if (props()?.pane) endPaneDrag({ pane: props().pane });
   }
 
   me() {
@@ -43,14 +42,7 @@ export default class Pane extends View {
     this.drag = null;
     if (prev.active) {
       this.lastDragEndAt = Date.now();
-      const startedAt = prev.startedAt;
-      const paneId = prev.pane;
-      const clearShared = () => {
-        const cur = shared("hub.pane.drag");
-        if (cur?.pane === paneId && cur.startedAt === startedAt) {
-          setShared("hub.pane.drag", null);
-        }
-      };
+      const clearShared = () => endPaneDrag(prev);
       if (deferShared && cx) cx.timer.after(45, clearShared);
       else clearShared();
     }
@@ -85,7 +77,7 @@ export default class Pane extends View {
     const pane = p.pane;
     const tabPanes = allPanes.filter((x) => x.tab === p.tab);
     const canDetach = Boolean(p.terminal) && tabPanes.length > 1;
-    const activeSharedDrag = shared("hub.pane.drag");
+    const activeSharedDrag = paneDrag();
     const isDragging = Boolean(this.drag?.active && this.drag.pane === pane);
     const isSwapTarget = Boolean(
       activeSharedDrag?.pane
@@ -121,7 +113,7 @@ export default class Pane extends View {
         if (dist < DRAG_PX * zoom) return;
         this.drag.active = true;
         this.drag.startedAt = Date.now();
-        setShared("hub.pane.drag", {
+        startPaneDrag({
           pane: this.drag.pane,
           terminal: this.drag.terminal,
           tab: this.drag.tab,
@@ -138,9 +130,9 @@ export default class Pane extends View {
           this.clearDrag(cx, true);
           return;
         }
-        const incoming = shared("hub.pane.drag");
+        const incoming = paneDrag();
         if (incoming?.pane && incoming.pane !== pane && incoming.tab === p.tab && this.hovered) {
-          setShared("hub.pane.drag", null);
+          endPaneDrag();
           run("pane.swap", { pane: incoming.pane, target: pane });
           cx.notify();
         }
