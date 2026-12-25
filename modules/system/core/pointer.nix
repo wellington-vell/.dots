@@ -9,7 +9,6 @@
       cursorPackage = pkgs.bibata-cursors;
       theme = "Bibata-Modern-Classic";
       size = 20;
-      gsettings = lib.getExe' pkgs.glib "gsettings";
 
       defaultIndexTheme = pkgs.writeText "cursor-default-index.theme" ''
         [Icon Theme]
@@ -56,12 +55,13 @@
           esac
 
           if [ -S "$runtime/bus" ]; then
-            ${pkgs.util-linux}/bin/runuser -u "#$uid" -- \
-              env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
-              ${gsettings} set org.gnome.desktop.interface cursor-theme "$theme" >/dev/null || true
-            ${pkgs.util-linux}/bin/runuser -u "#$uid" -- \
-              env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
-              ${gsettings} set org.gnome.desktop.interface cursor-size "$size" >/dev/null || true
+            user=$(id -nu "$uid") || continue
+            # dconf, not gsettings: that one needs schemas, which aren't installed.
+            for setting in "cursor-theme '$theme'" "cursor-size $size"; do
+              ${pkgs.util-linux}/bin/runuser -u "$user" -- \
+                env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+                ${lib.getExe pkgs.dconf} write "/org/gnome/desktop/interface/''${setting%% *}" "''${setting#* }" || true
+            done
           fi
         done
       '';
