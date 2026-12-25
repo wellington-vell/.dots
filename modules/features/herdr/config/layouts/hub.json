@@ -163,6 +163,24 @@
               ]
             },
             {
+              "id": "popup-floating",
+              "type": "row",
+              "size": {
+                "px": 0
+              },
+              "floating": [
+                {
+                  "id": "popup-image-strip",
+                  "content": {
+                    "mod": "image-strip"
+                  },
+                  "edge": "right",
+                  "align": "center"
+                }
+              ],
+              "children": []
+            },
+            {
               "id": "status",
               "type": "block",
               "size": {

@@ -2,6 +2,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, agents, focused, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
 import { published } from "./lib/published.js";
+import { peek } from "./lib/peek.js";
 import { endPaneDrag, paneDrag } from "./lib/pane-drag.js";
 import { runSmoothTerminalJump } from "./lib/terminal-jump.js";
 import { issueOfBranches } from "./lib/linear-cache.js";
@@ -989,10 +990,10 @@ export default class Tabs extends View {
           if (isRecord) {
             if (node.parentTabId) run("tab.select", { id: node.parentTabId });
             else if (agentStatuses.has(node.parentAddr)) run("pane.focus", { terminal: node.parentAddr });
-            else run("terminal.peek", { terminal: node.parentAddr });
+            else peek(node.parentAddr);
             return;
           }
-          run("terminal.peek", { terminal: node.address });
+          peek(node.address);
         })
         .when(Boolean(node.icon), (el) => el.child(node.tint ? svg(node.icon).size(iconSize).flex_none().text_color(t.muted) : image(node.icon).size(iconSize).flex_none()))
         .when(Boolean(statusEl), (el) => el.child(statusEl));

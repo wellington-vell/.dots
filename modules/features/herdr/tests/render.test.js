@@ -2,7 +2,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync } from "node:fs";
-import { mount } from "./support/mount.js";
+import { mount, hubLayout } from "./support/mount.js";
+import { peek } from "../lib/peek.js";
+import { findNode } from "../lib/layout-feed.js";
 import { workspace } from "./support/fixture.js";
 import { texts, byId, click, walk, called } from "./support/fake-gpui.js";
 import { calls, log, resetCalls, state } from "./support/fake-herdr.js";
@@ -205,4 +207,41 @@ test("space-list: the header folds every agent's list, and opens them again", as
   assert.deepEqual(shown(), [false, false]);
   click(render(), "agents-fold-all", cx);
   assert.deepEqual(shown(), [true, true]);
+});
+
+test("image-strip: a popup terminal's images are in the popup, not under it", async () => {
+  const over = { ...workspace({ spaceCount: 1, agentCount: 1 }), focused: { space: "sp0", tab: "tb0", pane: null, terminal: "t9", shown: null } };
+  const items = [{ path: "/a/face.png", name: "face.png", relPath: "data/image-strip/thumbs/a.png", width: 10, height: 10 }];
+  const strip = async (props) => {
+    const m = await mount("image-strip", { over, props });
+    m.view.terminals = { t1: { turnKey: "a", updatedAt: 1, items }, t9: { turnKey: "b", updatedAt: 1, items } };
+    return m;
+  };
+  const tab = await strip({ float: "image-strip" });
+  assert.equal(byId(tab.render(), "image-strip-root"), undefined, "the tab's strip would be covered");
+  state.focused = { ...state.focused, pane: "p0", terminal: "t1" };
+  assert.ok(byId(tab.render(), "image-strip-root"), "back on the pane");
+  const popup = await strip({ float: "popup-image-strip" });
+  assert.equal(byId(popup.render(), "image-strip-root"), undefined, "no popup yet");
+  peek("t9");
+  assert.ok(byId(popup.render(), "image-strip-root"));
+  // A press on the strip takes the keyboard off the popup's terminal: the click must still land.
+  state.focused = { ...state.focused, pane: "p0", terminal: "t1" };
+  click(popup.render(), "image-strip-card-0", popup.cx);
+  assert.equal(log.overlays.at(-1).mod, "image-lightbox");
+});
+
+test("space-list: a sub-agent without a pane opens in a popup that has its own image strip", async () => {
+  const over = workspace({ spaceCount: 1, agentCount: 1, finished: 0 });
+  over.terminals.push({ ...over.terminals[0], address: "t9", parent: "t1", status: "working" });
+  const { render, cx } = await mount("space-list", { over });
+  click(render(), "sub-t9", cx);
+  const { kind, layout } = log.overlays.at(-1);
+  assert.equal(kind, "dialog");
+  assert.deepEqual(layout.children[0].content, { mod: "peek", props: { terminal: "t9" } });
+  assert.deepEqual(layout.children[1].children[0].content, { terminal: "t9" });
+  // Herdr starts only the floating blocks a shown row declares; one without height, so it isn't drawn on the tab too.
+  const strip = layout.children[1].floating[0].id;
+  const row = findNode(hubLayout, "popup-floating");
+  assert.ok(!row.hidden && row.size.px === 0 && row.floating.some((f) => f.id === strip));
 });

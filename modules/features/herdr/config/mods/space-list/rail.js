@@ -4,6 +4,7 @@ import { svg, div } from "gpui-kit";
 import { v_flex, h_flex, HoverCard } from "gpui-base";
 import { machines, window, run } from "herdr";
 import { published } from "./lib/published.js";
+import { peek } from "./lib/peek.js";
 import { toggleSidebar } from "./lib/layout-feed.js";
 import { shortcuts } from "./lib/shortcuts.js";
 import { wheelStep } from "./lib/wheel-step.js";
@@ -305,7 +306,7 @@ export const Rail = (Base) => class extends Base {
       else {
         const target = entry.kind === "record" ? entry.parent : entry.address;
         if (ctx.listed.has(target)) run("pane.focus", { terminal: target });
-        else run("terminal.peek", { terminal: target });
+        else peek(target);
       }
     };
 
@@ -549,7 +550,7 @@ export const Rail = (Base) => class extends Base {
               const target = isRecord ? k.parent : k.address;
               this.stackFront.set(w.id, { address: target, at: Date.now(), preview: false, baseFocused: target });
               if (ctx.listed.has(target)) run("pane.focus", { terminal: target });
-              else run("terminal.peek", { terminal: target });
+              else peek(target);
               cx.notify();
             })
             .children(s.lines.map((l) => div().self_start().mt(-4).w(9).h(16).mr(4).flex_none()

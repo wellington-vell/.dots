@@ -7,6 +7,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, machines, panes, agents, focused, props, run, openOverlay, hc, theme, shared, setShared, setAgentOrder, window, nextCommand, checking } from "herdr";
 import { published } from "./lib/published.js";
+import { peek } from "./lib/peek.js";
 import { bareHubRoot } from "./lib/git.js";
 import { cleanAgentTitle, liveRecords, relatedTerminals } from "./lib/terminals-feed.js";
 import { narrow } from "./lib/layout-feed.js";
@@ -890,7 +891,7 @@ export default class Spaces extends Base {
       .hover((el) => el.bg(t.hover))
       .on_click(() => {
         const target = isRecord ? k.parent : k.address;
-        return listed.has(target) ? run("pane.focus", { terminal: target }) : run("terminal.peek", { terminal: target });
+        return listed.has(target) ? run("pane.focus", { terminal: target }) : peek(target);
       })
       .children(s.lines.map((l) => div().self_start().mt(-4).w(9).h(16).mr(4).flex_none()
         .when(Boolean(l), (el) => el.border_l(1.5).border_color(t.input))

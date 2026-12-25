@@ -1,5 +1,6 @@
 // Floating thumbnail strip for images read by Antigravity CLI (agy) via PostToolUse hook.
 // Zero idle chrome: renders nothing (0x0) when the focused terminal has no active images.
+// A popup terminal covers the tab's strip, so lib/peek.js puts a second copy (POPUP_STRIP) inside the popup.
 // Click a thumbnail for full-screen zoom/pan Lightbox, Alt+Click (or Compare) for side-by-side diff.
 
 import * as fs from "fs/promises";
@@ -20,6 +21,7 @@ import {
   window as herdrWindow,
 } from "herdr";
 import { openLightbox } from "./lib/rich/lightbox.js";
+import { POPUP_STRIP, popupTerminal } from "./lib/peek.js";
 
 const MAX_VISIBLE = 4;
 const CARD_GAP = 8;
@@ -69,6 +71,7 @@ function dismissedMap() {
 export default class ImageStrip extends View {
   init(initialProps, cx) {
     this.p = initialProps ?? props() ?? {};
+    this.inPopup = this.p.float === POPUP_STRIP;
 
     this.dataDir = `${appHome()}/data/image-strip`;
     this.eventsPath = `${this.dataDir}/events.json`;
@@ -104,6 +107,7 @@ export default class ImageStrip extends View {
       for (;;) {
         const cmd = String(await nextCommand());
         if (this._closed) break;
+        if (this.inPopup === Boolean(focused()?.pane)) continue; // for the other copy
         if (cmd === "dismiss" || cmd === "clear") {
           this.dismissFocused(cx);
         } else if (cmd === "open") {
@@ -175,8 +179,13 @@ export default class ImageStrip extends View {
   }
 
   activeRecord() {
-    const f = focused();
-    const termId = f?.terminal;
+    let termId;
+    if (this.inPopup) termId = popupTerminal();
+    else {
+      // No pane has the keyboard while a popup terminal does.
+      const f = focused();
+      termId = f?.pane ? f.terminal : null;
+    }
     if (!termId) return null;
     const rec = this.terminals?.[termId];
     if (!rec || !Array.isArray(rec.items) || !rec.items.length) return null;
