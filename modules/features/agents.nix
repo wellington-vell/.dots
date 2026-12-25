@@ -91,6 +91,28 @@
           };
         };
       };
+      # The stock wrapper exports unstable's alsa-lib in LD_LIBRARY_PATH, which every
+      # command Claude runs inherits: programs on an older glibc (ffmpeg, dev shells)
+      # then fail with "GLIBC_x.y not found". Only the embedded voice module needs it,
+      # so put it in the binary instead. It must be DT_RPATH, not DT_RUNPATH, for the
+      # libraries that the binary loads to inherit it.
+      claudeCodeIsolated = claudeCode.overrideAttrs (old: {
+        runtimeDependencies = [ unstable.alsa-lib ];
+        patchelfFlags = [ "--force-rpath" ];
+        postInstall = (old.postInstall or "") + ''
+          sed -i '/LD_LIBRARY_PATH/d' "$out/bin/claude"
+        '';
+        postInstallCheck = (old.postInstallCheck or "") + ''
+          if grep -q LD_LIBRARY_PATH "$out/bin/claude"; then
+            echo "claude's wrapper still exports LD_LIBRARY_PATH" >&2
+            exit 1
+          fi
+          readelf -d "$out/bin/.claude-wrapped" | grep -q '(RPATH).*alsa-lib' || {
+            echo "claude's binary has no RPATH to alsa-lib" >&2
+            exit 1
+          }
+        '';
+      });
       # nixos-unstable trails upstream; pin the current Antigravity CLI on top of
       # the packaged release (one `antigravity` binary, installed as `agy`).
       # Bump from
@@ -113,7 +135,7 @@
       environment.systemPackages = [
         unstable.opencode
         grokBuild
-        claudeCode
+        claudeCodeIsolated
         antigravityCli
       ];
 
