@@ -1,13 +1,18 @@
 // Every mod starts and draws, on a busy workspace and on an almost empty one.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import fs, { existsSync, readdirSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { mount, hubLayout } from "./support/mount.js";
 import { peek } from "../lib/peek.js";
 import { findNode } from "../lib/layout-feed.js";
 import { mediaKey } from "../lib/rich/media.js";
 import { fromCache } from "../config/mods/github-view/normalize.js";
+import { scanProjectIcons } from "../config/mods/space-list/icons.js";
 import { workspace } from "./support/fixture.js";
 import { texts, byId, click, walk, called } from "./support/fake-gpui.js";
 import { calls, log, resetCalls, state } from "./support/fake-herdr.js";
@@ -401,4 +406,42 @@ test("github-view: keeps asking whether a pull request can be merged until GitHu
   view.close();
   await wait(5);
   assert.equal(asked, 0, "nor asks for a closed page");
+});
+
+test("search-panel: draws its results, and a click on a row folds a file or opens a match", async () => {
+  const m = await mount("search-panel"), v = m.view;
+  m.render();
+  Object.assign(v, {
+    query: "needle", root: "/p", on: null, totalMatches: 2,
+    files: [{ path: "src/a.js", name: "a.js", dir: "src", matches: [{ line: 3, text: "a needle", ranges: [[2, 8]] }, { line: 9, text: "needle", ranges: [[0, 6]] }] }],
+  });
+  const list = () => [...walk(m.render())].find((n) => n.tag === "list" && n.args[0] === "search-results");
+  const press = (key) => called(list(), "on_item_click")[0][0](key, m.cx);
+  assert.deepEqual(texts({ $: list() }), ["a.js", "src", "2", "3", "a ", "needle", "9", "needle"]);
+  press("sf-src/a.js");
+  assert.deepEqual(texts({ $: list() }), ["a.js", "src", "2"], "folded");
+  press("sf-src/a.js");
+  press("sm-src/a.js-9-1");
+  const { mod, props } = log.overlays.at(-1);
+  assert.deepEqual([mod, props.root, props.path, props.line, props.query], ["file-view", "/p", "src/a.js", 9, "needle"]);
+});
+
+test("space-list: a bare hub's icons are looked for in its branch's worktree", async () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-icons-")), hub = join(root, "hub"), run = promisify(execFile);
+  const git = (...args) => run("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args]);
+  try {
+    await git("init", "-q", "-b", "main", join(root, "src"));
+    mkdirSync(join(root, "src/apps/web/public"), { recursive: true });
+    fs.writeFileSync(join(root, "src/apps/web/public/favicon.svg"), "<svg/>");
+    await git("-C", join(root, "src"), "add", ".");
+    await git("-C", join(root, "src"), "commit", "-qm", "x");
+    await git("clone", "-q", "--bare", join(root, "src"), join(hub, ".git"));
+    await git("-C", hub, "worktree", "add", "-q", join(hub, "main"), "main");
+    await mount("space-list", { over: { exec: (cmd, args, { cwd } = {}) => run(cmd, args, { cwd }).then((r) => ({ code: 0, ...r }), (e) => ({ code: e.code, stdout: e.stdout, stderr: e.stderr })) } });
+    for (const folder of [hub, join(hub, "main"), join(root, "src")]) {
+      assert.deepEqual((await scanProjectIcons(folder)).list.map((c) => c.rel), ["apps/web/public/favicon.svg"], folder);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

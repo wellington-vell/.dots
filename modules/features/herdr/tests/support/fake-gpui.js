@@ -1,6 +1,10 @@
 // Stands in for `gpui-kit` and `gpui-base`: elements remember what was called on them,
 // so a test can look for text or ids and click things.
 
+// Inside a lazy list's renderer, where Herdr refuses handlers: the list has on_item_click for them.
+let inRows = false;
+const drawRows = (draw) => { inRows = true; try { return draw(); } finally { inRows = false; } };
+
 const SKIP = new Set(["then", "toJSON", "constructor", "inspect", "nodeType"]);
 
 function element(tag, ...args) {
@@ -12,6 +16,7 @@ function element(tag, ...args) {
       if (name === "when") return (cond, fn) => { if (cond) fn(el); return el; };
       if (name === "child") return (c) => { add(node, c); return el; };
       if (name === "children") return (cs) => { for (const c of cs) add(node, c); return el; };
+      if (inRows && name.startsWith("on_")) throw new Error(`${name} inside a list's renderer`);
       return (...a) => { node.calls.push([name, a]); if (name === "hover") a[0](element("style")); return el; };
     },
   });
@@ -36,12 +41,12 @@ export const v_virtual_list = (id, count, size, key, draw) => {
     throw new Error(`v_virtual_list(${id}): item_sizes length ${size.length} !== item_count ${count}`);
   }
   for (let i = 0; i < Math.min(count, 30); i++) key(i);
-  return element("list", id, size).children(draw({ start: 0, end: Math.min(count, 30) }));
+  return element("list", id, size).children(drawRows(() => draw({ start: 0, end: Math.min(count, 30) })));
 };
 export const list = (id, count, key, draw) => {
   const out = [];
   const n = Math.min(count, 30);
-  for (let i = 0; i < n; i++) { key(i); out.push(draw(i)); }
+  for (let i = 0; i < n; i++) { key(i); out.push(drawRows(() => draw(i))); }
   return element("list", id).children(out);
 };
 

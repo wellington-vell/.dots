@@ -359,13 +359,13 @@ export default class Search extends View {
       }
     }
 
+    // Drawn during layout, where Herdr refuses handlers: the list's on_item_click opens and folds.
     const renderEntry = (entry) => {
       if (entry.kind === "file") {
         const { file, isClosed } = entry;
         const iconPath = fileIcon(file.name, light, file.path);
         return div().w_full().h(27).pb(1).px(6).child(
           h_flex()
-            .id(entry.key)
             .w_full()
             .h(26)
             .px(8)
@@ -375,7 +375,6 @@ export default class Search extends View {
             .cursor_pointer()
             .hover((s) => s.bg(t.hover))
             .tooltip(file.path)
-            .on_click((_e, cx) => this.toggleFile(file.path, cx))
             .child(svg(`mods/files/chevron-${isClosed ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
             .child(image(iconPath).size(15).flex_none())
             .child(div().flex_none().text_size(12.5).font_medium().text_color(t.foreground).child(file.name))
@@ -387,7 +386,6 @@ export default class Search extends View {
       const { file, m } = entry;
       return div().w_full().h(25).pb(1).px(6).child(
         h_flex()
-          .id(entry.key)
           .w_full()
           .h(24)
           .pl(28)
@@ -397,7 +395,6 @@ export default class Search extends View {
           .rounded(5)
           .cursor_pointer()
           .hover((s) => s.bg(t.hover))
-          .on_click(() => openMatchInViewer(this.root, this.on, file.path, m.line, this.useRegex ? "" : this.query))
           .child(div().w(34).flex_none().text_right().text_size(11).text_color(t.dim).child(String(m.line)))
           .child(renderHighlightedSnippet(m.text, m.ranges, t)),
       );
@@ -470,7 +467,12 @@ export default class Search extends View {
                   return out;
                 })
                   .track_scroll(this.scroll)
-                  .size_full(),
+                  .size_full()
+                  .on_item_click((key, cx) => {
+                    const entry = entries.find((e) => e.key === key);
+                    if (entry?.kind === "file") this.toggleFile(entry.file.path, cx);
+                    else if (entry) openMatchInViewer(this.root, this.on, entry.file.path, entry.m.line, this.useRegex ? "" : this.query);
+                  }),
               )
               .child(Scrollbar.vertical("search-results").viewport_from_layout().absolute().inset_0())
           : v_flex().id("search-results").flex_1().min_h(0).p(6)

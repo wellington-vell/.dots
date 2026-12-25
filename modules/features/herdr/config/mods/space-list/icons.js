@@ -3,6 +3,7 @@
 import { image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { exec, appHome, readTextFile, shared, setShared } from "herdr";
+import { hubWorktree } from "./lib/git.js";
 
 export const MARK = {
   ansi6: "#22a99a",
@@ -140,12 +141,8 @@ function scoreCandidate(relPath) {
 const SCAN_SCRIPT = `
 root=$(git rev-parse --show-toplevel 2>/dev/null)
 if [ -z "$root" ]; then
-  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
-  case "$common" in
-    */.git) root=\${common%/.git} ;;
-    */.bare) root=\${common%/.bare} ;;
-    *) root=\${common:-$(pwd)} ;;
-  esac
+  git rev-parse --git-common-dir >/dev/null 2>&1 && { echo BARE; exit; }
+  root=$(pwd)
 fi
 printf 'ROOT\t%s\n' "$root"
 for d in "" public static assets src src/assets app web web/public docs docs/public resources icons images img media client/public frontend/public apps/*/public apps/*/src/assets; do
@@ -165,7 +162,13 @@ done
 
 export async function scanProjectIcons(folder, machine = null) {
   if (!folder) return { root: null, list: [] };
-  const r = await exec("sh", ["-c", SCAN_SCRIPT], { cwd: folder, on: machine, timeout: 10_000 }).catch(() => null);
+  const scan = (cwd) => exec("sh", ["-c", SCAN_SCRIPT], { cwd, on: machine, timeout: 10_000 }).catch(() => null);
+  let r = await scan(folder);
+  // A bare hub has no files of its own: a worktree has the project's.
+  if (r?.stdout === "BARE\n") {
+    const tree = await hubWorktree(folder, machine, { any: true });
+    r = tree ? await scan(tree) : null;
+  }
   if (!r || r.code !== 0) return { root: folder, list: [] };
   let root = folder;
   const found = [];
