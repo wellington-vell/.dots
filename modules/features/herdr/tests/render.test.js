@@ -234,6 +234,30 @@ test("image-strip: a popup terminal's images are in the popup, not under it", as
   assert.equal(log.overlays.at(-1).mod, "image-lightbox");
 });
 
+test("image-strip: collapses into a stack that fans out, and closes into a button that reopens it", async () => {
+  const over = { ...workspace({ spaceCount: 1, agentCount: 1 }), focused: { space: "sp0", tab: "tb0", pane: "p0", terminal: "t1", shown: null } };
+  const m = await mount("image-strip", { over, props: { float: "image-strip" } });
+  const items = Array.from({ length: 6 }, (_, i) => ({ path: `/a/${i}.png`, name: `${i}.png`, relPath: `data/image-strip/thumbs/${i}.png`, width: 1920, height: 1080 }));
+  m.view.terminals = { t1: { turnKey: "a", updatedAt: 1, items } };
+  const width = () => called(byId(m.render(), "image-strip-tiles"), "w")[0][0];
+
+  click(m.render(), "image-strip-collapse", m.cx);
+  assert.equal(byId(m.render(), "image-strip-root"), undefined);
+  const stacked = width();
+  called(byId(m.render(), "image-strip-stack"), "on_hover")[0][0](true, m.cx);
+  assert.ok(width() > stacked * 2, "fanned out under the pointer");
+  click(m.render(), "image-strip-tile-3", m.cx);
+  assert.equal(log.overlays.at(-1).mod, "image-lightbox");
+
+  click(m.render(), "image-strip-dismiss", m.cx);
+  assert.equal(byId(m.render(), "image-strip-stack"), undefined);
+  m.view.terminals.t1.updatedAt = 2;
+  click(m.render(), "image-strip-open", m.cx);
+  assert.equal(width(), stacked, "back as the stack it was");
+  click(m.render(), "image-strip-expand", m.cx);
+  assert.ok(byId(m.render(), "image-strip-root"));
+});
+
 test("space-list: a sub-agent without a pane opens in a popup that has its own image strip", async () => {
   const over = workspace({ spaceCount: 1, agentCount: 1, finished: 0 });
   over.terminals.push({ ...over.terminals[0], address: "t9", parent: "t1", status: "working" });

@@ -2,9 +2,11 @@
 // Zero idle chrome: renders nothing (0x0) when the focused terminal has no active images.
 // A popup terminal covers the tab's strip, so lib/peek.js puts a second copy (POPUP_STRIP) inside the popup.
 // Click a thumbnail for full-screen zoom/pan Lightbox, Alt+Click (or Compare) for side-by-side diff.
+// Three states, the same for every terminal: the full strip, a stack of photos that fans out under the
+// pointer, and closed, which leaves a small button that brings back whichever of the two was open.
 
 import * as fs from "fs/promises";
-import { View, div, image } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
   appHome,
@@ -30,6 +32,14 @@ const THUMB_H = 112;
 const THUMB_MIN_W = 108;
 const THUMB_MAX_W = 206;
 
+const TILE_W = 92;
+const TILE_H = 60;
+const TILE_GAP = 6; // between fanned tiles
+const TILE_PEEK = 12; // how much of each tile shows behind the next one in the stack
+const FAN = { response: 260, damping: 0.86 };
+
+const STATE_KEY = "image-strip.state"; // { collapsed, closed }
+
 const withAlpha = (color, aa) => (typeof color === "string" && color.startsWith("#") && color.length >= 7 ? color.slice(0, 7) + aa : color);
 
 function shortPath(p) {
@@ -50,6 +60,14 @@ function fitThumb(width, height) {
   return { boxW: clampedW, drawW, drawH };
 }
 
+// The size at which an image fills a whole tile; what sticks out is cut off.
+function coverTile(width, height) {
+  const w = Number(width) || TILE_W;
+  const h = Number(height) || TILE_H;
+  const scale = Math.max(TILE_W / w, TILE_H / h);
+  return { w: Math.ceil(w * scale), h: Math.ceil(h * scale) };
+}
+
 function toLightboxEntry(it) {
   return {
     kind: "image",
@@ -63,9 +81,9 @@ function toLightboxEntry(it) {
   };
 }
 
-function dismissedMap() {
-  const raw = shared("image-strip.dismissed");
-  return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+function stripState() {
+  const raw = shared(STATE_KEY);
+  return { collapsed: Boolean(raw?.collapsed), closed: Boolean(raw?.closed) };
 }
 
 export default class ImageStrip extends View {
@@ -78,6 +96,7 @@ export default class ImageStrip extends View {
     this.terminals = {};
     this.comparePick = null;
     this.hoveredPath = null;
+    this.fanned = false;
     this.scrollByTerm = new Map();
     this.drag = null;
     this._suppressClickUntil = 0;
@@ -109,7 +128,10 @@ export default class ImageStrip extends View {
         if (this._closed) break;
         if (this.inPopup === Boolean(focused()?.pane)) continue; // for the other copy
         if (cmd === "dismiss" || cmd === "clear") {
-          this.dismissFocused(cx);
+          this.setStrip({ closed: !stripState().closed }, cx);
+        } else if (cmd === "collapse") {
+          const { collapsed, closed } = stripState();
+          this.setStrip({ collapsed: closed ? collapsed : !collapsed, closed: false }, cx);
         } else if (cmd === "open") {
           const rec = this.activeRecord();
           if (rec?.items?.length) {
@@ -189,19 +211,15 @@ export default class ImageStrip extends View {
     if (!termId) return null;
     const rec = this.terminals?.[termId];
     if (!rec || !Array.isArray(rec.items) || !rec.items.length) return null;
-    const dismissedAt = Number(dismissedMap()[termId]) || 0;
-    if (dismissedAt >= (Number(rec.updatedAt) || 0)) return null;
     return { termId, ...rec };
   }
 
-  dismissFocused(cx) {
-    const rec = this.activeRecord();
-    if (!rec) return;
-    const next = { ...dismissedMap(), [rec.termId]: Number(rec.updatedAt) || Date.now() };
-    setShared("image-strip.dismissed", next);
+  setStrip(change, cx) {
+    setShared(STATE_KEY, { ...stripState(), ...change });
     this.comparePick = null;
     this.drag = null;
-    this.scrollByTerm.delete(rec.termId);
+    this.hoveredPath = null;
+    this.fanned = false;
     cx.notify();
   }
 
@@ -244,6 +262,117 @@ export default class ImageStrip extends View {
     this.showLightbox([item], allItems);
   }
 
+  stripButton(id, icon, tip, t, onClick) {
+    return div()
+      .id(id)
+      .size(18)
+      .flex_none()
+      .rounded(4)
+      .flex()
+      .items_center()
+      .justify_center()
+      .cursor_pointer()
+      .text_color(t.dim)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(tip)
+      .on_click((_e, cx) => onClick(cx))
+      .child(svg(icon).size(12).flex_none());
+  }
+
+  closeButton(t) {
+    return this.stripButton("image-strip-dismiss", "mods/workspace-chrome/x.svg", "Close (leaves a button)", t,
+      (cx) => this.setStrip({ closed: true }, cx));
+  }
+
+  renderClosed(all, t) {
+    return h_flex()
+      .id("image-strip-open")
+      .gap(5)
+      .px(8)
+      .py(2)
+      .items_center()
+      .cursor_pointer()
+      .text_size(10.5)
+      .font_semibold()
+      .text_color(t.dim)
+      .hover((s) => s.text_color(t.accent))
+      .tooltip(all.length === 1 ? "Show 1 image" : `Show ${all.length} images`)
+      .on_click((_e, cx) => this.setStrip({ closed: false }, cx))
+      .child(svg("assets/icons/image.svg").size(14).flex_none())
+      .child(String(all.length));
+  }
+
+  // The newest image is in front, at the right, where it also is in the full strip.
+  renderStack(all, t) {
+    const tiles = all.slice(-MAX_VISIBLE);
+    const last = tiles.length - 1;
+    const step = this.fanned ? TILE_W + TILE_GAP : TILE_PEEK;
+
+    const tileEls = tiles.map((item, i) => {
+      const depth = this.fanned ? 0 : last - i;
+      const { w, h } = coverTile(item.width, item.height);
+      const picked = this.comparePick?.path === item.path;
+      return div()
+        .id(`image-strip-tile-${i}`)
+        .absolute()
+        .left(i * step)
+        .top(depth * 4)
+        .w(TILE_W)
+        .h(TILE_H - depth * 8)
+        .opacity(1 - depth * 0.18)
+        .spring("left", FAN)
+        .spring("top", FAN)
+        .spring("height", FAN)
+        .transition("opacity", 160)
+        .rounded(6)
+        .overflow_hidden()
+        .bg("#0b0e14")
+        .border_1()
+        .border_color(picked ? t.accent : t.border)
+        .hover((s) => s.border_color(t.accent))
+        .shadow_sm()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .tooltip(`${shortPath(item.path)}\nClick: Lightbox · Alt+Click: Compare`)
+        .on_click((e, cx) => this.handleThumbClick(item, all, Boolean(e?.modifiers?.alt), cx))
+        .child(image(item.relPath).w(w).h(h).flex_none());
+    });
+
+    return h_flex()
+      .id("image-strip-stack")
+      .gap(6)
+      .px(8)
+      .py(3)
+      .items_center()
+      .on_hover((isOver, cx) => {
+        if (isOver === this.fanned) return;
+        this.fanned = isOver;
+        cx.notify();
+      })
+      .child(
+        div()
+          .id("image-strip-tiles")
+          .relative()
+          .flex_none()
+          .w(TILE_W + last * step)
+          .h(TILE_H)
+          .spring("width", FAN)
+          .children(tileEls),
+      )
+      .child(
+        v_flex()
+          .flex_none()
+          .gap(2)
+          .items_center()
+          .child(this.closeButton(t))
+          .child(this.stripButton("image-strip-expand", "assets/icons/expand.svg", "Expand", t,
+            (cx) => this.setStrip({ collapsed: false }, cx)))
+          .child(div().text_size(10).font_semibold().text_color(t.accent).child(String(all.length))),
+      );
+  }
+
   render(cx) {
     // Keep zero chrome when window is hidden or no active image reads exist for the focused terminal.
     if (herdrWindow()?.visible === false) return div();
@@ -251,6 +380,10 @@ export default class ImageStrip extends View {
     if (!rec) return div();
 
     const t = theme();
+    const { collapsed, closed } = stripState();
+    if (closed) return this.renderClosed(rec.items, t);
+    if (collapsed) return this.renderStack(rec.items, t);
+
     const zoom = Number(settings()?.zoom) || 1;
     const all = rec.items;
     const hovered = all.find((x) => x.path === this.hoveredPath) || all[all.length - 1];
@@ -282,7 +415,7 @@ export default class ImageStrip extends View {
 
     const navGap = 6;
     const rowW = canScroll ? viewportW + (NAV_BTN_W + navGap) * 2 : viewportW;
-    const headerPathMaxW = Math.max(88, rowW - (all.length >= 2 ? 148 : 88));
+    const headerPathMaxW = Math.max(88, rowW - (all.length >= 2 ? 174 : 114));
 
     const trackW = viewportW;
     const thumbW = canScroll
@@ -470,7 +603,7 @@ export default class ImageStrip extends View {
             if (this.drag?.termId === rec.termId) this.endDrag(cx2);
           }),
       )
-      // Header bar: count + path + compare + dismiss
+      // Header bar: count + path + compare + collapse + close
       .child(
         h_flex()
           .w_full()
@@ -525,21 +658,12 @@ export default class ImageStrip extends View {
             ),
           )
           .child(
-            div()
-              .id("image-strip-dismiss")
-              .size(18)
+            h_flex()
               .flex_none()
-              .rounded(4)
-              .flex()
-              .items_center()
-              .justify_center()
-              .cursor_pointer()
-              .text_size(12)
-              .text_color(t.dim)
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .tooltip("Dismiss image strip")
-              .on_click((_e, cx2) => this.dismissFocused(cx2))
-              .child("×"),
+              .gap(2)
+              .child(this.stripButton("image-strip-collapse", "mods/workspace-chrome/layers.svg", "Collapse into a stack", t,
+                (cx2) => this.setStrip({ collapsed: true }, cx2)))
+              .child(this.closeButton(t)),
           ),
       )
       // Side-by-side rounded thumbnail gallery (horizontally scrollable when > MAX_VISIBLE)

@@ -14,7 +14,11 @@
     },
     {
       "id": "dismiss",
-      "label": "Dismiss Image Strip"
+      "label": "Close or Reopen Image Strip"
+    },
+    {
+      "id": "collapse",
+      "label": "Collapse or Expand Image Strip"
     }
   ]
 }
