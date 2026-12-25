@@ -383,6 +383,12 @@ export default class Changes extends Base {
                 changed = true;
               }
             }
+          } else if (!this.collapsed.stashes) {
+            // No git status here to tell that a stash came or went.
+            const refs = () => this.extra.stashes.map((s) => s.fullHash).join();
+            const before = refs();
+            await this.loadSection("stashes", context);
+            if (refs() !== before) changed = true;
           }
           return;
         }
@@ -391,7 +397,8 @@ export default class Changes extends Base {
         const git = (args) => exec("git", [...GIT_READ, ...args], { cwd: root, on });
         watchRoot(this, root, context, cx);
 
-        const statusRes = await git(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]);
+        // --show-stash: a stash dropped in a terminal changes nothing else here.
+        const statusRes = await git(["status", "--porcelain=v2", "--branch", "--show-stash", "-z", "--untracked-files=all"]);
         if (!this.current(context)) return;
         const finished = Date.now(), duration = finished - started;
         const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);

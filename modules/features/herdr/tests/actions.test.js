@@ -159,6 +159,32 @@ test("changes-panel: stashing passes the message and opens the stash list", asyn
   assert.equal(args, null);
 });
 
+for (const bare of [false, true]) test(`changes-panel: a stash dropped in a terminal leaves the list${bare ? " of a bare hub" : ""}`, async () => {
+  let stashes = ["one", "two"];
+  const ok = (stdout) => ({ code: 0, stdout, stderr: "" });
+  const exec = async (cmd, args) => {
+    if (cmd !== "git") return { code: 1, stdout: "", stderr: "" };
+    if (args.includes("--show-toplevel")) return bare ? { code: 128, stdout: "", stderr: "fatal: this operation must be run in a work tree" } : ok("/src/r\n");
+    if (args.includes("--git-common-dir")) return ok("/src/r/.bare\n");
+    if (args.includes("status")) return ok(`# branch.oid ${"a".repeat(40)}\0# branch.head main\0${args.includes("--show-stash") && stashes.length ? `# stash ${stashes.length}\0` : ""}`);
+    if (args.includes("stash")) return ok(stashes.map((s, i) => [`stash@{${i}}`, `On main: ${s}`, s, s, "now", "me"].join("\x1f")).join("\n"));
+    if (args.includes("log")) return ok(["a".repeat(40), "aaaaaaa", "", "", "1", "me", "now", "2026-01-01", "first"].join("\x1f"));
+    return ok("");
+  };
+  const m = await mount("changes-panel", { over: { exec } }), v = m.view;
+  v.collapsed.stashes = false;
+  v.refresh(m.cx, true);
+  await flush();
+  assert.equal(v.isBare, bare);
+  assert.deepEqual(v.extra.stashes.map((s) => s.fullHash), ["one", "two"]);
+  for (const left of [["two"], []]) {
+    stashes = left;
+    v.refresh(m.cx);
+    await flush();
+    assert.deepEqual(v.extra.stashes.map((s) => s.fullHash), left);
+  }
+});
+
 test("search-panel: an emptied search clears its results", async () => {
   const m = await mount("search-panel"), v = m.view;
   for (const clear of [() => v.scheduleSearch(m.cx), () => v.runSearch(m.cx)]) {
