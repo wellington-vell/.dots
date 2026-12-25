@@ -7,7 +7,7 @@ import { calls, log, state, resetCalls, setShared } from "./support/fake-herdr.j
 import { publish, published } from "../lib/published.js";
 import { nextReading, publishReading, systemReading } from "../lib/system-feed.js";
 import { cleanForMatch, extractNeedles } from "../lib/terminal-jump.js";
-import { bareHubRoot, changesState, clearGitRoot, location, narrow, nextChanges, openTabOrSpace, panelHidden, publishChanges, refreshDue, resolveGitRepo, resolveGitRoot, shortcuts } from "../lib/workspace.js";
+import { bareHubRoot, changesState, clearGitRoot, gitPull, location, narrow, nextChanges, openTabOrSpace, panelHidden, publishChanges, refreshDue, resolveGitRepo, resolveGitRoot, shortcuts } from "../lib/workspace.js";
 import { parsePorcelainV2 } from "../config/mods/changes-panel/main.js";
 import { isRelevantGitChange, parseTrackCounts } from "../config/mods/space-list/main.js";
 import { analyzeBottlenecks } from "../config/mods/usage-meter/insights.js";
@@ -389,6 +389,31 @@ test("bareHubRoot: normalizes .git, .bare, and standalone bare git dirs", () => 
   assert.equal(bareHubRoot("/home/well/Projects/foo/.bare"), "/home/well/Projects/foo");
   assert.equal(bareHubRoot("/srv/git/bar.git"), "/srv/git/bar.git");
   assert.equal(bareHubRoot(""), null);
+});
+
+test("gitPull: runs in the folder, or for a bare hub in the worktree on its branch", async () => {
+  const list = [
+    "worktree /repo/hub\nbare",
+    "worktree /repo/gone\nHEAD 1\nbranch refs/heads/old\nprunable gitdir file points to non-existent location",
+    "worktree /repo/hub/epic main\nHEAD 2\nbranch refs/heads/epic/main\nlocked",
+    "worktree /repo/hub/main\nHEAD 3\nbranch refs/heads/main",
+  ].join("\n\n") + "\n\n";
+  const pulls = [];
+  state.exec = async (_cmd, args, opts) => {
+    if (args[0] === "pull") pulls.push([opts.cwd, opts.on, ...args]);
+    return { code: 0, stdout: args.includes("worktree") ? list : "", stderr: "" };
+  };
+  await gitPull({ cwd: "/repo/plain", on: "box" });
+  await gitPull({ cwd: "/repo/hub", bare: true, branch: "main" });
+  await gitPull({ cwd: "/repo/hub", bare: true, branch: "epic/main", from: ["origin", "epic/main"] });
+  assert.deepEqual(pulls, [
+    ["/repo/plain", "box", "pull", "--ff-only"],
+    ["/repo/hub/main", null, "pull", "--ff-only"],
+    ["/repo/hub/epic main", null, "pull", "--ff-only", "origin", "epic/main"],
+  ]);
+  await assert.rejects(gitPull({ cwd: "/repo/hub", bare: true, branch: "dev" }), /No worktree has dev checked out/);
+  await assert.rejects(gitPull({ cwd: "/repo/hub", bare: true, branch: "old" }), /No worktree has old/, "its folder is gone");
+  assert.equal(pulls.length, 3);
 });
 
 test("resolveGitRoot / resolveGitRepo: handles bare-repo hubs while keeping worktree-only callers null", async () => {

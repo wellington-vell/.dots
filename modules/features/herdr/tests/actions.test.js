@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import * as herdr from "herdr";
 import { flush, mount } from "./support/mount.js";
 import { workspace } from "./support/fixture.js";
-import { byId, click as clickId, texts } from "./support/fake-gpui.js";
+import { byId, called, click as clickId, texts, walk } from "./support/fake-gpui.js";
 import { buildFileTree, flattenFileTree, ancestorDirPaths, formatRenameFrom } from "../config/mods/github-view/file-tree.js";
 import { buildSearchQuery } from "../config/mods/github-panel/filter.js";
 import { parseAgyModels } from "../config/mods/github-view/main.js";
@@ -1528,4 +1528,73 @@ test("bare-repo hub space: status-bar, github-panel, panel-rail, quick-open, cha
   herdr.log.overlays.length = 0;
   clickId(menuTree, "sm-wt-open", menu.cx);
   assert.equal(herdr.log.overlays.at(-1)?.props?.folder, `${hubDir}/main`, "worktree overlay should receive linked worktree folder");
+});
+
+test("bare-repo hub: pull runs in the worktree on the hub's branch, from the changes panel and the space list", async () => {
+  const hubDir = "/src/pull-hub";
+  const pulls = [];
+  // Reading the hub's HEAD touches the disk, so wait for the outcome, not a number of ticks.
+  const until = async (done) => {
+    for (let i = 0; i < 400 && !done(); i++) await new Promise((r) => setTimeout(r, 5));
+    assert.ok(done(), `timed out: ${done}`);
+  };
+  let behind = 2, worktrees = `worktree ${hubDir}\nbare\n\nworktree ${hubDir}/main\nHEAD 0123\nbranch refs/heads/main\n\n`;
+  const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
+  const noTree = { code: 128, stdout: "", stderr: "fatal: this operation must be run in a work tree\n" };
+  const over = {
+    spaces: [{ id: "sp0", name: "pull-hub", folder: hubDir, active: true, tabs: [{ id: "t0", active: true, title: "sh", panes: 1 }] }],
+    panes: [{ pane: "p0", tab: "t0", cwd: hubDir, kind: "terminal", active: true }],
+    focused: { pane: "p0", cwd: hubDir, terminal: "term0" },
+    shared: {},
+    exec: async (cmd, args, opts) => {
+      if (cmd !== "git") return ok();
+      if (args[0] === "pull") {
+        pulls.push([opts.cwd, ...args]);
+        if (opts.cwd === hubDir) return noTree;
+        behind = 0;
+        return ok();
+      }
+      if (args.includes("--show-toplevel")) return noTree;
+      if (args.includes("--git-common-dir")) return ok(args.includes("--git-dir") ? `${hubDir}/.git\n${hubDir}/.git\n` : `${hubDir}/.git\n`);
+      if (args.includes("symbolic-ref")) return ok(args.includes("--short") ? "main\n" : "refs/heads/main\n");
+      if (args.includes("for-each-ref")) return ok(behind ? `behind ${behind}\n` : "\n");
+      if (args.includes("worktree")) return ok(worktrees);
+      if (args.includes("--verify")) return ok("0123456789abcdef0123456789abcdef01234567\n");
+      return ok();
+    },
+  };
+
+  const cp = await mount("changes-panel", { over });
+  await until(() => cp.view.isBare && !cp.view.loading);
+  // The graph's header is the trigger of its right-click menu.
+  const headers = [...walk(cp.render())].filter((n) => n.calls).flatMap((n) => called(n, "trigger")).map(([el]) => el);
+  clickId(headers.find((el) => byId(el, "graph-pull")), "graph-pull", cp.cx);
+  await until(() => pulls.length && !cp.view.busy && !cp.view.loading);
+  assert.deepEqual(pulls, [[`${hubDir}/main`, "pull", "--ff-only"]]);
+  assert.equal(cp.view.note, null);
+
+  behind = 2;
+  pulls.length = 0;
+  const sl = await mount("space-list", { over });
+  const hubKey = JSON.stringify([null, hubDir]);
+  const settled = () => !sl.view.gitSyncing.size && !sl.view.refreshing;
+  await until(settled);
+  await sl.view.check(hubKey, sl.cx);
+  assert.equal(sl.view.git[hubKey].behind, 2, "the hub shows how far its branch is behind");
+  clickId(sl.render(), "git-pull-sp0", sl.cx);
+  await until(settled);
+  assert.deepEqual(pulls, [[`${hubDir}/main`, "pull", "--ff-only"]]);
+  assert.equal(herdr.log.notified.at(-1)?.level, "success");
+  assert.equal(sl.view.git[hubKey].behind, 0, "the count clears after the pull");
+  assert.equal(byId(sl.render(), "git-pull-sp0"), undefined);
+
+  // No worktree on the branch: say what to do instead of git's error.
+  behind = 1;
+  worktrees = `worktree ${hubDir}\nbare\n\n`;
+  pulls.length = 0;
+  await sl.view.check(hubKey, sl.cx);
+  clickId(sl.render(), "git-pull-sp0", sl.cx);
+  await until(settled);
+  assert.equal(pulls.length, 0);
+  assert.match(herdr.log.notified.at(-1)?.body ?? "", /No worktree has main checked out/);
 });

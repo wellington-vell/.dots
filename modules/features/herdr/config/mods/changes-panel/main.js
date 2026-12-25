@@ -11,7 +11,7 @@ const ANIM_O = { duration: 150, easing: "ease-out" };
 
 import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
-import { GIT_READ, location, publishChanges, refreshDue, resolveGitRepo, resolveGitRoot, watchRoot } from "./lib/workspace.js";
+import { GIT_READ, gitPull, location, publishChanges, refreshDue, resolveGitRepo, resolveGitRoot, watchRoot } from "./lib/workspace.js";
 
 const repoScans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
 
@@ -644,15 +644,21 @@ export default class Changes extends View {
     });
   }
 
-  runGitAction(argsList, cx) {
+  pull(cx, ...from) {
+    const { root: cwd, on, isBare: bare, branch } = this;
+    this.runGitAction([() => gitPull({ cwd, on, bare, branch, from })], cx);
+  }
+
+  // Each step is git's arguments, or a function that runs it and resolves to exec's result.
+  runGitAction(steps, cx) {
     if (!this.root || this.busy || this.context?.key !== key()) return;
     const root = this.root, on = this.on, context = this.context;
     this.busy = true;
     this.note = null;
     cx.spawn(async (cx) => {
       try {
-        for (const args of argsList) {
-          const r = await exec("git", args, { cwd: root, on });
+        for (const step of steps) {
+          const r = typeof step === "function" ? await step() : await exec("git", step, { cwd: root, on });
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         }
       } catch (e) {
@@ -1136,14 +1142,14 @@ export default class Changes extends View {
             .child(svg("mods/workspace-chrome/git-branch.svg").size(11).text_color(t.muted))
             .child(this.graphMode === "auto" ? "Auto" : "All"))
           .child(actionBtn("graph-fetch", "↓", "Fetch from remote", (cx) => this.runGitAction([["fetch"]], cx)))
-          .child(actionBtn("graph-pull", "⇣", "Pull (fast-forward only)", (cx) => this.runGitAction([["pull", "--ff-only"]], cx)))
+          .child(actionBtn("graph-pull", "⇣", "Pull (fast-forward only)", (cx) => this.pull(cx)))
           .child(actionBtn("graph-push", "↑", "Push to remote", (cx) => this.runGitAction([["push"]], cx)))
           .child(actionBtn("graph-refresh", "↻", "Refresh source control", (cx) => this.refresh(cx, true)))
       ));
 
     const graphHeaderMenu = [
       { label: "Fetch", icon: "mods/workspace-chrome/git-branch.svg", onClick: (cx) => this.runGitAction([["fetch"]], cx) },
-      { label: "Pull (Fast-Forward)", icon: "mods/workspace-chrome/archive.svg", onClick: (cx) => this.runGitAction([["pull", "--ff-only"]], cx) },
+      { label: "Pull (Fast-Forward)", icon: "mods/workspace-chrome/archive.svg", onClick: (cx) => this.pull(cx) },
       { label: "Push", icon: "mods/workspace-chrome/check.svg", onClick: (cx) => this.runGitAction([["push"]], cx) },
       { sep: true },
       { label: this.graphMode === "auto" ? "Show All Branches" : "Show Auto (HEAD & Upstream)", icon: "mods/workspace-chrome/layers.svg", local: true, onClick: (cx) => this.toggleGraphMode(cx) },
@@ -1365,7 +1371,7 @@ export default class Changes extends View {
 
     const branchHeaderMenu = [
       { label: "Fetch & Prune", icon: "mods/workspace-chrome/git-branch.svg", onClick: (cx) => this.runGitAction([["fetch", "--prune"]], cx) },
-      { label: "Pull (Fast-Forward)", icon: "mods/workspace-chrome/archive.svg", disabled: this.isBare, onClick: (cx) => this.runGitAction([["pull", "--ff-only"]], cx) },
+      { label: "Pull (Fast-Forward)", icon: "mods/workspace-chrome/archive.svg", onClick: (cx) => this.pull(cx) },
       { sep: true },
       { label: "Refresh", icon: "mods/changes-panel/refresh.svg", local: true, onClick: (cx) => this.refresh(cx, true) },
     ];
@@ -1418,7 +1424,7 @@ export default class Changes extends View {
           return this.renderContextMenu(`remote-${r.name}`, row, [
             { label: "Fetch from Remote", icon: "mods/workspace-chrome/git-branch.svg", onClick: (cx) => this.runGitAction([["fetch", r.name]], cx) },
             { label: "Fetch & Prune", icon: "mods/workspace-chrome/layers.svg", onClick: (cx) => this.runGitAction([["fetch", "--prune", r.name]], cx) },
-            { label: "Pull Current Branch", icon: "mods/workspace-chrome/archive.svg", disabled: this.isBare || !this.branch, onClick: (cx) => this.runGitAction([["pull", "--ff-only", r.name, this.branch]], cx) },
+            { label: "Pull Current Branch", icon: "mods/workspace-chrome/archive.svg", disabled: !this.branch, onClick: (cx) => this.pull(cx, r.name, this.branch) },
             { label: "Push Current Branch", icon: "mods/workspace-chrome/check.svg", disabled: !this.branch, onClick: (cx) => this.runGitAction([["push", r.name, this.branch]], cx) },
             { sep: true },
             { label: "Copy Remote URL", icon: "assets/octicons/copy.svg", local: true, onClick: (cx) => cx.write_to_clipboard(r.url) },

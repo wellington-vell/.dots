@@ -8,7 +8,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, HoverCard } from "gpui-base";
 import { spaces, machines, panes, agents, focused, props, run, openOverlay, exec, hc, notify, theme, shared, setShared, setAgentOrder, watchFolder, window, nextCommand, checking } from "herdr";
 import { published } from "./lib/published.js";
-import { bareHubRoot, cleanAgentTitle, liveRecords, narrow, relatedTerminals, shortcuts, toggleSidebar, wheelStep } from "./lib/workspace.js";
+import { bareHubRoot, cleanAgentTitle, gitPull, liveRecords, narrow, relatedTerminals, shortcuts, toggleSidebar, wheelStep } from "./lib/workspace.js";
 import {
   MARK,
   normPath,
@@ -76,7 +76,7 @@ export function parseTrackCounts(stdout) {
 function sameGitInfo(a, b) {
   if (a === b) return true;
   if (!a || !b) return false;
-  return a.name === b.name && a.branch === b.branch && a.ahead === b.ahead
+  return a.name === b.name && a.branch === b.branch && a.head === b.head && a.ahead === b.ahead
     && a.behind === b.behind && a.repo === b.repo && a.linked === b.linked
     && Boolean(a.bare) === Boolean(b.bare);
 }
@@ -303,7 +303,7 @@ export default class Spaces extends View {
       return;
     }
     this.overlay = null;
-    this.git = {}; // where() -> { name, branch, ahead, behind, repo, linked }, null: not a repo
+    this.git = {}; // where() -> { name, branch, ahead, behind, repo, linked }, null: not a repo; a bare hub has `bare` and `head`, its branch
     this.iconScanned = {}; // appearanceKey -> timestamp
     this.iconQueue = new Set();
     this.iconScanning = false;
@@ -769,6 +769,13 @@ export default class Spaces extends View {
     });
   }
 
+  // [ahead, behind] of a full ref against its upstream.
+  async track(fullRef, cwd, on) {
+    if (!fullRef) return [0, 0];
+    const r = await exec("git", ["--no-optional-locks", "for-each-ref", "--format=%(upstream:track,nobracket)", fullRef], { cwd, on });
+    return r.code === 0 ? parseTrackCounts(r.stdout) : [0, 0];
+  }
+
   // One place's git: branch, ahead/behind, its repo.
   async check(key, cx) {
     const [on, cwd] = JSON.parse(key);
@@ -785,8 +792,11 @@ export default class Spaces extends View {
       if (prev?.bare && repo) {
         const localHead = !on && gitDir ? await readLocalHead(gitDir) : null;
         if (localHead?.ok) {
+          const [ahead, behind] = await this.track(localHead.fullRef, cwd, on);
+          const info = { ...prev, head: localHead.fullRef.replace(/^refs\/heads\//, "") || null, ahead, behind };
+          this.git[key] = info;
           if (!on) this.watch(repo, cx);
-          return !hadKey;
+          return !hadKey || !sameGitInfo(prev, info);
         }
         repo = null;
         gitDir = null;
@@ -828,11 +838,15 @@ export default class Spaces extends View {
               const bareRepo = bareLines[0]?.trim() || null;
               const bareGitDir = bareLines[1]?.trim() || bareRepo;
               if (bareRepo) {
+                const headRes = await exec("git", ["--no-optional-locks", "symbolic-ref", "-q", "HEAD"], { cwd, on });
+                const headRef = headRes.code === 0 ? headRes.stdout.trim() : "";
+                const [ahead, behind] = await this.track(headRef, cwd, on);
                 const info = {
                   name: repoName(bareRepo),
                   branch: null,
-                  ahead: 0,
-                  behind: 0,
+                  head: headRef.replace(/^refs\/heads\//, "") || null,
+                  ahead,
+                  behind,
                   repo: JSON.stringify([on, bareRepo]),
                   linked: false,
                   bare: true,
@@ -887,11 +901,7 @@ export default class Spaces extends View {
           fullRef = branchRes.code === 0 ? branchRes.stdout.trim() : "";
         }
       }
-      let ahead = 0, behind = 0;
-      if (fullRef) {
-        const track = await exec("git", ["--no-optional-locks", "for-each-ref", "--format=%(upstream:track,nobracket)", fullRef], { cwd, on });
-        if (track.code === 0) [ahead, behind] = parseTrackCounts(track.stdout);
-      }
+      const [ahead, behind] = await this.track(fullRef, cwd, on);
       const name = repoName(repo);
       const info = {
         name,
@@ -1681,15 +1691,16 @@ export default class Spaces extends View {
     if (!key || this.gitSyncing.has(key)) return;
     const [on, cwd] = JSON.parse(key);
     if (!cwd) return;
-    const args = action === "pull" ? ["pull", "--ff-only"] : ["push"];
-    const branch = g?.branch || "branch";
+    const branch = g?.branch || g?.head || "branch";
     const count = action === "pull" ? (g?.behind ?? 0) : (g?.ahead ?? 0);
     this.gitSyncing.set(key, action);
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        const res = await exec("git", args, { cwd, on, timeout: 60_000 })
+        const res = await (action === "pull"
+          ? gitPull({ cwd, on, bare: g?.bare, branch: g?.head })
+          : exec("git", ["push"], { cwd, on, timeout: 60_000 }))
           .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
         if (res.code === 0) {
           notify({
@@ -1737,16 +1748,17 @@ export default class Spaces extends View {
     const whereText = [repo, branch].filter(Boolean).join(" \u00b7 ");
     const syncing = key ? this.gitSyncing.get(key) : null;
     const busy = Boolean(syncing);
-    const showAhead = !g.bare && (g.ahead > 0 || syncing === "push");
-    const showBehind = !g.bare && (g.behind > 0 || syncing === "pull");
+    const target = raw || g.head || "branch";
+    const showAhead = g.ahead > 0 || syncing === "push";
+    const showBehind = g.behind > 0 || syncing === "pull";
 
     const syncBtn = (action, glyphChar, count, color) => {
       const active = syncing === action;
       const tip = active
-        ? `${action === "pull" ? "Pulling" : "Pushing"} ${raw}…`
+        ? `${action === "pull" ? "Pulling" : "Pushing"} ${target}…`
         : action === "pull"
-          ? `Pull ${count} commit${count === 1 ? "" : "s"} into ${raw} (git pull --ff-only)`
-          : `Push ${count} commit${count === 1 ? "" : "s"} from ${raw} (git push)`;
+          ? `Pull ${count} commit${count === 1 ? "" : "s"} into ${target} (git pull --ff-only)`
+          : `Push ${count} commit${count === 1 ? "" : "s"} from ${target} (git push)`;
       return div()
         .id(`git-${action}-${rowKey}`)
         .flex_none()

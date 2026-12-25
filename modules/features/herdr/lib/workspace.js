@@ -398,6 +398,37 @@ export function resolveGitRepo(cwd, on = null, opts = {}) {
   return resolveGitRoot(cwd, on, { ...opts, allowBare: true });
 }
 
+// The worktree with `branch` checked out, from `git worktree list --porcelain`.
+function pickBranchWorktree(porcelain, branch) {
+  if (!branch) return null;
+  for (const block of String(porcelain || "").split("\n\n")) {
+    const lines = block.split("\n");
+    if (!lines.includes(`branch refs/heads/${branch}`)) continue;
+    if (lines.some((l) => l === "prunable" || l.startsWith("prunable "))) continue;
+    const path = lines.find((l) => l.startsWith("worktree "))?.slice(9);
+    if (path) return path;
+  }
+  return null;
+}
+
+// Where `git pull` can run for a bare hub: it needs a work tree, so the one that
+// has the hub's branch checked out. Throws when there is none.
+async function barePullFolder(cwd, on, branch) {
+  const r = await exec("git", ["--no-optional-locks", "worktree", "list", "--porcelain"], { cwd, on });
+  if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+  const folder = pickBranchWorktree(r.stdout, branch);
+  if (!folder) throw new Error(`No worktree has ${branch || "a branch"} checked out: open one to pull`);
+  return folder;
+}
+
+// The one `git pull` every panel runs: fast-forward only, `from` an optional
+// [remote, branch]. A bare hub pulls in the worktree on `branch`, the hub's own.
+// Resolves to exec's result; throws when a bare hub has nowhere to pull.
+export async function gitPull({ cwd, on = null, bare = false, branch = null, from = [] }) {
+  const folder = bare ? await barePullFolder(cwd, on, branch) : cwd;
+  return exec("git", ["pull", "--ff-only", ...from], { cwd: folder, on, timeout: 60_000 });
+}
+
 // How many files changed in the folder at `key`, for the badge on the Changes button.
 // Handed over in-VM (like system-feed) so count updates only redraw panel-rail, not every mod.
 const changesFeed = globalThis[Symbol.for("herdr.changesFeed.v1")] ??= { value: undefined, waiting: [] };
