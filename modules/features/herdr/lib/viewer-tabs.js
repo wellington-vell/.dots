@@ -2,7 +2,7 @@
 // quick-open, search-panel, github-view, and file-view).
 //
 // Files, Markdown, HTML, diffs, and commits open in a centered dialog overlay
-// (matching pr-autoreview) so reading/inspecting them never clutters the tab bar.
+// (matching autopilot) so reading/inspecting them never clutters the tab bar.
 
 import { spaces, openOverlay, setShared } from "herdr";
 

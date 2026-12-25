@@ -1,5 +1,5 @@
 // Dialog openers for GitHub PRs/issues/insights (github-view) and Linear issues (linear-view).
-// Opens as centered overlays (matching pr-autoreview) so viewing items never clutters the tab bar.
+// Opens as centered overlays (matching autopilot) so viewing items never clutters the tab bar.
 import { openOverlay, setShared } from "herdr";
 
 const DIALOG = { kind: "dialog", width: 0.86, height: 0.88 };
