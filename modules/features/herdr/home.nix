@@ -162,6 +162,7 @@
         pkgs.runCommand "herdr-config-tests"
           {
             nativeBuildInputs = [
+              pkgs.git
               pkgs.nodejs
               pkgs.python3
             ];
