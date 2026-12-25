@@ -25,8 +25,10 @@
           Restart = "on-failure";
           RestartSec = "5s";
           # Guard against unbounded Qt/in-memory DB growth eating RAM + zram.
-          MemoryHigh = "256M";
-          MemoryMax = "512M";
+          # Hard cap without swap: past it the UI is killed and restarted.
+          # MemoryHigh would only throttle it, leaving it running but frozen.
+          MemoryMax = "1G";
+          MemorySwapMax = "0";
         };
       };
     };
