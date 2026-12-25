@@ -68,6 +68,9 @@ function stableRepoSnapshot(entry) {
   return rest;
 }
 
+// The active space comes first in it, so the order changes with the space.
+const sameSpaceRepos = (a, b) => same(Object.entries(a ?? {}).sort(), Object.entries(b ?? {}).sort());
+
 function reposContentSame(prevRepos, nextRepos) {
   const prevKeys = Object.keys(prevRepos ?? {}).sort();
   const nextKeys = Object.keys(nextRepos ?? {}).sort();
@@ -506,7 +509,7 @@ export class GithubSync {
         const curGh = shared("hub.github") ?? prev;
         const dataUnchanged = !curGh.running
           && (curGh.error ?? null) === (reviewsError ?? null)
-          && same(curGh.spaceRepos ?? {}, spaceRepos)
+          && sameSpaceRepos(curGh.spaceRepos, spaceRepos)
           && same(curGh.reviews ?? [], reviews)
           && reposContentSame(curGh.repos, repos);
         if (!dataUnchanged) {

@@ -1,6 +1,7 @@
 // A lazy file browser for the focused pane's folder with VS Code Material Icon Theme icons,
 // VS Code explorer.fileNesting support (.vscode/settings.json + User settings.json),
 // and opening files in new Herdr tabs via file-view.
+import * as fs from "fs/promises";
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, readTextFile, theme, settings, window, props, home } from "herdr";
@@ -237,7 +238,27 @@ const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`
 const PER_FOLDER = 500, TOTAL = 5000;
 const MARK_LABEL = { A: "Added", M: "Modified", D: "Deleted", U: "Conflict" };
 
+// What the script in directory() answers, without starting a program. null when Herdr may not read all of
+// it: it only opens the home folder, and a link can lead out of there.
+async function localDirectory(path) {
+  try {
+    const all = (await fs.readdir(path, { withFileTypes: true })).filter((e) => e.name !== ".git");
+    const hidden = (e) => e.name.startsWith(".");
+    return await Promise.all([...all.filter((e) => !hidden(e)), ...all.filter(hidden)].slice(0, PER_FOLDER + 1).map(async (e) => {
+      if (e.isDirectory()) return { name: e.name, dir: true };
+      // Links look like files here. Only a folder can be listed.
+      const dir = await fs.readdir(under(path, e.name)).then(() => true, (error) => {
+        if (/outside every granted/.test(String(error))) throw error;
+        return false;
+      });
+      return { name: e.name, dir };
+    }));
+  } catch { return null; }
+}
+
 async function directory(path, on) {
+  const local = on ? null : await localDirectory(path);
+  if (local) return local;
   const windowsDirectory = async () => {
     const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");

@@ -3,7 +3,7 @@
 // REST + GraphQL bundle that github-view renders, deduplicating in-flight fetches so
 // opening an item is instant or awaits the already-running request.
 import { checking } from "herdr";
-import { execGh } from "./gh-client.js";
+import { execGh, execGhAll } from "./gh-client.js";
 
 export const PREFETCH_TTL_MS = 45_000;
 export const REOPEN_FRESH_MS = 10_000;
@@ -505,13 +505,10 @@ function touchLru(key, entry) {
   }
 }
 
-async function getToken(gh) {
-  const now = Date.now();
-  if (store.token && now - store.tokenAt < TOKEN_TTL_MS) {
-    return { code: 0, stdout: store.token, stderr: "" };
-  }
-  const r = await gh(["auth", "token"]).catch(() => null);
-  if (r?.code === 0 && r.stdout?.trim()) {
+async function getToken(repo) {
+  if (store.token && Date.now() - store.tokenAt < TOKEN_TTL_MS) return { code: 0, stdout: store.token, stderr: "" };
+  const r = await execGh(["auth", "token"], { cwd: repo, timeout: 30_000 });
+  if (r.code === 0 && r.stdout.trim()) {
     store.token = r.stdout.trim();
     store.tokenAt = Date.now();
   }
@@ -521,26 +518,21 @@ async function getToken(gh) {
 export async function fetchGhItemBundle({ repoName, number, kind, repo }) {
   const [owner, name] = String(repoName || "").split("/");
   const isPr = kind === "pr";
-  const gh = (args) => execGh(args, { cwd: repo, timeout: 30_000 });
-  const [tokenRes, issueRes, commentsRes, prRes, reviewsRes, reviewCommentsRes, detailsRes] = await Promise.all([
-    getToken(gh),
-    gh(["api", `repos/${owner}/${name}/issues/${number}`, "-H", "Accept: application/vnd.github.full+json"]),
-    gh(["api", "--paginate", "--slurp", `repos/${owner}/${name}/issues/${number}/comments?per_page=100`, "-H", "Accept: application/vnd.github.full+json"]).catch(() => null),
-    isPr
-      ? gh(["pr", "view", String(number), "--repo", repoName, "--json",
-          "state,isDraft,headRefName,baseRefName,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,files,commits,mergedAt,mergedBy"]).catch(() => null)
-      : Promise.resolve(null),
-    isPr
-      ? gh(["api", "--paginate", "--slurp", `repos/${owner}/${name}/pulls/${number}/reviews?per_page=100`, "-H", "Accept: application/vnd.github.full+json"]).catch(() => null)
-      : Promise.resolve(null),
-    isPr
-      ? gh(["api", "--paginate", "--slurp", `repos/${owner}/${name}/pulls/${number}/comments?per_page=100`, "-H", "Accept: application/vnd.github.full+json"]).catch(() => null)
-      : Promise.resolve(null),
-    isPr
-      ? gh(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `num=${number}`, "-f", `query=${PR_DETAILS_QUERY}`]).catch(() => null)
-      : gh(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `num=${number}`, "-f", `query=${ISSUE_DETAILS_QUERY}`]).catch(() => null),
-  ]);
-  return { tokenRes, issueRes, commentsRes, prRes, reviewsRes, reviewCommentsRes, detailsRes };
+  const full = ["-H", "Accept: application/vnd.github.full+json"];
+  const pages = (path) => ["api", "--paginate", "--slurp", `repos/${owner}/${name}/${path}?per_page=100`, ...full];
+  const reads = {
+    issueRes: ["api", `repos/${owner}/${name}/issues/${number}`, ...full],
+    commentsRes: pages(`issues/${number}/comments`),
+    ...(isPr ? {
+      prRes: ["pr", "view", String(number), "--repo", repoName, "--json",
+        "state,isDraft,headRefName,baseRefName,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,files,commits,mergedAt,mergedBy"],
+      reviewsRes: pages(`pulls/${number}/reviews`),
+      reviewCommentsRes: pages(`pulls/${number}/comments`),
+    } : {}),
+    detailsRes: ["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `num=${number}`, "-f", `query=${isPr ? PR_DETAILS_QUERY : ISSUE_DETAILS_QUERY}`],
+  };
+  const [tokenRes, answers] = await Promise.all([getToken(repo), execGhAll(Object.values(reads), { cwd: repo, timeout: 30_000 })]);
+  return { tokenRes, prRes: null, reviewsRes: null, reviewCommentsRes: null, ...Object.fromEntries(Object.keys(reads).map((key, i) => [key, answers[i]])) };
 }
 
 export function getFreshPrefetch(repoName, kind, number, maxAgeMs = PREFETCH_TTL_MS) {

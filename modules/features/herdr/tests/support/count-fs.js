@@ -9,5 +9,5 @@ const counted = (fn) => async (...args) => {
   open++;
   try { return await fn(...args); } finally { open--; }
 };
-export const mkdir = counted(fs.mkdir), readFile = counted(fs.readFile), stat = counted(fs.stat);
+export const mkdir = counted(fs.mkdir), readdir = counted(fs.readdir), readFile = counted(fs.readFile), stat = counted(fs.stat);
 export const unlink = counted(fs.unlink), writeFile = counted(fs.writeFile);

@@ -58,6 +58,21 @@ async function readLocalHead(gitDir) {
   return null;
 }
 
+// What a branch's ahead/behind depends on: where it and its upstream are, and the config that says which
+// that is. null when the files can't tell (another machine, outside the home folder, a branch without commits).
+async function refState(repo, fullRef, upstream) {
+  const read = (path) => fs.readFile(`${repo}/${path}`, "utf8").catch(() => null);
+  const [config, packed, ...loose] = await Promise.all(["config", "packed-refs", fullRef, ...(upstream ? [upstream] : [])].map(read));
+  const [head, up] = loose.map((text, i) => {
+    const sha = text?.trim() || packed?.split("\n").find((l) => l.endsWith(` ${[fullRef, upstream][i]}`))?.split(" ")[0];
+    return /^[0-9a-f]{40,64}$/.test(sha ?? "") ? sha : null;
+  });
+  return config && head ? JSON.stringify([config, head, up ?? null]) : null;
+}
+
+// repo and full ref -> { upstream, state, counts } of the last answer.
+const tracked = new Map();
+
 export const GitProbe = (Base) => class extends Base {
   // Places whose git could have changed: new ones (a new space, a cd), where a
   // command or an agent's turn just ended (a checkout, a commit, edits), those on
@@ -138,11 +153,23 @@ export const GitProbe = (Base) => class extends Base {
     });
   }
 
-  // [ahead, behind] of a full ref against its upstream.
-  async track(fullRef, cwd, on) {
+  // [ahead, behind] of a full ref against its upstream. Git is asked again only when one of them moved.
+  async track(fullRef, cwd, on, repo) {
     if (!fullRef) return [0, 0];
-    const r = await exec("git", ["--no-optional-locks", "for-each-ref", "--format=%(upstream:track,nobracket)", fullRef], { cwd, on });
-    return r.code === 0 ? parseTrackCounts(r.stdout) : [0, 0];
+    const key = `${repo}\0${fullRef}`, known = on ? null : tracked.get(key);
+    // Read before asking: a ref that moves meanwhile makes the next look ask again.
+    const state = on ? null : await refState(repo, fullRef, known?.upstream);
+    if (state && known?.state === state) return known.counts;
+    const r = await exec("git", ["--no-optional-locks", "for-each-ref", "--format=%(upstream:track,nobracket)%09%(upstream)", fullRef], { cwd, on });
+    if (r.code !== 0) return [0, 0];
+    const [track, upstream = ""] = r.stdout.trimEnd().split("\t");
+    const counts = parseTrackCounts(track);
+    if (!on) {
+      if (tracked.size > 256) tracked.clear();
+      // The first time, the state was read without knowing the upstream.
+      tracked.set(key, { upstream, counts, state: known?.upstream === upstream ? state : null });
+    }
+    return counts;
   }
 
   // One place's git: branch, ahead/behind, its repo.
@@ -161,7 +188,7 @@ export const GitProbe = (Base) => class extends Base {
       if (prev?.bare && repo) {
         const localHead = !on && gitDir ? await readLocalHead(gitDir) : null;
         if (localHead?.ok) {
-          const [ahead, behind] = await this.track(localHead.fullRef, cwd, on);
+          const [ahead, behind] = await this.track(localHead.fullRef, cwd, on, repo);
           const info = { ...prev, head: localHead.fullRef.replace(/^refs\/heads\//, "") || null, ahead, behind };
           this.git[key] = info;
           if (!on) this.watch(repo, cx);
@@ -203,7 +230,7 @@ export const GitProbe = (Base) => class extends Base {
         if (found.bare) {
           const headRes = await exec("git", ["--no-optional-locks", "symbolic-ref", "-q", "HEAD"], { cwd, on });
           const headRef = headRes.code === 0 ? headRes.stdout.trim() : "";
-          const [ahead, behind] = await this.track(headRef, cwd, on);
+          const [ahead, behind] = await this.track(headRef, cwd, on, repo);
           const info = {
             name: repoName(repo),
             branch: null,
@@ -232,7 +259,7 @@ export const GitProbe = (Base) => class extends Base {
           fullRef = branchRes.code === 0 ? branchRes.stdout.trim() : "";
         }
       }
-      const [ahead, behind] = await this.track(fullRef, cwd, on);
+      const [ahead, behind] = await this.track(fullRef, cwd, on, repo);
       const name = repoName(repo);
       const info = {
         name,

@@ -28,17 +28,12 @@ done
 exit 1
 `;
 
-async function readGpu() {
-  const now = Date.now();
-  if (gpuCache.value && now - gpuCache.at < GPU_EVERY) return gpuCache.value;
-  if (gpuMissAt && now - gpuMissAt < GPU_RETRY_MISS) return null;
-  const nv = await exec(
-    "nvidia-smi",
-    ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
-    { timeout: 3_000 },
-  ).catch(() => null);
-  if (nv?.code === 0 && nv.stdout.trim()) {
-    const line = nv.stdout.trim().split("\n")[0];
+const gpuDue = (now) => !(gpuCache.value && now - gpuCache.at < GPU_EVERY) && !(gpuMissAt && now - gpuMissAt < GPU_RETRY_MISS);
+
+// `nv` is what nvidia-smi said, or empty.
+async function readGpu(nv) {
+  if (nv) {
+    const line = nv.split("\n")[0];
     const parts = line.split(",").map((s) => s.trim());
     const util = Number(parts[1]);
     if (Number.isFinite(util)) {
@@ -248,6 +243,27 @@ def save_cur(t, i, ticks):
     except OSError:
         pass
 
+# From here rather than from the app: it is large, so each program it starts costs it far more.
+gpu = None
+if "gpu" in sys.argv[2:]:
+    import subprocess
+    try:
+        gpu = subprocess.Popen(
+            ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        pass
+
+def gpu_reading():
+    if gpu is None:
+        return ""
+    try:
+        out = gpu.communicate(timeout=3)[0]
+        return out.strip() if gpu.returncode == 0 else ""
+    except subprocess.TimeoutExpired:
+        gpu.kill()
+        return ""
+
 prev = load_prev()
 if prev is not None:
     t1, i1, p1, win_sec = prev
@@ -260,6 +276,7 @@ else:
 t2, i2 = cpu_stat()
 dt = max(1, t2 - t1)
 di = max(0, i2 - i1)
+gpu_text = gpu_reading()
 mem_total, mem_avail = mem_info()
 disk_total, disk_used = disk_info()
 procs, cur_ticks = proc_snap(p1, dt)
@@ -274,6 +291,7 @@ print(json.dumps({
     "diskUsedKb": disk_used,
     "psi": mem_psi(),
     "cpuTempMilli": cpu_temp_milli(),
+    "gpu": gpu_text,
     "procs": procs,
 }))
 `;
@@ -282,8 +300,8 @@ print(json.dumps({
 const tenth = (gb) => (gb === null ? null : Math.round(gb * 10) / 10);
 
 export async function sample() {
-  const gpuPromise = readGpu();
-  const r = await exec("python3", ["-c", PROC_SCRIPT, "0.5"], { timeout: 6_000 });
+  const askGpu = gpuDue(Date.now());
+  const r = await exec("python3", ["-c", PROC_SCRIPT, "0.5", ...(askGpu ? ["gpu"] : [])], { timeout: 6_000 });
   if (r.code !== 0) throw new Error("proc sampling failed");
   const parsed = JSON.parse(r.stdout || "{}");
   const dTotal = Number(parsed.dt), dIdle = Number(parsed.di);
@@ -305,7 +323,7 @@ export async function sample() {
   const disk = diskTotalKb > 0 ? Math.max(0, Math.min(100, Math.round((diskUsedKb / diskTotalKb) * 100))) : null;
   const diskUsedGb = diskTotalKb > 0 ? diskUsedKb / (1024 * 1024) : null;
   const diskTotalGb = diskTotalKb > 0 ? diskTotalKb / (1024 * 1024) : null;
-  const gpuInfo = await gpuPromise;
+  const gpuInfo = askGpu ? await readGpu(parsed.gpu) : gpuCache.value;
   return {
     cpu,
     cpuExact,

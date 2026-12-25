@@ -21,7 +21,8 @@ const rowHeight = ({ tree }) => (tree ? 26 : 28);
 // stays readable instead of turning into an ellipsis next to a long branch.
 const SIDE_MIN = 48;
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
-const MACHINES_IDLE_MS = 60000;
+// Without another machine there is no state to follow, and one that connects shows in machines().
+const MACHINES_IDLE_MS = 5 * 60000;
 
 // Both runs, finished: a place isn't done while one of its runs still holds a slot.
 async function both(a, b) {
