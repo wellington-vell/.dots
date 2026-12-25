@@ -139,21 +139,6 @@
         antigravityCli
       ];
 
-      # Rules match on the store path, so an "allow always" given in a prompt is
-      # lost at every bump. Generate it from the package instead.
-      services.opensnitch.rules.allow-antigravity-cli = {
-        name = "allow-antigravity-cli";
-        enabled = true;
-        action = "allow";
-        duration = "always";
-        operator = {
-          type = "simple";
-          sensitive = false;
-          operand = "process.path";
-          data = "${antigravityCli}/bin/.agy-wrapped";
-        };
-      };
-
       hjem.extraModules = [
         {
           files = {
