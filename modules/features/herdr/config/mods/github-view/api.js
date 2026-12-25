@@ -9,7 +9,7 @@ import { linearCacheLinks, linearEnabled } from "./lib/linear-cache.js";
 import { invalidateGhPrefetch, getFreshPrefetch, fetchOrReuseGhItem } from "./lib/gh-prefetch.js";
 import { execGh, ghError } from "./lib/gh-client.js";
 import { publishMutation, requestGithubSync } from "./lib/github-store.js";
-import { readDetails, applyExpected, buildConversation, readSidebar, fromCache } from "./normalize.js";
+import { readDetails, applyExpected, buildConversation, parseAhead, readSidebar, fromCache } from "./normalize.js";
 
 const PR_MERGE_STATE_QUERY = `query($owner:String!, $name:String!, $num:Int!) {
   repository(owner:$owner, name:$name) {
@@ -76,7 +76,10 @@ export const Api = (Base) => class extends Base {
           const cached = await ghCacheGet(p.repoName, p.number, { cwd: p.repo || undefined });
           if (this.seq !== seq || this.issue || !cached?.ok || !cached.found || !cached.item) return;
           const it = cached.item;
-          const { snap, issue: cIssue, pr: cPr, body: cBody, timeline: cTimeline } = fromCache(cached, p, isPr);
+          const yieldCacheTick = () => new Promise((r) => cxCache.timer.after(0, () => r()));
+          const parse = await parseAhead([[it.body], ...(cached.comments ?? []).map((c) => [c.body])], p.repoName, yieldCacheTick);
+          if (this.seq !== seq || this.issue) return;
+          const { snap, issue: cIssue, pr: cPr, body: cBody, timeline: cTimeline } = fromCache(cached, p, isPr, parse);
           this._cachedSnap = snap;
           // Prewarm inline token caches before notifying so render() never parses markdown.
           const cBaseCtx = {
@@ -92,7 +95,6 @@ export const Api = (Base) => class extends Base {
             refDefs: parsed?.refDefs || null,
             footnoteIndex: parsed?.blocks?.footnoteIndex || null,
           });
-          const yieldCacheTick = () => new Promise((r) => cxCache.timer.after(0, () => r()));
           let sliceStart = Date.now();
           prewarmBlocks(cBody.blocks, cCtxFor(cBody));
           for (const item of cTimeline) {
@@ -132,6 +134,8 @@ export const Api = (Base) => class extends Base {
           this.bodyParsed = cBody;
           this.timeline = cTimeline;
           cxCache.notify();
+          // The images seen before, without waiting for GitHub.
+          await this.showSavedMedia([cBody, ...cTimeline.map((item) => item.parsed)].flatMap((parsed) => parsed?.mediaList ?? []), seq, cxCache);
         } catch {}
       });
     }
@@ -155,15 +159,17 @@ export const Api = (Base) => class extends Base {
         const details = readDetails(detailsRes?.stdout, { p, isPr, pr });
         const { node, viewerLogin, repoId, repoMergeMeta, prMeta, mentions, commits, commitsTotalCount } = details;
         const { sidebar, parentIssue, subIssues, subIssuesSummary } = readSidebar(node, { issue, p, isPr });
+        const yieldTick = () => new Promise((r) => cx.timer.after(0, () => r()));
+        const parse = await parseAhead([issue, ...comments, ...restReviews, ...reviewComments].map((x) => [x.body, x.body_html]), p.repoName, yieldTick);
+        if (this.seq !== seq) return;
         const { bodyParsed, timeline, collapsedThreads, allMedia, avatarUrls } =
-          buildConversation({ issue, comments, restReviews, reviewComments, details, sidebar, subIssues, p });
+          buildConversation({ issue, comments, restReviews, reviewComments, details, sidebar, subIssues, p, parse });
         const { prStack, needsStateRetry } = isPr
           ? applyExpected({ issue, pr, prMeta, prStack: details.prStack, p, expectMergedNums, expectDraft })
           : { prStack: null, needsStateRetry: false };
 
         // Prewarm inline token caches BEFORE assigning state or calling setShared()
         // so an intervening redraw can never cold-parse markdown inside render().
-        const yieldTick = () => new Promise((r) => cx.timer.after(0, () => r()));
         const ghPalette = ghTheme(theme());
         const codeQueue = [];
         const mermaidQueue = [];
@@ -329,10 +335,11 @@ export const Api = (Base) => class extends Base {
           });
         }
 
-        // If GitHub hasn't finished computing mergeability yet, poll briefly in background.
+        // If GitHub hasn't finished computing mergeability yet, ask again in background until it has.
         const prStateUpper = String(pr?.state || (issue.state || "open")).toUpperCase();
         const loadedConflicts = prMeta?.mergeable === "CONFLICTING" || prMeta?.mergeStateStatus === "DIRTY";
-        if (isPr && prStateUpper === "OPEN" && prMeta?.mergeable === "UNKNOWN") {
+        const mergeable = String(prMeta?.mergeable || pr?.mergeable || "UNKNOWN").toUpperCase();
+        if (isPr && prStateUpper === "OPEN" && mergeable === "UNKNOWN") {
           this.pollMergeability(seq, owner, repo, p.number, cx);
         } else if (isPr && prStateUpper === "OPEN" && loadedConflicts) {
           this.loadConflictFiles(seq, cx);
@@ -373,11 +380,14 @@ export const Api = (Base) => class extends Base {
     });
   }
 
+  // GitHub starts working it out when first asked, and may need a minute. Each question starts a
+  // program, so they get further apart; the last ones are a minute apart, some 25 minutes in all.
   pollMergeability(seq, owner, repo, number, cx) {
+    const waits = [1500, 2500, 2500, 5000, 5000, 10_000, 15_000, 30_000];
     cx.spawn(async (cx) => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        await new Promise((r) => cx.timer.after(2500, () => r()));
-        if (this.seq !== seq) return;
+      for (let attempt = 0; attempt < 30; attempt++) {
+        await new Promise((r) => cx.timer.after(waits[attempt] ?? 60_000, () => r()));
+        if (this.seq !== seq || this.closed) return;
         if (this.prMeta?.mergeable && this.prMeta.mergeable !== "UNKNOWN") return;
         const res = await execGh([
           "api", "graphql",

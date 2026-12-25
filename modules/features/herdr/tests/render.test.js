@@ -1,10 +1,13 @@
 // Every mod starts and draws, on a busy workspace and on an almost empty one.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readdirSync } from "node:fs";
+import fs, { existsSync, readdirSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mount, hubLayout } from "./support/mount.js";
 import { peek } from "../lib/peek.js";
 import { findNode } from "../lib/layout-feed.js";
+import { mediaKey } from "../lib/rich/media.js";
+import { fromCache } from "../config/mods/github-view/normalize.js";
 import { workspace } from "./support/fixture.js";
 import { texts, byId, click, walk, called } from "./support/fake-gpui.js";
 import { calls, log, resetCalls, state } from "./support/fake-herdr.js";
@@ -87,6 +90,21 @@ test("space-list: shows an agent's running background shell record and focuses i
   assert.ok(byId(content, "rail-hc-sub-t1:rec:bg1"));
   click(content, "rail-hc-sub-t1:rec:bg1", cx);
   assert.deepEqual(log.run.at(-1), ["pane.focus", { terminal: "t1" }]);
+});
+
+test("space-list: the header folds every agent's list, and opens them again", async () => {
+  const over = workspace({ spaceCount: 1, agentCount: 2, finished: 0 });
+  for (const k of over.terminals.slice(0, 2)) k.records = { bg: { state: "working", title: "Run full round", app: "claude-code" } };
+  const { render, cx } = await mount("space-list", { over });
+  const shown = () => over.agents.map((a) => Boolean(byId(render(), `sub-${a.address}:rec:bg`)));
+  assert.deepEqual(shown(), [true, true]);
+  // One is folded already: the rest follow, instead of that one opening.
+  click(render(), `agent-fold-btn-${over.agents[0].address}`, cx);
+  assert.deepEqual(shown(), [false, true]);
+  click(render(), "agents-fold-all", cx);
+  assert.deepEqual(shown(), [false, false]);
+  click(render(), "agents-fold-all", cx);
+  assert.deepEqual(shown(), [true, true]);
 });
 
 test("space-list: a pin made between redraws is drawn next time", async () => {
@@ -194,21 +212,6 @@ test("tab-bar: groups an agent's running background shell record beside its tab"
   assert.deepEqual(log.run.at(-1), ["tab.select", { id: "tb0" }]);
 });
 
-test("space-list: the header folds every agent's list, and opens them again", async () => {
-  const over = workspace({ spaceCount: 1, agentCount: 2, finished: 0 });
-  for (const k of over.terminals.slice(0, 2)) k.records = { bg: { state: "working", title: "Run full round", app: "claude-code" } };
-  const { render, cx } = await mount("space-list", { over });
-  const shown = () => over.agents.map((a) => Boolean(byId(render(), `sub-${a.address}:rec:bg`)));
-  assert.deepEqual(shown(), [true, true]);
-  // One is folded already: the rest follow, instead of that one opening.
-  click(render(), `agent-fold-btn-${over.agents[0].address}`, cx);
-  assert.deepEqual(shown(), [false, true]);
-  click(render(), "agents-fold-all", cx);
-  assert.deepEqual(shown(), [false, false]);
-  click(render(), "agents-fold-all", cx);
-  assert.deepEqual(shown(), [true, true]);
-});
-
 test("image-strip: a popup terminal's images are in the popup, not under it", async () => {
   const over = { ...workspace({ spaceCount: 1, agentCount: 1 }), focused: { space: "sp0", tab: "tb0", pane: null, terminal: "t9", shown: null } };
   const items = [{ path: "/a/face.png", name: "face.png", relPath: "data/image-strip/thumbs/a.png", width: 10, height: 10 }];
@@ -244,4 +247,134 @@ test("space-list: a sub-agent without a pane opens in a popup that has its own i
   const strip = layout.children[1].floating[0].id;
   const row = findNode(hubLayout, "popup-floating");
   assert.ok(!row.hidden && row.size.px === 0 && row.floating.some((f) => f.id === strip));
+});
+
+test("github-view: a long conversation draws what is near the screen, and the rest once scrolled to", async () => {
+  const { render, view, cx, advance } = await mount("github-view", { props: { kind: "pr", repoName: "o/r", repo: "/src/r", number: 7 } });
+  const table = ["| a | b |", "| --- | --- |", ...Array.from({ length: 200 }, (_, i) => `| row ${i} | \`x${i}\` and **more** |`)].join("\n");
+  const comments = Array.from({ length: 300 }, (_, i) => ({ id: i, author: "eve", createdAt: "2027-01-01", body: `note ${i}\n\n- one \`${i}\`\n- two` }));
+  const { issue, body, timeline } = fromCache({ item: { number: 7, body: `start\n\n${table}` }, comments }, view.p, false);
+  Object.assign(view, { issue, bodyParsed: body, timeline });
+  const nodes = (tree) => [...walk(tree)].length;
+  const top = render();
+  assert.ok(texts(top).includes("start") && texts(top).includes("row 0"));
+  assert.ok(!texts(top).includes("row 199") && !texts(top).includes("note 299"));
+  assert.ok(nodes(top) < 3000, `drew ${nodes(top)} nodes`);
+
+  // Scrolling to the end is noticed, and draws the last comments.
+  await advance(500);
+  const before = cx.notified;
+  await advance(500);
+  assert.equal(cx.notified, before, "nothing to redraw while it stays put");
+  // The boxes in place of the rest.
+  const left = [...walk(top)].flatMap((n) => (n.calls ? called(n, "h") : [])).map(([h]) => h).filter((h) => h > 1000).reduce((a, b) => a + b);
+  view.convScroll.offset = () => ({ x: 0, y: left + 800 });
+  await advance(200);
+  assert.ok(cx.notified > before);
+  const end = render();
+  assert.ok(texts(end).includes("note 299"));
+  assert.ok(!texts(end).includes("start"));
+  assert.ok(nodes(end) < 3000, `drew ${nodes(end)} nodes`);
+});
+
+test("github-view: a redraw that takes too long leaves the rest to the next ones", async () => {
+  const { render, view, cx, advance } = await mount("github-view", { props: { kind: "pr", repoName: "o/r", repo: "/src/r", number: 7 } });
+  const body = Array.from({ length: 60 }, (_, i) => `line ${i}`).join("\n\n");
+  const cached = fromCache({ item: { number: 7, body }, comments: [] }, view.p, false);
+  Object.assign(view, { issue: cached.issue, bodyParsed: cached.body, timeline: [] });
+  const drawn = (tree) => texts(tree).filter((s) => /^line \d+$/.test(s)).length;
+  const clock = Date.now;
+  let ms = 0;
+  const slow = (perCall) => { Date.now = () => clock() + (ms += perCall); };
+  try {
+    slow(2);
+    const first = drawn(render());
+    assert.ok(first > 0 && first < 20, `drew ${first} lines`);
+    const before = cx.notified;
+    await advance(1);
+    assert.ok(cx.notified > before, "asks for another redraw");
+    slow(0.1); // what was drawn before is quicker
+    assert.ok(drawn(render()) > 20);
+  } finally { Date.now = clock; }
+});
+
+const picture = (n) => ({ url: `https://x.test/${n}.png`, alt: `shot ${n}` });
+
+test("github-view: shows the images it has at once, and downloads those on screen before the rest", async (t) => {
+  const { view, cx } = await mount("github-view", { props: { kind: "pr", repoName: "o/r", repo: "/src/r", number: 7 } });
+  const saved = picture(1), note = `/home/me/.config/herdr-app/cache/rich-media/${mediaKey(saved.url)}.json`;
+  const data = { kind: "image", url: saved.url, absPath: "/pics/1.png", relPath: "pics/1.png", width: 10, height: 10 };
+  const has = async (path) => { if (path !== note && path !== data.absPath) throw new Error("ENOENT"); return {}; };
+  t.mock.method(fs.promises, "stat", has);
+  t.mock.method(fs.promises, "mkdir", async () => {});
+  t.mock.method(fs.promises, "readFile", async () => JSON.stringify(data));
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const seen = [];
+  const downloads = () => log.exec.filter(([cmd, args]) => cmd === "sh" && args[3]?.startsWith("https://x.test")).map(([, args]) => args[3]);
+  state.exec = (cmd, args) => { if (cmd === "sh" && args[3]?.startsWith("https://x.test")) seen.push(view.media.get(saved.url)?.status); return { code: 1, stdout: "", stderr: "offline" }; };
+  view.waitingMedia = new Set([picture(8).url, picture(9).url]);
+  await view.loadMedia([1, 2, 3, 4, 5, 6, 7, 8, 9].map(picture), "", view.seq, cx);
+  assert.equal(seen[0], "ready", "before the first download");
+  assert.deepEqual(downloads().slice(0, 3), [8, 9, 2].map((n) => picture(n).url));
+  assert.equal(downloads().length, 8);
+  assert.equal(view.media.get(picture(2).url).status, "error");
+});
+
+test("github-view: the merge card is also beside the conversation where there is room", async () => {
+  const { render, view, cx } = await mount("github-view", { props: { kind: "pr", repoName: "o/r", repo: "/src/r", number: 7 } });
+  const { issue, body } = fromCache({ item: { number: 7, body: "hi" }, comments: [] }, view.p, true);
+  Object.assign(view, { issue, bodyParsed: body, timeline: [], pr: { state: "OPEN", mergeable: "MERGEABLE", baseRefName: "main", headRefName: "x" } });
+  view.width = 1100;
+  assert.equal(byId(render(), "ghv-merge-side"), undefined);
+  assert.ok(byId(render(), "ghv-merge-box"));
+  view.width = 1632;
+  assert.ok(byId(render(), "ghv-merge-box"), "still at the end of the page");
+  const side = () => ({ $: byId(render(), "ghv-merge-side") });
+  click(side(), "ghv-merge-btn", cx);
+  assert.equal(view.mergeConfirming, true);
+  assert.ok(byId(side(), "ghv-merge-go"));
+  view.tab = "commits";
+  assert.equal(byId(render(), "ghv-merge-side"), undefined);
+});
+
+test("github-view: the title and the sidebar stay put while the conversation scrolls", async () => {
+  const { render, view } = await mount("github-view", { props: { kind: "issue", repoName: "o/r", repo: "/src/r", number: 7 } });
+  const { issue, body } = fromCache({ item: { number: 7, title: "A long story", body: "first words" }, comments: [] }, view.p, false);
+  Object.assign(view, { issue, bodyParsed: body, timeline: [], width: 1200 });
+  const scrolled = () => texts({ $: byId(render(), "gh-view-scroll-conv") });
+  assert.ok(scrolled().includes("first words"));
+  assert.ok(!scrolled().includes("A long story") && !scrolled().includes("Assignees"));
+  assert.ok(texts({ $: byId(render(), "ghv-sidebar-scroll") }).includes("Assignees"));
+  view.width = 700; // no room beside it: the sidebar goes below
+  assert.ok(scrolled().includes("Assignees"));
+});
+
+test("github-view: keeps asking whether a pull request can be merged until GitHub knows", async () => {
+  const { render, view, cx, advance } = await mount("github-view", { props: { kind: "pr", repoName: "o/r", repo: "/src/r", number: 7 } });
+  const { issue, body } = fromCache({ item: { number: 7, body: "hi" }, comments: [] }, view.p, true);
+  Object.assign(view, { issue, bodyParsed: body, timeline: [], prMeta: null, pr: { state: "OPEN", baseRefName: "main", headRefName: "x" } });
+  let asked = 0;
+  state.exec = (_cmd, args) => {
+    if (!args.join(" ").includes("mergeStateStatus")) return { code: 1, stdout: "", stderr: "" };
+    asked++;
+    if (asked === 2) return { code: 1, stdout: "", stderr: "timeout" };
+    const mergeable = asked < 7 ? "UNKNOWN" : "MERGEABLE";
+    return { code: 0, stdout: JSON.stringify({ data: { repository: { pullRequest: { mergeable, mergeStateStatus: "CLEAN" } } } }), stderr: "" };
+  };
+  view.pollMergeability(view.seq, "o", "r", 7, cx);
+  const wait = async (s) => { for (let i = 0; i < s; i++) await advance(1000); };
+  await wait(12);
+  assert.ok(byId(render(), "ghv-mb-checking"), "GitHub still doesn't know");
+  await wait(40);
+  assert.equal(byId(render(), "ghv-mb-checking"), undefined);
+  assert.ok(byId(render(), "ghv-mb-clean"));
+  await wait(60);
+  assert.equal(asked, 7, "and stops there");
+  view.prMeta = null;
+  asked = 0;
+  view.pollMergeability(view.seq, "o", "r", 7, cx);
+  view.close();
+  await wait(5);
+  assert.equal(asked, 0, "nor asks for a closed page");
 });

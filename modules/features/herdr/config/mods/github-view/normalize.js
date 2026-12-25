@@ -35,8 +35,30 @@ function parseDiffHunkSnippet(diffHunk, startLine, endLine, side = "RIGHT") {
   }));
 }
 
+// Parses `bodies` ([markdown, html] pairs) a few at a time, as Herdr cuts off a task that is busy for too
+// long without a word. Returns the `parse` that fromCache() and buildConversation() take.
+export async function parseAhead(bodies, repoName, pause) {
+  const done = new Map();
+  const parse = (markdown, html) => {
+    const key = `${markdown}\0${html}`;
+    let parsed = done.get(key);
+    if (!parsed) done.set(key, parsed = parseRichBody(markdown, html, repoName));
+    return parsed;
+  };
+  let start = Date.now();
+  for (const [markdown, html] of bodies) {
+    if (Date.now() - start >= 12) {
+      await pause();
+      start = Date.now();
+    }
+    parse(markdown || "", html || "");
+  }
+  if (Date.now() - start >= 12) await pause();
+  return parse;
+}
+
 // The item as the local cache has it (gh-cache get), shown until GitHub answers.
-export function fromCache(cached, p, isPr) {
+export function fromCache(cached, p, isPr, parse = (markdown, html) => parseRichBody(markdown, html, p.repoName)) {
   const it = cached.item;
   const snap = {
     title: String(it.title || ""),
@@ -81,7 +103,7 @@ export function fromCache(cached, p, isPr) {
         mergedBy: null,
       }
     : null;
-  const cBody = parseRichBody(cIssue.body, "", p.repoName);
+  const cBody = parse(cIssue.body, "");
   const cAuthor = cIssue.user.login;
   const cTimeline = (cached.comments ?? []).map((cm, idx) => {
     const au = cm.author || "unknown";
@@ -96,7 +118,7 @@ export function fromCache(cached, p, isPr) {
       at: Date.parse(cm.createdAt || "") || 0,
       rawBody: cm.body || "",
       bodyHtml: "",
-      parsed: parseRichBody(cm.body || "", "", p.repoName),
+      parsed: parse(cm.body || "", ""),
       reactions: null,
       url: cIssue.html_url,
     };
@@ -785,7 +807,7 @@ export function readSidebar(gqlNode, { issue, p, isPr }) {
 
 // Comments, reviews with their threads, commits and events in one timeline, by date; and the images
 // and avatars in it to load.
-export function buildConversation({ issue, comments, restReviews, reviewComments, details, sidebar, subIssues, p }) {
+export function buildConversation({ issue, comments, restReviews, reviewComments, details, sidebar, subIssues, p, parse = (markdown, html) => parseRichBody(markdown, html, p.repoName) }) {
   const { prMeta, commits, threadMeta, stackEvents, timelineEvents } = details;
   const issueAuthor = issue.user?.login ?? "";
   const avatarUrls = new Set();
@@ -809,14 +831,14 @@ export function buildConversation({ issue, comments, restReviews, reviewComments
     }
   }
 
-  const bodyParsed = parseRichBody(issue.body || "", issue.body_html || "", p.repoName);
+  const bodyParsed = parse(issue.body || "", issue.body_html || "");
   const allMedia = new Map();
   for (const m of bodyParsed.mediaList) allMedia.set(m.url, m);
 
   const timeline = [];
   for (const c of comments) {
     if (c.user?.avatar_url) avatarUrls.add(c.user.avatar_url);
-    const parsed = parseRichBody(c.body || "", c.body_html || "", p.repoName);
+    const parsed = parse(c.body || "", c.body_html || "");
     for (const m of parsed.mediaList) if (!allMedia.has(m.url)) allMedia.set(m.url, m);
     const author = c.user?.login ?? "unknown";
     timeline.push({
@@ -875,7 +897,7 @@ export function buildConversation({ issue, comments, restReviews, reviewComments
       };
       threadsByRoot.set(root.id, th);
     }
-    const parsed = parseRichBody(rc.body || "", rc.body_html || "", p.repoName);
+    const parsed = parse(rc.body || "", rc.body_html || "");
     for (const m of parsed.mediaList) if (!allMedia.has(m.url)) allMedia.set(m.url, m);
     const author = rc.user?.login ?? "unknown";
     th.comments.push({
@@ -915,7 +937,7 @@ export function buildConversation({ issue, comments, restReviews, reviewComments
     const state = String(r.state || "COMMENTED").toUpperCase();
     if (!hasBody && state === "COMMENTED" && !threads.length) continue;
     matchedReviewIds.add(r.id);
-    const parsed = hasBody ? parseRichBody(r.body || "", r.body_html || "", p.repoName) : { blocks: [], mediaList: [], htmlLinks: new Map(), refDefs: new Map() };
+    const parsed = hasBody ? parse(r.body || "", r.body_html || "") : { blocks: [], mediaList: [], htmlLinks: new Map(), refDefs: new Map() };
     for (const m of parsed.mediaList) if (!allMedia.has(m.url)) allMedia.set(m.url, m);
     threads.sort((a, b) => a.at - b.at);
     const author = r.user?.login ?? "unknown";

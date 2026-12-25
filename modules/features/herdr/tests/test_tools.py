@@ -1,4 +1,4 @@
-"""The Python tools: herdr-sync, gh-cache, linear-cache and image-strip's hook."""
+"""The Python tools: herdr-sync, gh-cache, linear-cache, media-compact and image-strip's hook."""
 
 import contextlib
 import importlib.util
@@ -28,6 +28,7 @@ sync = load(HERE / "tools/herdr-sync.py")
 cache = load(HERE / "config/tools/gh-cache.py")
 linear = load(HERE / "config/tools/linear-cache.py")
 hook = load(HERE / "config/mods/image-strip/hook.py")
+media = load(HERE / "config/tools/media-compact.py")
 
 
 class Temporary(unittest.TestCase):
@@ -689,6 +690,70 @@ class Hook(Temporary):
         with mock.patch("sys.stdin", io.StringIO("not json")), contextlib.redirect_stdout(out):
             hook.main()
         self.assertEqual(out.getvalue(), "{}\n")
+
+
+class MediaCompact(Temporary):
+    def add(self, key, kind="image", ext="png", size=100):
+        (self.tmp / f"{key}.{ext}").write_bytes(b"x" * size)
+        note = {"kind": kind, "url": f"https://x/{key}", "absPath": str(self.tmp / f"{key}.{ext}")}
+        if kind == "image":
+            note.update(relPath=f"cache/rich-media/{key}.{ext}", ext=ext)
+        (self.tmp / f"{key}.json").write_text(json.dumps(note))
+
+    def note(self, key):
+        return json.loads((self.tmp / f"{key}.json").read_text())
+
+    def main(self, *argv, works=True):
+        def shrink(source, target):
+            self.shrunk.append(source.name)
+            target.write_bytes(b"y" * 40)
+            return works
+        self.shrunk = []
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["media-compact", "--dir", str(self.tmp), *argv]), contextlib.redirect_stdout(out), \
+                mock.patch.multiple(media, shrink_image=shrink, shrink_video=shrink), mock.patch.object(media.os, "nice"):
+            media.main()
+        return json.loads(out.getvalue())
+
+    def files(self):
+        return sorted(p.name for p in self.tmp.iterdir() if p.suffix not in (".json", ".lock"))
+
+    def test_replaces_a_file_and_deletes_the_original_later(self):
+        self.add("a")
+        self.add("v", "video", "mov")
+        self.add("j", ext="jpg")
+        self.assertEqual(self.main(), {"compacted": 2, "kept": 0, "saved": 120, "freed": 0, "left": 0})
+        self.assertEqual(self.shrunk, ["a.png", "v.mov"])
+        self.assertEqual((self.note("a")["absPath"], self.note("a")["relPath"]), (str(self.tmp / "a.min.webp"), "cache/rich-media/a.min.webp"))
+        self.assertEqual(self.note("v")["absPath"], str(self.tmp / "v.min.mp4"))
+        self.assertEqual(self.files(), ["a.min.webp", "a.png", "j.jpg", "v.min.mp4", "v.mov"])
+        self.assertEqual((self.main()["freed"], self.shrunk), (0, []))
+        self.assertEqual(self.main("--grace", "0")["freed"], 200)
+        self.assertEqual(self.files(), ["a.min.webp", "j.jpg", "v.min.mp4"])
+        self.assertEqual((self.main("--grace", "0")["compacted"], self.shrunk), (0, []))
+
+    def test_keeps_what_does_not_shrink_and_does_not_try_again(self):
+        self.add("a")
+        self.assertEqual(self.main(works=False)["kept"], 1)
+        self.assertEqual((self.files(), self.note("a")["absPath"]), (["a.png"], str(self.tmp / "a.png")))
+        self.main()
+        self.assertEqual(self.shrunk, [])
+
+    def test_a_note_a_viewer_wrote_back_is_pointed_at_the_smaller_file_again(self):
+        self.add("a")
+        before = self.note("a")
+        self.main()
+        (self.tmp / "a.json").write_text(json.dumps(before))
+        self.assertEqual((self.main()["compacted"], self.shrunk), (1, []))
+        self.assertEqual(self.note("a")["absPath"], str(self.tmp / "a.min.webp"))
+
+    def test_never_touches_files_of_another_folder(self):
+        self.add("a")
+        elsewhere = Path(tempfile.mkdtemp(dir=self.tmp)) / "a.png"
+        elsewhere.write_bytes(b"x" * 100)
+        (self.tmp / "a.json").write_text(json.dumps({**self.note("a"), "absPath": str(elsewhere)}))
+        self.main("--grace", "0")
+        self.assertEqual((self.shrunk, elsewhere.exists()), ([], True))
 
 
 if __name__ == "__main__":

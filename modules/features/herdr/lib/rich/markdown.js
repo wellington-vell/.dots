@@ -12,6 +12,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { getCachedHighlight } from "./highlight.js";
 import { expandGithubEmojiAliases } from "./emoji.js";
 import { formatLatexMath, getCachedMermaid } from "./diagrams.js";
+import { below, drawNear } from "./near.js";
 
 const ICON = {
   prOpen: "assets/octicons/git-pull-request.svg",
@@ -1647,6 +1648,7 @@ export function prewarmBlocks(blocks, ctx, phraseMax = 24) {
         if (it.children?.length) prewarmBlocks(it.children, ctx, phraseMax);
       }
     } else if (b.type === "table") {
+      measureColumns(b);
       for (const h of b.headers) getCachedInlineLines(h, ctx, 18);
       for (const r of b.rows) for (const c of r) getCachedInlineLines(c, ctx, 18);
     } else if (b.type === "blockquote") {
@@ -1662,28 +1664,38 @@ export function prewarmBlocks(blocks, ctx, phraseMax = 24) {
   }
 }
 
-// Estimates vertical pixel height of parsed blocks (used for collapsing very tall comments).
+// Estimates vertical pixel height of parsed blocks (used for collapsing very tall comments, and for
+// what is too far away to draw).
+const blockHeights = new WeakMap();
+function estimateBlockHeight(b) {
+  let h = blockHeights.get(b);
+  if (h === undefined) blockHeights.set(b, h = guessBlockHeight(b));
+  return h;
+}
+
+const estimateItemHeight = (it) =>
+  Math.max(24, Math.ceil((it.text?.length || 1) / 82) * 22) + (it.children?.length ? estimateBlocksHeight(it.children) : 0);
+
+function guessBlockHeight(b) {
+  if (b.type === "heading") return b.level <= 2 ? 44 : 32;
+  if (b.type === "paragraph") return Math.max(24, Math.ceil((b.text?.length || 1) / 88) * 22);
+  if (b.type === "hr") return 16;
+  if (b.type === "code") return Math.min(40, (b.code?.split("\n").length || 1)) * 19 + 46;
+  if (b.type === "mermaid") return 280;
+  if (b.type === "math") return 64;
+  if (b.type === "table") return (b.rows.length + 1) * 44;
+  if (b.type === "details") return b.open ? 32 + estimateBlocksHeight(b.blocks) : 32;
+  if (b.type === "list") return (b.items ?? []).reduce((h, it) => h + estimateItemHeight(it), 0);
+  if (b.type === "blockquote") return 24 + estimateBlocksHeight(b.blocks);
+  if (b.type === "media") return 260;
+  if (b.type === "media_grid") return 34 + b.rows.length * 200;
+  if (b.type === "footnotes") return 28 + b.items.length * 26;
+  return 0;
+}
+
 export function estimateBlocksHeight(blocks) {
   let h = 0;
-  for (const b of blocks ?? []) {
-    if (b.type === "heading") h += b.level <= 2 ? 44 : 32;
-    else if (b.type === "paragraph") h += Math.max(24, Math.ceil((b.text?.length || 1) / 88) * 22);
-    else if (b.type === "hr") h += 16;
-    else if (b.type === "code") h += Math.min(40, (b.code?.split("\n").length || 1)) * 19 + 46;
-    else if (b.type === "mermaid") h += 280;
-    else if (b.type === "math") h += 64;
-    else if (b.type === "table") h += (b.rows.length + 1) * 44;
-    else if (b.type === "details") h += b.open ? 32 + estimateBlocksHeight(b.blocks) : 32;
-    else if (b.type === "list") {
-      for (const it of b.items ?? []) {
-        h += Math.max(24, Math.ceil((it.text?.length || 1) / 82) * 22);
-        if (it.children?.length) h += estimateBlocksHeight(it.children);
-      }
-    } else if (b.type === "blockquote") h += 24 + estimateBlocksHeight(b.blocks);
-    else if (b.type === "media" || b.type === "media_grid") h += 260;
-    else if (b.type === "footnotes") h += 28 + b.items.length * 26;
-    h += 10;
-  }
+  for (const b of blocks ?? []) h += estimateBlockHeight(b) + 10;
   return h;
 }
 
@@ -1818,11 +1830,15 @@ function measureTableCell(raw, isHeader) {
   };
 }
 
-function computeTableLayout(headers, rows, contentW) {
+// The narrowest and the best width of each column. Reads every cell, so it is kept with the table.
+const tableColumns = new WeakMap();
+function measureColumns(table) {
+  const known = tableColumns.get(table);
+  if (known) return known;
+  const { headers, rows } = table;
   const cols = Math.max(headers.length, 1);
   const cellPx = cols >= 6 ? 11 : 12;
   const pad = cellPx * 2 + 8;
-  const availW = Math.max(320, contentW - 2);
   const maxColIdeal = cols >= 6 ? 230 : 340;
   const maxColMin = cols >= 6 ? 200 : 240;
 
@@ -1843,6 +1859,14 @@ function computeTableLayout(headers, rows, contentW) {
     minWidths.push(minW);
     idealWidths.push(idealW);
   }
+  const measured = { cols, cellPx, minWidths, idealWidths };
+  tableColumns.set(table, measured);
+  return measured;
+}
+
+function computeTableLayout(table, contentW) {
+  const { cols, cellPx, minWidths, idealWidths } = measureColumns(table);
+  const availW = Math.max(320, contentW - 2);
 
   const sumMin = minWidths.reduce((a, b) => a + b, 0);
   const sumIdeal = idealWidths.reduce((a, b) => a + b, 0);
@@ -1917,13 +1941,15 @@ export function renderMarkdownBlocks(blocks, opts) {
     onCopyCode,
     onToggleTask,
     requestHighlight,
+    near = null, // where the blocks are in a scrolled column (near.js); without it all are drawn
+    gap = 10,    // between the blocks, as the caller lays them out
   } = opts;
 
   if (!blocks || !blocks.length) return [];
 
   const borderSubtle = gh.borderSubtle || gh.borderMuted || gh.border;
 
-  return blocks.map((b, idx) => {
+  const drawBlock = (b, idx, at) => {
     const id = `${scopeId}-b${idx}`;
 
     // 1. Heading
@@ -2166,18 +2192,18 @@ export function renderMarkdownBlocks(blocks, opts) {
         )
         .when(isOpen && b.blocks.length > 0, (el) => el.child(
           v_flex().flex_none().w_full().pl(16).gap(10).border_l(2).border_color(gh.borderMuted)
-            .children(renderMarkdownBlocks(b.blocks, { ...opts, contentW: Math.max(200, contentW - 20), scopeId: `${id}-in` }))
+            .children(renderMarkdownBlocks(b.blocks, { ...opts, contentW: Math.max(200, contentW - 20), scopeId: `${id}-in`, near: below(at, 36), gap: 10 }))
         ));
     }
 
     // 8. GFM Table (bordered grid, zebra rows, natural column widths + horizontal scroll when wide, Copy as Markdown)
     if (b.type === "table") {
-      const { colWidths, totalW, needsScroll, cellPx } = computeTableLayout(b.headers, b.rows, contentW);
+      const { colWidths, totalW, needsScroll, cellPx } = computeTableLayout(b, contentW);
       const tblCopyId = `${id}-tblcp`;
       const isCopied = copiedKey === tblCopyId;
 
       const renderRow = (cells, rowIdx, isHeader) =>
-        h_flex().w(totalW).flex_none().items_stretch()
+        h_flex().id(`${id}-r${isHeader ? "h" : rowIdx}`).w(totalW).flex_none().items_stretch()
           .bg(isHeader ? gh.surface : (rowIdx % 2 === 1 ? gh.surface : gh.canvas))
           .when(!isHeader && rowIdx > 0, (el) => el.border_t(1).border_color(gh.borderMuted))
           .when(isHeader, (el) => el.border_b(1).border_color(gh.border))
@@ -2205,7 +2231,9 @@ export function renderMarkdownBlocks(blocks, opts) {
 
       const tableGrid = v_flex().w(totalW).flex_none().bg(gh.canvas)
         .child(renderRow(b.headers, 0, true))
-        .children(b.rows.map((row, ri) => renderRow(row, ri, false)));
+        .children(drawNear(below(at, 36), b.rows, {
+          key: (_row, ri) => `${id}-r${ri}`, guess: () => 40, draw: (row, ri) => renderRow(row, ri, false),
+        }));
 
       const viewW = Math.max(240, contentW - 2);
       const maxScroll = needsScroll ? Math.max(0, totalW - viewW) : 0;
@@ -2325,7 +2353,7 @@ export function renderMarkdownBlocks(blocks, opts) {
     // 9. Lists (including interactive task checkboxes)
     if (b.type === "list") {
       return v_flex().id(id).flex_none().w_full().pl(6).gap(6)
-        .children(b.items.map((item, li) => {
+        .children(drawNear(at, b.items, { gap: 6, key: (_item, li) => `${id}-li-${li}`, guess: estimateItemHeight, draw: (item, li, itemAt) => {
           const itemId = `${id}-li-${li}`;
           const isTask = item.checked !== null && item.checked !== undefined;
           const canToggle = isTask && typeof onToggleTask === "function" && item.markerOffset != null;
@@ -2344,7 +2372,7 @@ export function renderMarkdownBlocks(blocks, opts) {
             markerEl = div().flex_none().w(14).text_size(15).line_height(1.45).text_color(gh.fg).child("•");
           }
 
-          return v_flex().flex_none().w_full().gap(6)
+          return v_flex().id(itemId).flex_none().w_full().gap(6)
             .child(
               h_flex().w_full().gap(6).items_start()
                 .child(markerEl)
@@ -2356,9 +2384,9 @@ export function renderMarkdownBlocks(blocks, opts) {
             )
             .when(item.children?.length > 0, (el) => el.child(
               v_flex().flex_none().w_full().pl(20).gap(6)
-                .children(renderMarkdownBlocks(item.children, { ...opts, contentW: Math.max(200, contentW - 24), scopeId: `${itemId}-s` }))
+                .children(renderMarkdownBlocks(item.children, { ...opts, contentW: Math.max(200, contentW - 24), scopeId: `${itemId}-s`, near: below(itemAt, 28), gap: 6 }))
             ));
-        }));
+        } }));
     }
 
     // 10. Blockquote / GitHub Alert (with Primer Octicon!)
@@ -2375,6 +2403,8 @@ export function renderMarkdownBlocks(blocks, opts) {
           ...opts,
           contentW: Math.max(200, contentW - 18),
           scopeId: `${id}-q`,
+          near: below(at, alertInfo ? 28 : 2),
+          gap: 6,
         }));
     }
 
@@ -2387,19 +2417,21 @@ export function renderMarkdownBlocks(blocks, opts) {
           h_flex().id(`${id}-fn-${fi}`).w_full().gap(8).items_start()
             .child(div().flex_none().min_w(20).text_size(12).font_semibold().text_color(gh.link).child(`${fn.num}.`))
             .child(v_flex().flex_1().min_w(0).gap(4).children(
-              renderMarkdownBlocks(fn.blocks, { ...opts, contentW: Math.max(200, contentW - 32), scopeId: `${id}-fn${fi}` })
+              renderMarkdownBlocks(fn.blocks, { ...opts, contentW: Math.max(200, contentW - 32), scopeId: `${id}-fn${fi}`, near: below(at, 28), gap: 4 })
             ))
         ));
     }
 
     // 12. Standalone Media / Media Comparison Grid / Custom Blocks
     if (b.type === "media" && renderMediaBlock) return renderMediaBlock(b, idx, id);
-    if (b.type === "media_grid" && renderMediaGridBlock) return renderMediaGridBlock(b, idx, id);
+    if (b.type === "media_grid" && renderMediaGridBlock) return renderMediaGridBlock(b, idx, id, at);
     if (opts.renderCustomBlock) {
       const custom = opts.renderCustomBlock(b, idx, id);
       if (custom) return custom;
     }
 
     return div();
-  });
+  };
+
+  return drawNear(near, blocks, { gap, key: (_b, idx) => `${scopeId}-b${idx}`, guess: estimateBlockHeight, draw: drawBlock });
 }

@@ -610,13 +610,13 @@ async function extractEndFrame(finalPath, dir, relDir, key) {
   return (await exists(endPath)) ? endRel : null;
 }
 
-export async function fetchMedia(item, token) {
+// The image or video as it was downloaded before, or null.
+export async function savedMedia(item) {
   const key = mediaKey(item.url);
   const dir = `${appHome()}/cache/rich-media`;
   const relDir = "cache/rich-media";
   const metaPath = `${dir}/${key}.json`;
 
-  // Return cached entry if files still exist on disk.
   if (await exists(metaPath)) {
     try {
       const cached = JSON.parse(await fs.readFile(metaPath, "utf8"));
@@ -636,6 +636,20 @@ export async function fetchMedia(item, token) {
       }
     } catch {}
   }
+  return null;
+}
+
+// Makes the downloads smaller in the background, one run at a time.
+export const compactMedia = () =>
+  exec("python3", [`${appHome()}/tools/media-compact.py`], { timeout: 600_000 }).catch(() => null);
+
+export async function fetchMedia(item, token) {
+  const saved = await savedMedia(item);
+  if (saved) return saved;
+  const key = mediaKey(item.url);
+  const dir = `${appHome()}/cache/rich-media`;
+  const relDir = "cache/rich-media";
+  const metaPath = `${dir}/${key}.json`;
 
   await fs.mkdir(dir, { recursive: true });
   const tmpPath = `${dir}/${key}.dl.tmp`;

@@ -5,9 +5,9 @@ import * as fs from "node:fs/promises";
 let open = 0;
 export const reading = () => open > 0;
 
-const counted = (fn) => async (...args) => {
+const counted = (name) => async (...args) => {
   open++;
-  try { return await fn(...args); } finally { open--; }
+  try { return await fs[name](...args); } finally { open--; }
 };
-export const mkdir = counted(fs.mkdir), readdir = counted(fs.readdir), readFile = counted(fs.readFile), stat = counted(fs.stat);
-export const unlink = counted(fs.unlink), writeFile = counted(fs.writeFile);
+export const mkdir = counted("mkdir"), readdir = counted("readdir"), readFile = counted("readFile"), stat = counted("stat");
+export const unlink = counted("unlink"), writeFile = counted("writeFile");

@@ -4,6 +4,7 @@ import { svg, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { settings } from "herdr";
 import { estimateBlocksHeight } from "./lib/rich/markdown.js";
+import { below, drawNear } from "./lib/rich/near.js";
 import { getCachedHighlight } from "./lib/rich/highlight.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
 import { openGhTab } from "./lib/issue-tabs.js";
@@ -61,7 +62,7 @@ export const Conversation = (Base) => class extends Base {
       ));
   }
 
-  renderCommentCard({ id, author, avatarUrl, badge, isAuthor, actionText = "commented", at, rawBody, parsed, reactions, url, headerExtra, taskTarget = null, collapsible = false, footerLeft = null }, maxWidth, gh, cx, showAvatar = true) {
+  renderCommentCard({ id, author, avatarUrl, badge, isAuthor, actionText = "commented", at, rawBody, parsed, reactions, url, headerExtra, taskTarget = null, collapsible = false, footerLeft = null, near = null }, maxWidth, gh, cx, showAvatar = true) {
     const cardW = showAvatar ? Math.max(300, maxWidth - 48) : maxWidth;
     const copyId = `${id}-cpmd`;
     const isCopied = this.copiedKey === copyId;
@@ -70,6 +71,7 @@ export const Conversation = (Base) => class extends Base {
     const isTall = collapsible && estH > 680;
     const isExpanded = !isTall || Boolean(ghExpandedComments.get(expandKey));
     const blockLimit = isTall && !isExpanded ? 8 : null;
+    const bodyNear = below(near, 58, isExpanded ? Infinity : 340); // under the card's header
 
     const rxEl = this.renderReactions(reactions, url, id, gh, !footerLeft);
     const card = v_flex().id(id).flex_1().min_w(0).rounded(6).border_1()
@@ -100,7 +102,7 @@ export const Conversation = (Base) => class extends Base {
         .child(
           v_flex().w_full().min_w(0).gap(12)
             .when(isTall && !isExpanded, (el) => el.max_h(340).overflow_hidden())
-            .children(this.renderBlocks(parsed, cardW - 32, id, gh, cx, taskTarget, blockLimit))
+            .children(this.renderBlocks(parsed, cardW - 32, id, gh, cx, taskTarget, blockLimit, undefined, bodyNear, 12))
         )
         .when(isTall, (el) => el.child(
           h_flex().w_full().pt(4).border_t(1).border_color(gh.borderSubtle).items_center().justify_center()
@@ -128,7 +130,160 @@ export const Conversation = (Base) => class extends Base {
       .child(card);
   }
 
-  renderThreadCard(th, maxWidth, gh, cx) {
+  // One entry of the conversation: a comment, review, thread, commits or an event.
+  renderTimelineItem(item, idx, { contentW, showAvatars, isPr, gh, mono, near }, cx) {
+    const p = this.p;
+    const prevItem = idx > 0 ? this.timeline[idx - 1] : null;
+    const prevEndedLine = prevItem?.kind === "timeline_event" && prevItem.eventType === "merged";
+    const showConn = idx > 0;
+    const inner = below(near, showConn ? 16 : 0);
+    const connector = prevEndedLine
+      ? div().flex_none().w_full().h(10)
+      : div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(16)
+          .child(div().w(2).h_full().bg(gh.borderMuted));
+    if (item.kind === "commit_group") {
+      return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
+        .when(showConn, (el) => el.child(connector))
+        .child(this.renderCommitGroup(item, showAvatars, gh, mono, cx));
+    }
+    if (item.kind === "stack_event") {
+      return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
+        .when(showConn, (el) => el.child(connector))
+        .child(this.renderStackEvent(item, showAvatars, gh));
+    }
+    if (item.kind === "mention_group") {
+      return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
+        .when(showConn, (el) => el.child(connector))
+        .child(this.renderMentionGroup(item, showAvatars, gh, mono, isPr, cx));
+    }
+    if (item.kind === "timeline_event") {
+      return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
+        .when(showConn, (el) => el.child(connector))
+        .child(this.renderTimelineEvent(item, showAvatars, gh, mono, isPr, cx));
+    }
+    if (item.kind === "thread") {
+      return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
+        .when(showConn, (el) => el.child(connector))
+        .child(div().w_full().when(showAvatars, (el) => el.pl(48))
+          .child(this.renderThreadCard(item, showAvatars ? contentW - 48 : contentW, gh, cx, inner)));
+    }
+    if (item.kind === "review") {
+      const revColor = item.state === "APPROVED" ? gh.addFg : item.state === "CHANGES_REQUESTED" ? gh.delFg : gh.fgMuted;
+      const revBg = item.state === "APPROVED" ? gh.addBg : item.state === "CHANGES_REQUESTED" ? gh.delBg : gh.raised;
+      const actionText = item.state === "APPROVED" ? "approved these changes"
+        : item.state === "CHANGES_REQUESTED" ? "requested changes"
+        : item.parsed.blocks.length > 0 ? "left a comment"
+        : "reviewed";
+      const hasBody = item.parsed.blocks.length > 0;
+      const showReviewCard = hasBody || item.state !== "COMMENTED";
+      const threads = item.threads ?? [];
+      const head = (at) => div().id(`${item.id}-head`).flex_none().w_full()
+        .when(showReviewCard && hasBody, (el) => el.child(
+          this.renderCommentCard({
+            id: `${item.id}-card`,
+            near: at,
+            author: item.author,
+            avatarUrl: item.avatarUrl,
+            badge: item.badge,
+            isAuthor: item.isAuthor,
+            at: item.at,
+            rawBody: item.rawBody,
+            parsed: item.parsed,
+            reactions: null,
+            url: item.url,
+            collapsible: true,
+            taskTarget: item.dbId && p.repoName && p.number ? {
+              endpoint: `repos/${p.repoName}/pulls/${p.number}/reviews/${item.dbId}`,
+              method: "PUT",
+              bodyHtml: item.bodyHtml,
+              getBody: () => item.rawBody,
+              getParsed: () => item.parsed,
+              setBody: (nextBody, nextParsed) => { item.rawBody = nextBody; item.parsed = nextParsed; },
+            } : null,
+            headerExtra: h_flex().gap(8).items_center()
+              .when(item.state !== "COMMENTED", (r) => r.child(
+                div().px(7).py(1).rounded(12).bg(revBg).border_1().border_color(`${revColor}66`)
+                  .text_size(11).font_semibold().text_color(revColor)
+                  .child(item.state.replace(/_/g, " ").toLowerCase())
+              ))
+              .when(item.state === "COMMENTED", (r) => r.child(div().text_color(gh.fgMuted).child(actionText)))
+              .child(div().text_color(gh.fgMuted).child(ago(item.at))),
+          }, contentW, gh, cx, showAvatars)
+        ))
+        .when(showReviewCard && !hasBody, (el) => el.child(
+          h_flex().px(4).gap(8).items_center().text_size(13)
+            .when(showAvatars, (x) => x.child(this.renderAvatar(item.author, item.avatarUrl, gh, 26)))
+            .child(div().font_semibold().text_color(gh.fgStrong).child(item.author))
+            .child(div().px(8).py(1).rounded(12).bg(revBg).border_1().border_color(`${revColor}66`)
+              .text_size(11).font_semibold().text_color(revColor)
+              .child(item.state.replace(/_/g, " ").toLowerCase()))
+            .child(div().text_color(gh.fgMuted).child(ago(item.at)))
+        ))
+        .when(!showReviewCard && threads.length > 0, (el) => el.child(
+          h_flex().flex_none().px(4).gap(8).items_center().text_size(12.5).text_color(gh.fgMuted)
+            .child(this.renderAvatar(item.author, item.avatarUrl, gh, 24))
+            .child(div().font_semibold().text_color(gh.fgStrong).child(item.author))
+            .child(div().child("reviewed"))
+            .child(div().child(ago(item.at)))
+        ));
+      const threadList = (at) => v_flex().id(`${item.id}-threads`).flex_none().w_full().pl(showAvatars ? 48 : 16)
+        .child(v_flex().flex_none().w_full().pl(14).border_l(2).border_color(gh.borderMuted).gap(10)
+          .children(drawNear(at, threads, {
+            gap: 10,
+            key: (th) => `th:${th.id}`,
+            guess: (th) => this.guessThreadHeight(th),
+            draw: (th, _i, thAt) => this.renderThreadCard(th, contentW - (showAvatars ? 64 : 32), gh, cx, thAt),
+          })));
+      const pieces = [
+        { id: `${item.id}-head`, height: () => this.guessReviewHead(item), draw: head },
+        ...(threads.length ? [{ id: `${item.id}-threads`, height: () => threads.reduce((h, th) => h + 10 + this.guessThreadHeight(th), -10), draw: threadList }] : []),
+      ];
+      return v_flex().id(item.id).flex_none().w_full()
+        .when(showConn, (el) => el.child(connector))
+        .child(v_flex().flex_none().w_full().gap(10)
+          .children(drawNear(inner, pieces, { gap: 10, key: (x) => x.id, guess: (x) => x.height(), draw: (x, _i, at) => x.draw(at) })));
+    }
+    return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
+      .when(showConn, (el) => el.child(connector))
+      .child(this.renderCommentCard({
+        ...item,
+        near: inner,
+        collapsible: true,
+        taskTarget: item.dbId && p.repoName ? {
+          endpoint: `repos/${p.repoName}/issues/comments/${item.dbId}`,
+          method: "PATCH",
+          bodyHtml: item.bodyHtml,
+          getBody: () => item.rawBody,
+          getParsed: () => item.parsed,
+          setBody: (nextBody, nextParsed) => { item.rawBody = nextBody; item.parsed = nextParsed; },
+        } : null,
+      }, contentW, gh, cx, showAvatars));
+  }
+
+  // How tall something in the conversation is before it has been drawn.
+  guessItemHeight(item) {
+    if (item.kind === "thread") return 16 + this.guessThreadHeight(item);
+    if (["commit_group", "stack_event", "mention_group", "timeline_event"].includes(item.kind)) return 46;
+    if (item.kind !== "review") return 16 + this.guessCardHeight(item.id, item.parsed);
+    return (item.threads ?? []).reduce((h, th) => h + 10 + this.guessThreadHeight(th), 16 + this.guessReviewHead(item));
+  }
+
+  guessReviewHead(item) {
+    return item.parsed.blocks.length > 0 ? this.guessCardHeight(`${item.id}-card`, item.parsed) : 28;
+  }
+
+  guessCardHeight(id, parsed) {
+    const body = estimateBlocksHeight(parsed?.blocks);
+    const folded = body > 680 && !ghExpandedComments.get(`${this.p?.repoName || ""}#${this.p?.number || ""}:${id}`);
+    return 74 + (folded ? 384 : body);
+  }
+
+  guessThreadHeight(th) {
+    if (this.collapsedThreads.has(th.id)) return 40;
+    return 60 + (th.hunk?.length || 0) * 20 + th.comments.reduce((h, c) => h + 54 + estimateBlocksHeight(c.parsed.blocks), 0);
+  }
+
+  renderThreadCard(th, maxWidth, gh, cx, near = null) {
     const collapsed = this.collapsedThreads.has(th.id);
     const mono = settings().font_family ?? "JetBrains Mono";
     const loc = th.subjectType === "file"
@@ -167,7 +322,8 @@ export const Conversation = (Base) => class extends Base {
             }))
         ))
         .child(
-          v_flex().flex_none().w_full().pt(14).pb(6).children(th.comments.map((c, ci) => {
+          v_flex().flex_none().w_full().pt(14).pb(6).children(drawNear(below(near, 54 + (th.hunk?.length || 0) * 20), th.comments, {
+            key: (c) => `c:${c.id}`, guess: (c) => 54 + estimateBlocksHeight(c.parsed.blocks), draw: (c, ci, at) => {
             const isLast = ci === th.comments.length - 1;
             return h_flex().id(c.id).flex_none().w_full().px(16).gap(12).items_stretch()
               .child(v_flex().flex_none().w(28).items_center()
@@ -193,13 +349,13 @@ export const Conversation = (Base) => class extends Base {
                       getBody: () => c.rawBody,
                       getParsed: () => c.parsed,
                       setBody: (nextBody, nextParsed) => { c.rawBody = nextBody; c.parsed = nextParsed; },
-                    } : null)
+                    } : null, null, undefined, below(at, 36), 10)
                   )
                 ))
                 .when(Boolean(this.renderReactions(c.reactions, c.url, c.id, gh)), (rEl) => rEl.child(
                   this.renderReactions(c.reactions, c.url, c.id, gh)
                 )));
-          }))
+          } }))
         );
     }, (th.hunk?.length || 0) * 20 + (th.comments?.length || 1) * 90);
 

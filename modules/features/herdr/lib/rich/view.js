@@ -5,7 +5,8 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, settings, checking, nextCommand } from "herdr";
-import { fetchMedia, fetchAvatar, prepareVideoClip } from "./media.js";
+import { fetchMedia, savedMedia, compactMedia, fetchAvatar, prepareVideoClip } from "./media.js";
+import { below, drawNear } from "./near.js";
 import { renderMarkdownBlocks, renderInlineText, prewarmBlocks } from "./markdown.js";
 import { blockActions, copyWithFeedback, initBlocks } from "./blocks.js";
 import { openLightbox } from "./lightbox.js";
@@ -17,6 +18,7 @@ export class RichView extends View {
   // State and timers every viewer needs. False under `herdr-app check`, which stops there.
   initRich(cx) {
     this.media = new Map();       // url -> { status: "loading"|"ready"|"error", data?, error? }
+    this.waitingMedia = new Set(); // urls drawn as still loading; a view that draws only a part empties it first
     this.avatars = new Map();     // avatar_url -> relPath
     this.playing = new Set();     // url -> currently playing inline animated WebP
     this.ended = new Set();       // url -> finished playing once (frozen on final frame)
@@ -71,24 +73,50 @@ export class RichView extends View {
     });
   }
 
-  // Media, four downloads at a time, so images and posters pop in progressively.
-  async loadMedia(items, token, seq, cx) {
-    const queue = [...items];
-    for (const item of queue) {
-      if (!this.media.has(item.url)) this.media.set(item.url, { status: "loading" });
+  // Shows the media that was downloaded before. Returns the rest.
+  async showSavedMedia(items, seq, cx) {
+    const missing = [];
+    const list = [...items];
+    for (let i = 0; i < list.length && this.seq === seq; i += 24) {
+      const part = list.slice(i, i + 24);
+      const saved = await Promise.all(part.map((item) => savedMedia(item).catch(() => null)));
+      if (this.seq !== seq) return [];
+      let changed = false;
+      part.forEach((item, j) => {
+        const data = saved[j];
+        if (!data) { missing.push(item); return; }
+        const shown = this.media.get(item.url)?.data;
+        if (shown?.absPath === data.absPath && shown.clipRel === data.clipRel) return;
+        this.media.set(item.url, { status: "ready", data });
+        changed = true;
+      });
+      if (changed) cx.notify();
     }
-    if (queue.length) cx.notify();
+    return missing;
+  }
+
+  // Media: what is on disk at once, then four downloads at a time, starting with what is on screen.
+  async loadMedia(items, token, seq, cx) {
+    const all = [...items];
+    const queue = await this.showSavedMedia(all, seq, cx);
+    if (this.seq !== seq) return;
+    const playable = (item) => {
+      const data = this.media.get(item.url)?.data;
+      if (data?.kind === "video" && data.duration > 0 && data.duration <= 60 && !data.clipRel) this.startVideoClip(item.url, data, seq, cx, false);
+    };
+    for (const item of queue) this.media.set(item.url, { status: "loading" });
+    for (const item of all) playable(item);
+    if (!queue.length) return;
+    cx.notify();
     await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
       while (queue.length && this.seq === seq) {
-        const item = queue.shift();
+        const [item] = queue.splice(Math.max(0, queue.findIndex((x) => this.waitingMedia.has(x.url))), 1);
         try {
           const data = await fetchMedia(item, token);
           if (this.seq !== seq) return;
           this.media.set(item.url, { status: "ready", data });
           cx.notify();
-          if (data.kind === "video" && data.duration > 0 && data.duration <= 60 && !data.clipRel) {
-            this.startVideoClip(item.url, data, seq, cx, false);
-          }
+          playable(item);
         } catch (e) {
           if (this.seq !== seq) return;
           this.media.set(item.url, { status: "error", error: String(e?.message ?? e).slice(0, 140) });
@@ -96,6 +124,7 @@ export class RichView extends View {
         }
       }
     }));
+    if (this.seq === seq) await compactMedia();
   }
 
   copyWithFeedback(key, text, cx) { copyWithFeedback(this, key, text, cx); }
@@ -332,6 +361,17 @@ export class RichView extends View {
     this.openLightbox([entry]);
   }
 
+  imageSize(m, wCap) {
+    let drawW = Math.min(wCap, m.width);
+    let drawH = Math.max(24, Math.round(drawW * (m.height / m.width)));
+    const maxH = this.rich.maxImageH;
+    if (drawH > maxH) {
+      drawH = maxH;
+      drawW = Math.max(48, Math.round(drawH * (m.width / m.height)));
+    }
+    return { drawW, drawH };
+  }
+
   renderMediaItem(rawItem, maxWidth, idPrefix, pal, cx, headerLabel = "") {
     const st = this.rich;
     if (!rawItem) return null;
@@ -342,9 +382,10 @@ export class RichView extends View {
     const wCap = Math.max(160, Math.floor(maxWidth));
 
     if (!entry || entry.status === "loading") {
+      this.waitingMedia.add(item.url);
       return h_flex().id(`${idPrefix}-load`).w(Math.min(wCap, st.loadW)).h(st.loadH).px(12).gap(8).items_center().rounded(st.r)
         .bg(pal.surface).border_1().border_color(pal[st.soft]).text_size(12).text_color(pal.fgMuted)
-        .child(`Loading ${item.hint === "video" ? "video" : "media"}${item.alt ? `: ${item.alt}` : "…"}`);
+        .child(div().flex_1().min_w(0).truncate().child(`Loading ${item.hint === "video" ? "video" : "media"}${item.alt ? `: ${item.alt}` : "…"}`));
     }
 
     if (entry.status === "error") {
@@ -359,13 +400,7 @@ export class RichView extends View {
     const m = entry.data;
 
     if (m.kind === "image") {
-      let drawW = Math.min(wCap, m.width);
-      let drawH = Math.max(24, Math.round(drawW * (m.height / m.width)));
-      const maxH = st.maxImageH;
-      if (drawH > maxH) {
-        drawH = maxH;
-        drawW = Math.max(48, Math.round(drawH * (m.width / m.height)));
-      }
+      const { drawW, drawH } = this.imageSize(m, wCap);
       const imgEntry = this.makeImageEntry(item, m, headerLabel);
       const picked = st.compare.pick;
       const isPicked = Boolean(picked && picked.url === item.url);
@@ -393,15 +428,17 @@ export class RichView extends View {
               .text_size(11).font_semibold().text_color(pal.accentFg)
               .child("1 · Compare")
           )))
-        .child(h_flex().gap(10).items_center().text_size(11).text_color(pal[st.dim])
-          .when(Boolean(item.alt), (el) => el.child(div().truncate().child(item.alt)))
-          .child(div().child(`${m.width}×${m.height}`))
-          .child(div().id(`${idPrefix}-cmp`).cursor_pointer()
+        .child(h_flex().max_w(wCap).gap_x(10).gap_y(2).flex_wrap().items_center().text_size(11).text_color(pal[st.dim])
+          // In a narrow column the name has a line of its own.
+          .when(Boolean(item.alt), (el) => el.child(div().min_w(0).max_w(wCap >= 520 ? wCap - 260 : wCap).truncate()
+            .when(wCap < 520, (alt) => alt.w(wCap)).child(item.alt)))
+          .child(div().flex_none().child(`${m.width}×${m.height}`))
+          .child(div().id(`${idPrefix}-cmp`).flex_none().cursor_pointer()
             .text_color(isPicked ? pal.link : pal[st.dim])
             .hover((s) => s.text_color(pal.fgStrong))
             .on_click((_e, cx) => this.handleImageClick(imgEntry, true, cx))
             .child(isPicked ? "Cancel compare" : hasOtherPick ? "Compare with #1" : st.compareLabel))
-          .child(div().id(`${idPrefix}-open`).cursor_pointer().hover((s) => s.text_color(pal.fgStrong))
+          .child(div().id(`${idPrefix}-open`).flex_none().cursor_pointer().hover((s) => s.text_color(pal.fgStrong))
             .on_click(() => exec("xdg-open", [m.absPath])).child("External")));
     }
 
@@ -489,7 +526,7 @@ export class RichView extends View {
       .when(Boolean(m.clipError), (el) => el.child(div().px(10).pb(6).text_size(11).text_color(pal.delFg).child(m.clipError)));
   }
 
-  renderBlocks(parsed, contentW, scopeId, pal, cx, taskTarget = null, blockLimit = null, emptyText = this.rich.emptyText) {
+  renderBlocks(parsed, contentW, scopeId, pal, cx, taskTarget = null, blockLimit = null, emptyText = this.rich.emptyText, near = null, gap = 10) {
     const st = this.rich;
     const allBlocks = parsed?.blocks ?? [];
     if (!allBlocks.length) return [div().text_size(13.5).when(st.emptyItalic, (el) => el.italic()).text_color(pal[st.dim]).child(emptyText)];
@@ -498,6 +535,8 @@ export class RichView extends View {
     const ctx = this.makeLinkCtx(parsed);
 
     return renderMarkdownBlocks(blocks, {
+      near,
+      gap,
       gh: pal,
       mono,
       contentW,
@@ -515,17 +554,25 @@ export class RichView extends View {
         const rendered = b.items.map((item, j) => this.renderMediaItem(item, contentW, `${id}-m${j}`, pal, cx)).filter(Boolean);
         return rendered.length ? v_flex().id(id).flex_none().w_full().gap(10).children(rendered) : div();
       },
-      renderMediaGridBlock: (b, idx, id) => {
+      renderMediaGridBlock: (b, idx, id, at) => {
         const cols = Math.max(b.headers.length, ...b.rows.map((r) => r.length), 1);
         const cellW = Math.max(160, Math.floor((contentW - 24 - (cols - 1) * 12) / cols));
         const hasHeaders = b.headers.some((h) => String(h || "").trim().length > 0);
+        const ready = (item) => this.media.get(item.url)?.data;
+        const guessCell = (cell) => cell.media.reduce((h, item) => {
+          const m = ready(item);
+          return h + 6 + (m?.width ? this.imageSize(m, cellW).drawH + 40 : st.loadH);
+        }, cell.text ? 20 : 0);
         return v_flex().id(id).flex_none().w_full().rounded(st.r).border_1().border_color(pal.border).overflow_hidden().bg(pal.canvas)
           .when(hasHeaders, (el) => el.child(
             h_flex().w_full().px(12).py(7).gap(12).border_b(1).border_color(pal.border).bg(pal.surface)
               .children(b.headers.map((h, ci) => div().id(`${id}-gh-${ci}`).flex_1().min_w(0).text_size(12.5).font_semibold().text_color(pal.fgStrong).child(h)))
           ))
-          .children(b.rows.map((row, ri) =>
-            h_flex().id(`${id}-gr-${ri}`).w_full().p(10).gap(12).items_start()
+          .children(drawNear(below(at, hasHeaders ? 34 : 0), b.rows, {
+            // Its height is another one once its images are there.
+            key: (row, ri) => `${id}-gr-${ri}:${row.reduce((n, cell) => n + cell.media.filter(ready).length, 0)}`,
+            guess: (row) => 20 + Math.max(24, ...row.map(guessCell)),
+            draw: (row, ri) => h_flex().id(`${id}-gr-${ri}`).w_full().p(10).gap(12).items_start()
               .when(ri > 0, (el) => el.border_t(1).border_color(pal.border))
               .children(row.map((cell, ci) => {
                 const mediaEls = cell.media
@@ -536,8 +583,8 @@ export class RichView extends View {
                   .when(Boolean(cell.text), (el) => el.child(
                     renderInlineText(cell.text, { gh: pal, mono, fontSize: 12.5, lineH: 1.45, baseColor: pal.fgMuted, ctx, openUrl: (u) => this.openLink(u), idBase: `${id}-gt-${ri}-${ci}` })
                   ));
-              }))
-          ));
+              })),
+          }));
       },
     });
   }

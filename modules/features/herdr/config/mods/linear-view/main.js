@@ -420,7 +420,8 @@ export default class LinearView extends RichView {
         this.github = cached.github ?? [];
         if (!this.issue) {
           this.cachedAt = cached.syncedAt || 0;
-          cachedMedia = this.show(cached.issue, cached.issue.comments?.nodes ?? [], seq, cx);
+          cachedMedia = [...this.show(cached.issue, cached.issue.comments?.nodes ?? [], seq, cx)];
+          void this.showSavedMedia(cachedMedia, seq, cx);
         } else cx.notify();
         return cached.issue;
       }).catch(() => null);

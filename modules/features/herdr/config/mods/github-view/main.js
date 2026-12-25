@@ -9,7 +9,8 @@ import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, VirtualListScrollHandle, InputState } from "gpui-base";
 import { spaces, panes, theme, settings, props, closeOverlay, shared, checking } from "herdr";
 import { parseRichBody } from "./lib/rich/media.js";
-import { prewarmBlocks } from "./lib/rich/markdown.js";
+import { estimateBlocksHeight, prewarmBlocks } from "./lib/rich/markdown.js";
+import { NearWindow, drawNear } from "./lib/rich/near.js";
 import { ghTheme } from "./theme.js";
 import { RichView } from "./lib/rich/view.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
@@ -123,6 +124,7 @@ export default class GhView extends Base {
     if (this.p?.overlay) this.handle.focus();
     this.convScroll = ScrollHandle.new();
     this.commitsScroll = ScrollHandle.new();
+    this.near = new NearWindow(this.convScroll);
     this.filesScroll = VirtualListScrollHandle.new();
     this.width = 960;
     this.tab = "conversation"; // "conversation" | "commits" | "files"
@@ -213,6 +215,10 @@ export default class GhView extends Base {
     this._filesTreeCache = null;
     this.collapsedThreads = new Set();
     if (!this.initRich(cx)) return;
+    // Scrolling redraws nothing by itself: draw more once it nears what was left out.
+    cx.timer.every(100, (cx) => {
+      if (this.tab === "conversation" && this.issue && this.near.needsMore()) cx.notify();
+    });
     cx.spawn(async (cx) => {
       const list = await findAgents();
       if (list) {
@@ -224,6 +230,7 @@ export default class GhView extends Base {
   }
 
   close() {
+    this.closed = true;
     if (this.insights) {
       this.insights.close();
       return;
@@ -576,7 +583,11 @@ export default class GhView extends Base {
     const sidebarW = 280;
     const sidebarGap = 24;
     const maxPageW = wideSidebar ? 1280 : 1012;
-    const availPageW = Math.min(Math.max(360, this.width - 48), maxPageW);
+    // The merge card stays in view on the left, where there is room for it.
+    const sideMerge = showSidebar && isPr && Boolean(this.pr) && this.width >= 1232;
+    const sideMergeW = 300;
+    const pageRoom = this.width - 48 - (sideMerge ? sideMergeW + 24 : 0);
+    const availPageW = Math.min(Math.max(360, pageRoom), maxPageW);
     const contentW = wideSidebar ? Math.max(360, availPageW - sidebarW - sidebarGap) : availPageW;
     const showAvatars = contentW >= 640;
     const title = this.issue?.title ?? p.title ?? `#${p.number ?? ""}`;
@@ -683,6 +694,56 @@ export default class GhView extends Base {
       : null;
 
     const overlayId = this.p?.overlay ?? props()?.overlay ?? null;
+    // What stays in view: the title above the page, the merge card on its left and the sidebar on its
+    // right. Each side scrolls by itself, with 12 or 16 px more for its scrollbar.
+    const pageTitle = () => v_flex().flex_none().w_full().max_w(maxPageW).gap(8).pb(12).border_b(1).border_color(gh.borderMuted)
+        .when(!isPr && Boolean(this.parentIssue), (el) => {
+          const par = this.parentIssue;
+          const sameRepo = String(par.repoName || "").toLowerCase() === String(p.repoName || "").toLowerCase();
+          const closed = par.state === "CLOSED";
+          const parPfKey = ghPrefetchKey(par.repoName, "issue", par.number);
+          return el.child(h_flex().id("ghv-parent-crumb").gap(6).items_center().text_size(12).text_color(gh.fgMuted)
+            .cursor_pointer().hover((s) => s.text_color(gh.link))
+            .on_hover((over, cx2) => over
+              ? this.scheduleHoverPrefetch("issue", { repoName: par.repoName, repo: sameRepo ? (this.p?.repo || null) : null, number: par.number }, cx2)
+              : this.cancelHoverPrefetch(parPfKey))
+            .on_click(() => openGhTab("issue", {
+              repoName: par.repoName,
+              repo: sameRepo ? (this.p?.repo || null) : null,
+              number: par.number,
+              title: par.title,
+              url: par.url,
+            }))
+            .child(svg(closed ? ICON.issueClosed : ICON.issueOpen).size(13).flex_none().text_color(closed ? gh.mergedIcon : gh.openIcon))
+            .child(div().truncate().font_medium().child(par.title))
+            .child(div().flex_none().child(`#${par.number}`)));
+        })
+        .child(h_flex().w_full().gap(8).flex_wrap().items_baseline()
+          .child(div().text_size(24).font_semibold().line_height(1.25).text_color(gh.fgStrong).child(title))
+          .child(div().text_size(24).text_color(gh.fgMuted).child(`#${p.number ?? ""}`)))
+        .when(labels.length > 0 && !wideSidebar, (x) => x.child(h_flex().gap(6).flex_wrap().children(labels.map((l, i) => labelPill(l, `ghvl-${i}`)))));
+    const page = (scrolled) => {
+      const left = Math.max(24, Math.floor((pageRoom - availPageW) / 2) + 24);
+      const main = v_flex().flex_1().min_w(0).h_full()
+        .child(v_flex().flex_none().w_full().pl(sideMerge ? 12 : 24).pr(24).pt(20).gap(16).items_center().when(sideMerge, (el) => el.items_start())
+          .when(Boolean(this.error), (el) => el.child(
+            div().p(14).w_full().max_w(maxPageW).rounded(6).bg(gh.delBg).border_1().border_color(gh.delFg)
+              .text_color(gh.delFg).child(`Couldn't load: ${this.error}`)
+          ))
+          .when(Boolean(this.issue), (el) => el.child(pageTitle())))
+        .child(!wideSidebar ? div().flex_1().min_h(0).w_full().child(scrolled)
+          : v_flex().flex_1().min_h(0).w_full().pl(sideMerge ? 12 : 24).pr(8).items_center().when(sideMerge, (el) => el.items_start())
+            .child(h_flex().flex_1().min_h(0).w_full().max_w(maxPageW + 16).items_stretch()
+              .child(div().flex_1().min_w(0).h_full().child(scrolled))
+              .child(v_flex().id("ghv-sidebar-scroll").flex_none().w(sidebarW + 16).h_full().overflow_y_scrollbar().pr(16).pt(16).pb(20)
+                .child(this.renderSidebar(isPr, gh, mono, cx, false)))));
+      if (!sideMerge) return main;
+      return h_flex().size_full().items_stretch()
+        .child(v_flex().id("ghv-side-scroll").flex_none().h_full().overflow_y_scrollbar().w(left + sideMergeW + 12).pl(left).pr(12).py(20)
+          .child(this.renderMergeBox(gh, mono, false, checks, failedChecks, pendingChecks, cx, true)))
+        .child(main);
+    };
+
     return v_flex().id("gh-view").size_full().min_h(0).overflow_hidden().bg(gh.canvas).text_color(gh.fg).text_size(14)
       .track_focus(this.handle)
       .on_key_down((ev, cx) => {
@@ -812,218 +873,75 @@ export default class GhView extends Base {
       .child(div().flex_1().min_h(0).w_full().overflow_hidden().child(
         this.tab === "files" && Boolean(this.issue) && !this.error
           ? this.renderFilesBody(gh, mono, maxPageW, title, p, labels, wideSidebar, labelPill, cx)
-          : v_flex().id(this.tab === "commits" ? "gh-view-scroll-commits" : "gh-view-scroll-conv")
+          : page(v_flex().id(this.tab === "commits" ? "gh-view-scroll-commits" : "gh-view-scroll-conv")
               .size_full().overflow_y_scrollbar()
               .track_scroll(this.tab === "commits" ? this.commitsScroll : this.convScroll)
-              .px(24).py(20).gap(16).items_center()
+              .pl(wideSidebar ? 0 : 24).pr(24).pt(16).pb(20).gap(16).items_center()
             .when(this.loading && !this.issue, (el) => el.child(div().p(24).text_color(gh.fgMuted).child("Loading from GitHub…")))
-            .when(Boolean(this.error), (el) => el.child(
-              div().p(14).w_full().max_w(maxPageW).rounded(6).bg(gh.delBg).border_1().border_color(gh.delFg)
-                .text_color(gh.delFg).child(`Couldn't load: ${this.error}`)
-            ))
             .when(Boolean(this.issue), (el) => el
-              // Full page title + labels header (when scrolled to top)
-              .child(v_flex().flex_none().w_full().max_w(maxPageW).gap(8).pb(12).border_b(1).border_color(gh.borderMuted)
-                .when(!isPr && Boolean(this.parentIssue), (el) => {
-                  const par = this.parentIssue;
-                  const sameRepo = String(par.repoName || "").toLowerCase() === String(p.repoName || "").toLowerCase();
-                  const closed = par.state === "CLOSED";
-                  const parPfKey = ghPrefetchKey(par.repoName, "issue", par.number);
-                  return el.child(h_flex().id("ghv-parent-crumb").gap(6).items_center().text_size(12).text_color(gh.fgMuted)
-                    .cursor_pointer().hover((s) => s.text_color(gh.link))
-                    .on_hover((over, cx2) => over
-                      ? this.scheduleHoverPrefetch("issue", { repoName: par.repoName, repo: sameRepo ? (this.p?.repo || null) : null, number: par.number }, cx2)
-                      : this.cancelHoverPrefetch(parPfKey))
-                    .on_click(() => openGhTab("issue", {
-                      repoName: par.repoName,
-                      repo: sameRepo ? (this.p?.repo || null) : null,
-                      number: par.number,
-                      title: par.title,
-                      url: par.url,
-                    }))
-                    .child(svg(closed ? ICON.issueClosed : ICON.issueOpen).size(13).flex_none().text_color(closed ? gh.mergedIcon : gh.openIcon))
-                    .child(div().truncate().font_medium().child(par.title))
-                    .child(div().flex_none().child(`#${par.number}`)));
-                })
-                .child(h_flex().w_full().gap(8).flex_wrap().items_baseline()
-                  .child(div().text_size(24).font_semibold().line_height(1.25).text_color(gh.fgStrong).child(title))
-                  .child(div().text_size(24).text_color(gh.fgMuted).child(`#${p.number ?? ""}`)))
-                .when(labels.length > 0 && !wideSidebar, (x) => x.child(h_flex().gap(6).flex_wrap().children(labels.map((l, i) => labelPill(l, `ghvl-${i}`))))))
               // Conversation tab (two-column with GitHub sidebar when wide, stacked when narrow)
               .when(this.tab === "conversation", (conv) => {
-            const timelineCol = v_flex().min_w(0).w_full().gap(0)
-              .when(wideSidebar, (el) => el.flex_1())
-              .when(!wideSidebar, (el) => el.flex_none())
-            // Issue / PR description card
-            .child(div().flex_none().w_full().child(
-              this.renderCommentCard({
-                id: "body",
-                author: issueAuthor,
-                avatarUrl: this.issue.user?.avatar_url || "",
-                badge: formatRoleBadge(this.issue.author_association, true),
-                isAuthor: true,
-                actionText: "commented",
-                at: this.issue.created_at,
-                rawBody: this.issue.body || "",
-                parsed: this.bodyParsed,
-                reactions: this.issue.reactions || null,
-                url: this.issue.html_url || p.url,
-                taskTarget: p.repoName && p.number ? {
-                  endpoint: `repos/${p.repoName}/issues/${p.number}`,
-                  method: "PATCH",
-                  bodyHtml: this.issue.body_html || "",
-                  getBody: () => this.issue?.body || "",
-                  getParsed: () => this.bodyParsed,
-                  setBody: (nextBody, nextParsed) => {
-                    if (this.issue) this.issue.body = nextBody;
-                    this.bodyParsed = nextParsed;
-                  },
-                } : null,
-              }, contentW, gh, cx, showAvatars)
-            ))
-            // "Sub-issues" collapsible card (Issues with sub-issues)
-            .when(!isPr && (this.subIssues?.length ?? 0) > 0, (el) => el.child(
-              this.renderSubIssuesCard(gh, showAvatars, cx)
-            ))
-            // "Mentioned in N" collapsible cross-references card (matches GitHub Issues/PRs UI)
-            .when((this.mentions?.length ?? 0) > 0, (el) => el.child(
-              this.renderMentionsCard(gh, showAvatars, cx)
-            ))
-            // "Comments" section header above activity & comments timeline
-            .when(this.timeline.length > 0, (el) => el.child(
-              div().id("ghv-comments-hdr").flex_none().w_full().pt(18).pb(6)
-                .when(showAvatars, (d) => d.pl(48))
-                .text_size(15).font_semibold().text_color(gh.fgStrong)
-                .child("Comments")
-            ))
-            // Commits, Activity Events, Comments, Reviews, and nested Review Threads timeline
-            .children(this.timeline.map((item, idx) => {
-              const prevItem = idx > 0 ? this.timeline[idx - 1] : null;
-              const prevEndedLine = prevItem?.kind === "timeline_event" && prevItem.eventType === "merged";
-              const showConn = idx > 0;
-              const connector = prevEndedLine
-                ? div().flex_none().w_full().h(10)
-                : div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(16)
-                    .child(div().w(2).h_full().bg(gh.borderMuted));
-              if (item.kind === "commit_group") {
-                return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
-                  .when(showConn, (el) => el.child(connector))
-                  .child(this.renderCommitGroup(item, showAvatars, gh, mono, cx));
-              }
-              if (item.kind === "stack_event") {
-                return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
-                  .when(showConn, (el) => el.child(connector))
-                  .child(this.renderStackEvent(item, showAvatars, gh));
-              }
-              if (item.kind === "mention_group") {
-                return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
-                  .when(showConn, (el) => el.child(connector))
-                  .child(this.renderMentionGroup(item, showAvatars, gh, mono, isPr, cx));
-              }
-              if (item.kind === "timeline_event") {
-                return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
-                  .when(showConn, (el) => el.child(connector))
-                  .child(this.renderTimelineEvent(item, showAvatars, gh, mono, isPr, cx));
-              }
-              if (item.kind === "thread") {
-                return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
-                  .when(showConn, (el) => el.child(connector))
-                  .child(div().w_full().when(showAvatars, (el) => el.pl(48))
-                    .child(this.renderThreadCard(item, showAvatars ? contentW - 48 : contentW, gh, cx)));
-              }
-              if (item.kind === "review") {
-                const revColor = item.state === "APPROVED" ? gh.addFg : item.state === "CHANGES_REQUESTED" ? gh.delFg : gh.fgMuted;
-                const revBg = item.state === "APPROVED" ? gh.addBg : item.state === "CHANGES_REQUESTED" ? gh.delBg : gh.raised;
-                const actionText = item.state === "APPROVED" ? "approved these changes"
-                  : item.state === "CHANGES_REQUESTED" ? "requested changes"
-                  : item.parsed.blocks.length > 0 ? "left a comment"
-                  : "reviewed";
-                const hasBody = item.parsed.blocks.length > 0;
-                const showReviewCard = hasBody || item.state !== "COMMENTED";
-                const threads = item.threads ?? [];
-                return v_flex().id(item.id).flex_none().w_full()
-                  .when(showConn, (el) => el.child(connector))
-                  .child(v_flex().flex_none().w_full().gap(10)
-                    .when(showReviewCard && hasBody, (el) => el.child(
-                      this.renderCommentCard({
-                        id: `${item.id}-card`,
-                        author: item.author,
-                        avatarUrl: item.avatarUrl,
-                        badge: item.badge,
-                        isAuthor: item.isAuthor,
-                        at: item.at,
-                        rawBody: item.rawBody,
-                        parsed: item.parsed,
-                        reactions: null,
-                        url: item.url,
-                        collapsible: true,
-                        taskTarget: item.dbId && p.repoName && p.number ? {
-                          endpoint: `repos/${p.repoName}/pulls/${p.number}/reviews/${item.dbId}`,
-                          method: "PUT",
-                          bodyHtml: item.bodyHtml,
-                          getBody: () => item.rawBody,
-                          getParsed: () => item.parsed,
-                          setBody: (nextBody, nextParsed) => { item.rawBody = nextBody; item.parsed = nextParsed; },
-                        } : null,
-                        headerExtra: h_flex().gap(8).items_center()
-                          .when(item.state !== "COMMENTED", (r) => r.child(
-                            div().px(7).py(1).rounded(12).bg(revBg).border_1().border_color(`${revColor}66`)
-                              .text_size(11).font_semibold().text_color(revColor)
-                              .child(item.state.replace(/_/g, " ").toLowerCase())
-                          ))
-                          .when(item.state === "COMMENTED", (r) => r.child(div().text_color(gh.fgMuted).child(actionText)))
-                          .child(div().text_color(gh.fgMuted).child(ago(item.at))),
-                      }, contentW, gh, cx, showAvatars)
-                    ))
-                    .when(showReviewCard && !hasBody, (el) => el.child(
-                      h_flex().px(4).gap(8).items_center().text_size(13)
-                        .when(showAvatars, (x) => x.child(this.renderAvatar(item.author, item.avatarUrl, gh, 26)))
-                        .child(div().font_semibold().text_color(gh.fgStrong).child(item.author))
-                        .child(div().px(8).py(1).rounded(12).bg(revBg).border_1().border_color(`${revColor}66`)
-                          .text_size(11).font_semibold().text_color(revColor)
-                          .child(item.state.replace(/_/g, " ").toLowerCase()))
-                        .child(div().text_color(gh.fgMuted).child(ago(item.at)))
-                    ))
-                    .when(!showReviewCard && threads.length > 0, (el) => el.child(
-                      h_flex().flex_none().px(4).gap(8).items_center().text_size(12.5).text_color(gh.fgMuted)
-                        .child(this.renderAvatar(item.author, item.avatarUrl, gh, 24))
-                        .child(div().font_semibold().text_color(gh.fgStrong).child(item.author))
-                        .child(div().child("reviewed"))
-                        .child(div().child(ago(item.at)))
-                    ))
-                    .when(threads.length > 0, (el) => el.child(
-                      v_flex().flex_none().w_full().pl(showAvatars ? 48 : 16).gap(10)
-                        .child(v_flex().flex_none().w_full().pl(14).border_l(2).border_color(gh.borderMuted).gap(10)
-                          .children(threads.map((th) => this.renderThreadCard(th, contentW - (showAvatars ? 64 : 32), gh, cx))))
-                    )));
-              }
-              return v_flex().id(`${item.id}-wrap`).flex_none().w_full()
-                .when(showConn, (el) => el.child(connector))
-                .child(this.renderCommentCard({
-                  ...item,
-                  collapsible: true,
-                  taskTarget: item.dbId && p.repoName ? {
-                    endpoint: `repos/${p.repoName}/issues/comments/${item.dbId}`,
+            // The column, top to bottom. Only what is near the screen is drawn (lib/rich/near.js).
+            const parts = [
+              // Issue / PR description card
+              { id: "body", guess: () => 90 + estimateBlocksHeight(this.bodyParsed.blocks), draw: (near) => div().flex_none().w_full().child(
+                this.renderCommentCard({
+                  near,
+                  id: "body",
+                  author: issueAuthor,
+                  avatarUrl: this.issue.user?.avatar_url || "",
+                  badge: formatRoleBadge(this.issue.author_association, true),
+                  isAuthor: true,
+                  actionText: "commented",
+                  at: this.issue.created_at,
+                  rawBody: this.issue.body || "",
+                  parsed: this.bodyParsed,
+                  reactions: this.issue.reactions || null,
+                  url: this.issue.html_url || p.url,
+                  taskTarget: p.repoName && p.number ? {
+                    endpoint: `repos/${p.repoName}/issues/${p.number}`,
                     method: "PATCH",
-                    bodyHtml: item.bodyHtml,
-                    getBody: () => item.rawBody,
-                    getParsed: () => item.parsed,
-                    setBody: (nextBody, nextParsed) => { item.rawBody = nextBody; item.parsed = nextParsed; },
+                    bodyHtml: this.issue.body_html || "",
+                    getBody: () => this.issue?.body || "",
+                    getParsed: () => this.bodyParsed,
+                    setBody: (nextBody, nextParsed) => {
+                      if (this.issue) this.issue.body = nextBody;
+                      this.bodyParsed = nextParsed;
+                    },
                   } : null,
-                }, contentW, gh, cx, showAvatars));
-            }))
-            // PR Mergeability, Conflicts, CI Checks, and Merge Action Box
-            .when(isPr && Boolean(this.pr), (el) => el.child(
-              this.renderMergeBox(gh, mono, showAvatars, checks, failedChecks, pendingChecks, cx)
-            ));
+                }, contentW, gh, cx, showAvatars)
+              ) },
+              // "Sub-issues" collapsible card (Issues with sub-issues)
+              !isPr && (this.subIssues?.length ?? 0) > 0
+                && { id: "subissues", guess: () => 60 + this.subIssues.length * 38, draw: () => div().flex_none().w_full().child(this.renderSubIssuesCard(gh, showAvatars, cx)) },
+              // "Mentioned in N" collapsible cross-references card (matches GitHub Issues/PRs UI)
+              (this.mentions?.length ?? 0) > 0
+                && { id: "mentions", guess: () => 60, draw: () => div().flex_none().w_full().child(this.renderMentionsCard(gh, showAvatars, cx)) },
+              // "Comments" section header above activity & comments timeline
+              this.timeline.length > 0 && { id: "comments-hdr", guess: () => 46, draw: () =>
+                div().id("ghv-comments-hdr").flex_none().w_full().pt(18).pb(6)
+                  .when(showAvatars, (d) => d.pl(48))
+                  .text_size(15).font_semibold().text_color(gh.fgStrong)
+                  .child("Comments") },
+              // Commits, Activity Events, Comments, Reviews, and nested Review Threads timeline
+              ...this.timeline.map((item, idx) => ({
+                id: `item:${item.id}`,
+                guess: () => this.guessItemHeight(item),
+                draw: (near) => this.renderTimelineItem(item, idx, { contentW, showAvatars, isPr, gh, mono, near }, cx),
+              })),
+            ].filter(Boolean);
+            this.waitingMedia.clear();
+            const timelineCol = v_flex().min_w(0).w_full().gap(0)
+              .flex_none()
+              .children(drawNear(this.near.start(16, settings().zoom, cx), parts, {
+                key: (part) => part.id, guess: (part) => part.guess(), draw: (part, _i, near) => part.draw(near),
+              }))
+              // PR Mergeability, Conflicts, CI Checks, and Merge Action Box
+              .when(isPr && Boolean(this.pr), (el) => el.child(
+                this.renderMergeBox(gh, mono, showAvatars, checks, failedChecks, pendingChecks, cx)
+              ));
 
-            if (wideSidebar) {
-              return conv.child(
-                h_flex().flex_none().w_full().max_w(maxPageW).gap(sidebarGap).items_start()
-                  .child(timelineCol)
-                  .child(this.renderSidebar(isPr, gh, mono, cx, false))
-              );
-            }
+            if (wideSidebar) return conv.child(timelineCol);
             return conv.child(
               v_flex().flex_none().w_full().max_w(maxPageW).gap(0)
                 .child(timelineCol)
@@ -1031,7 +949,7 @@ export default class GhView extends Base {
             );
           })
               // Commits tab
-              .when(this.tab === "commits", (cm) => cm.child(this.renderCommitsTab(gh, cx))))))
+              .when(this.tab === "commits", (cm) => cm.child(this.renderCommitsTab(gh, cx)))))))
       // Subtle transient error banner if a task checkbox API mutation fails
       .when(Boolean(this.taskError), (el) => el.child(
         h_flex().id("ghv-task-err").flex_none().w_full().px(16).py(8).gap(10).items_center()

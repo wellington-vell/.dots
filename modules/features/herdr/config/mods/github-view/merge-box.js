@@ -195,7 +195,8 @@ export const MergeBox = (Base) => class extends Base {
         .on_click((_e, cx2) => { this.mergeError = null; cx2.notify(); }).child("✕"));
   }
 
-  renderMergeBox(gh, mono, showAvatars, checks, failedChecks, pendingChecks, cx) {
+  // `side`: the narrow copy that stays beside the conversation, where buttons go below their text.
+  renderMergeBox(gh, mono, showAvatars, checks, failedChecks, pendingChecks, cx, side = false) {
     if (!this.pr) return null;
     const state = String(this.pr.state || (this.issue?.state || "open")).toUpperCase();
     const isDraft = Boolean(this.pr.isDraft);
@@ -262,6 +263,8 @@ export const MergeBox = (Base) => class extends Base {
         .child(svg(iconPath).size(15).text_color(iconColor));
 
     const rows = [];
+    const textW = side ? 160 : 0;
+    const wrap = (row) => (side ? row.flex_wrap() : row);
 
     // 1. Review decision row (OPEN PRs when branch protection / reviews apply)
     if (state === "OPEN" && reviewDecision) {
@@ -273,7 +276,7 @@ export const MergeBox = (Base) => class extends Base {
       rows.push(
         h_flex().id("ghv-mb-review").w_full().px(16).py(12).gap(12).items_center()
           .child(statusBadge(rv.bg, rv.icon, rv.fg, rv.border))
-          .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(v_flex().flex_1().min_w(textW).gap(2)
             .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child(rv.title))
             .child(div().text_size(12.5).text_color(gh.fgMuted).child(rv.sub)))
       );
@@ -308,7 +311,7 @@ export const MergeBox = (Base) => class extends Base {
         ), checks.length * 36);
       rows.push(
         v_flex().id("ghv-mb-checks").w_full()
-          .child(h_flex().id("ghv-checks-toggle").w_full().px(16).py(12).gap(12).items_center()
+          .child(wrap(h_flex().id("ghv-checks-toggle").w_full().px(16).py(12).gap(12).items_center())
             .cursor_pointer().hover((s) => s.bg(gh.surface))
             .on_click((_e, cx2) => this.toggleCollapsible("checks", this.showChecks, (v) => { this.showChecks = v; }, cx2))
             .child(failedChecks.length
@@ -318,7 +321,7 @@ export const MergeBox = (Base) => class extends Base {
                     .flex().items_center().justify_center()
                     .child(div().size(10).rounded(5).bg(gh.warnFg))
                 : statusBadge(gh.openBg, ICON.check, "#ffffff"))
-            .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(v_flex().flex_1().min_w(textW).gap(2)
               .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child(chkTitle))
               .child(div().text_size(12.5).text_color(gh.fgMuted).child(chkSub)))
             .child(div().flex_none().text_size(12).font_medium().text_color(gh.link)
@@ -330,9 +333,9 @@ export const MergeBox = (Base) => class extends Base {
     // 3. Draft notice row
     if (state === "OPEN" && isDraft) {
       rows.push(
-        h_flex().id("ghv-mb-draft").w_full().px(16).py(12).gap(12).items_center()
+        wrap(h_flex().id("ghv-mb-draft").w_full().px(16).py(12).gap(12).items_center())
           .child(statusBadge(gh.draftBg, ICON.prDraft, "#ffffff"))
-          .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(v_flex().flex_1().min_w(textW).gap(2)
             .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("This pull request is still a work in progress"))
             .child(div().text_size(12.5).text_color(gh.fgMuted).child("Draft pull requests cannot be merged.")))
           .when(hasWriteAccess, (el) => el.child(
@@ -360,9 +363,9 @@ export const MergeBox = (Base) => class extends Base {
 
         rows.push(
           v_flex().id("ghv-mb-conflict").w_full()
-            .child(h_flex().w_full().px(16).py(12).gap(12).items_start()
+            .child(wrap(h_flex().w_full().px(16).py(12).gap(12).items_start())
               .child(div().pt(2).child(statusBadge(gh.closedBg, ICON.x, "#ffffff")))
-              .child(v_flex().flex_1().min_w(0).gap(2)
+              .child(v_flex().flex_1().min_w(textW).gap(2)
                 .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("This branch has conflicts that must be resolved"))
                 .child(div().text_size(12.5).text_color(gh.fgMuted).child(`Resolve conflicts before merging into ${baseRef}.`))
                 .when(this.conflictFilesLoading, (el) => el.child(
@@ -408,7 +411,7 @@ export const MergeBox = (Base) => class extends Base {
             .child(div().flex_none().size(28).rounded(14).bg(gh.warnBg).border_1().border_color(`${gh.warnFg}66`)
               .flex().items_center().justify_center()
               .child(div().size(10).rounded(5).bg(gh.warnFg)))
-            .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(v_flex().flex_1().min_w(textW).gap(2)
               .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("Checking for ability to merge automatically…"))
               .child(div().text_size(12.5).text_color(gh.fgMuted).child("Hang in there while we check the branch's status.")))
         );
@@ -421,9 +424,9 @@ export const MergeBox = (Base) => class extends Base {
               ? "Merging can be performed automatically, though some checks did not succeed."
               : "Merging can be performed automatically.";
         rows.push(
-          h_flex().id("ghv-mb-clean").w_full().px(16).py(12).gap(12).items_center()
+          wrap(h_flex().id("ghv-mb-clean").w_full().px(16).py(12).gap(12).items_center())
             .child(statusBadge(gh.openBg, ICON.check, "#ffffff"))
-            .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(v_flex().flex_1().min_w(textW).gap(2)
               .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("No conflicts with base branch"))
               .child(div().text_size(12.5).text_color(gh.fgMuted).child(sub)))
             .when(isBehind && Boolean(this.prMeta?.viewerCanUpdateBranch), (el) => el.child(
@@ -444,9 +447,9 @@ export const MergeBox = (Base) => class extends Base {
         : "You're all set — the branch has been merged.";
       rows.push(
         v_flex().id("ghv-mb-merged").w_full().px(16).py(14).gap(10)
-          .child(h_flex().w_full().gap(12).items_center()
+          .child(wrap(h_flex().w_full().gap(12).items_center())
             .when(!showAvatars, (el) => el.child(statusBadge(gh.mergedBg, ICON.prMerged, "#ffffff")))
-            .child(v_flex().flex_1().min_w(0).gap(3)
+            .child(v_flex().flex_1().min_w(textW).gap(3)
               .child(div().text_size(14).font_semibold().text_color(gh.fgStrong).child("Pull request successfully merged and closed"))
               .child(div().text_size(12.5).text_color(gh.fgMuted).child(mergedSub)))
             .when(canDeleteBranch || this.isDotsRepo(), (el) => el.child(
@@ -477,7 +480,7 @@ export const MergeBox = (Base) => class extends Base {
       rows.push(
         h_flex().id("ghv-mb-closed").w_full().px(16).py(14).gap(12).items_center()
           .child(statusBadge(gh.closedBg, ICON.prClosed, "#ffffff"))
-          .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(v_flex().flex_1().min_w(textW).gap(2)
             .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child("Closed with unmerged commits"))
             .child(div().text_size(12.5).text_color(gh.fgMuted).child("This pull request is closed.")))
       );
@@ -569,11 +572,11 @@ export const MergeBox = (Base) => class extends Base {
 
       rows.push(
         v_flex().id("ghv-mb-stack").w_full()
-          .child(h_flex().id("ghv-mb-stack-toggle").w_full().px(16).py(12).gap(12).items_center()
+          .child(wrap(h_flex().id("ghv-mb-stack-toggle").w_full().px(16).py(12).gap(12).items_center())
             .cursor_pointer().hover((s) => s.bg(gh.surface))
             .on_click((_e, cx2) => this.toggleCollapsible("stack", this.stackExpanded, (v) => { this.stackExpanded = v; }, cx2))
             .child(stHeader.badge)
-            .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(v_flex().flex_1().min_w(textW).gap(2)
               .child(div().text_size(13.5).font_semibold().text_color(gh.fgStrong).child(stHeader.title))
               .child(div().text_size(12.5).text_color(gh.fgMuted).child(stHeader.sub)))
             .when(state === "OPEN" && isBehind && Boolean(this.prMeta?.viewerCanUpdateBranch), (el) => el.child(
@@ -632,7 +635,7 @@ export const MergeBox = (Base) => class extends Base {
                 .bg(this.mergeAdminBypass ? gh.accent : gh.canvas)
                 .flex().items_center().justify_center()
                 .when(this.mergeAdminBypass, (c) => c.child(svg(ICON.check).size(11).text_color("#ffffff"))))
-              .child(div().text_size(12).text_color(gh.fgMuted).child("Merge without waiting for requirements to be met (bypass branch protections)"))
+              .child(div().flex_1().min_w(0).text_size(12).text_color(gh.fgMuted).child("Merge without waiting for requirements to be met (bypass branch protections)"))
           ))
           // Standard merge button bar
           .when(!this.mergeConfirming, (el) => el.child(
@@ -667,7 +670,7 @@ export const MergeBox = (Base) => class extends Base {
                       .child(svg(ICON.chevronDown).size(14).text_color(canMerge ? "#ffffff" : gh.fgSubtle))
                   )))
                 .when(!isInStack || canMerge || !downstackBlocked, (hint) => hint.child(
-                  div().flex_1().min_w(0).text_size(12.5).text_color(gh.fgMuted).child(disabledReason)
+                  div().flex_1().min_w(textW).text_size(12.5).text_color(gh.fgMuted).child(disabledReason)
                 )))
               // Inline merge strategy selector when dropdown is open
               .when(this.showMergeMenu && allowedMethods.length > 1, (menu) => menu.child(
@@ -684,7 +687,7 @@ export const MergeBox = (Base) => class extends Base {
                       })
                       .child(div().flex_none().w(14).pt(2)
                         .when(selected, (c) => c.child(svg(ICON.check).size(13).text_color(gh.fgStrong))))
-                      .child(v_flex().flex_1().min_w(0).gap(2)
+                      .child(v_flex().flex_1().min_w(textW).gap(2)
                         .child(div().text_size(12.5).font_semibold().text_color(gh.fgStrong).child(m.shortDesc))
                         .child(div().text_size(11.5).text_color(gh.fgMuted).child(m.desc)));
                   }))
@@ -708,12 +711,12 @@ export const MergeBox = (Base) => class extends Base {
                     .bg(this.mergeDeleteBranch ? gh.accent : gh.canvas)
                     .flex().items_center().justify_center()
                     .when(this.mergeDeleteBranch, (c) => c.child(svg(ICON.check).size(11).text_color("#ffffff"))))
-                  .child(div().text_size(12).text_color(gh.fgMuted).child(`Delete branch ${headRef} after merging`))
+                  .child(div().flex_1().min_w(0).text_size(12).text_color(gh.fgMuted).child(`Delete branch ${headRef} after merging`))
               ))
               .when(!isInStack && Boolean(this.repoMergeMeta?.deleteBranchOnMerge), (note) => note.child(
                 div().text_size(11.5).text_color(gh.fgMuted).child("Head branch will be deleted automatically by repository settings.")
               ))
-              .child(h_flex().gap(8).items_center()
+              .child(wrap(h_flex().gap(8).items_center())
                 .child(div().id("ghv-merge-go").px(14).h(32).rounded(6).flex().items_center().justify_center()
                   .bg(gh.openBg).border_1().border_color(gh.openBg)
                   .text_size(13).font_semibold().text_color("#ffffff")
@@ -734,12 +737,13 @@ export const MergeBox = (Base) => class extends Base {
       );
     }
 
-    const card = v_flex().id("ghv-merge-box").flex_1().min_w(0).rounded(6)
+    const card = (side ? v_flex().id("ghv-merge-side").flex_none().w_full() : v_flex().id("ghv-merge-box").flex_1().min_w(0)).rounded(6)
       .border_1().border_color(cardBorder).bg(gh.canvas).overflow_hidden()
       .children(rows.map((row, ri) =>
         div().w_full().when(ri > 0, (el) => el.border_t(1).border_color(gh.borderMuted)).child(row)
       ));
 
+    if (side) return card;
     const connector = state === "MERGED"
       ? div().flex_none().w_full().h(12)
       : div().flex_none().w_full().pl(showAvatars ? 64 : 24).h(20)
