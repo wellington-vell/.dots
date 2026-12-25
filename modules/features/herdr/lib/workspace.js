@@ -411,6 +411,16 @@ function pickBranchWorktree(porcelain, branch) {
   return null;
 }
 
+// The worktree that stands for a bare hub: the one on the hub's own branch. null when
+// `cwd` is in no repository, or no worktree has that branch checked out.
+export async function hubWorktree(cwd, on = null) {
+  const hub = await resolveGitRepo(cwd, on);
+  if (!hub) return null;
+  const git = (args) => exec("git", [...GIT_READ, ...args], { cwd: hub, on, timeout: 8_000 }).catch(() => null);
+  const [head, list] = await Promise.all([git(["symbolic-ref", "--short", "-q", "HEAD"]), git(["worktree", "list", "--porcelain"])]);
+  return head?.code === 0 && list?.code === 0 ? pickBranchWorktree(list.stdout, head.stdout.trim()) : null;
+}
+
 // Where `git pull` can run for a bare hub: it needs a work tree, so the one that
 // has the hub's branch checked out. Throws when there is none.
 async function barePullFolder(cwd, on, branch) {

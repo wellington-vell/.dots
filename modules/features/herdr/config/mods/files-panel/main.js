@@ -6,7 +6,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { exec, readTextFile, theme, settings, window, props, home } from "herdr";
 import { isLightTheme, folderIcon, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
-import { location, refreshDue, resolveGitRoot, watchRoot } from "./lib/workspace.js";
+import { hubWorktree, location, refreshDue, resolveGitRoot, watchRoot } from "./lib/workspace.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -438,7 +438,12 @@ export default class Files extends View {
         }
         const repoRoot = await topPromise;
         if (!this.current(context)) return;
-        const nextNesting = await loadNestingConfig(cwd, repoRoot, on);
+        // A bare hub has no files of its own: its settings are in the worktree on its branch.
+        if (!repoRoot && (force || !context.hubTree)) {
+          context.hubTree = await hubWorktree(cwd, on);
+          if (!this.current(context)) return;
+        }
+        const nextNesting = await loadNestingConfig(cwd, repoRoot ?? context.hubTree, on);
         if (!this.current(context)) return;
         if (nextNesting.sig !== this.nesting.sig) {
           this.nesting = nextNesting;

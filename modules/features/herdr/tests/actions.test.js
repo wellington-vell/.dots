@@ -1598,3 +1598,45 @@ test("bare-repo hub: pull runs in the worktree on the hub's branch, from the cha
   assert.equal(pulls.length, 0);
   assert.match(herdr.log.notified.at(-1)?.body ?? "", /No worktree has main checked out/);
 });
+
+test("files-panel: a bare hub nests files by the settings of the worktree on its branch", async () => {
+  const hub = "/src/nest-hub";
+  const settingsFor = (pattern) => JSON.stringify({
+    "explorer.fileNesting.enabled": true,
+    "explorer.fileNesting.expand": false,
+    "explorer.fileNesting.patterns": { "package.json": pattern },
+  });
+  const listings = { [hub]: "d\0main\0", [`${hub}/main`]: "f\0package.json\0f\0turbo.json\0f\0README.md\0" };
+  const m = await mount("files-panel", {
+    over: {
+      spaces: [{ id: "sp0", name: "nest-hub", folder: hub, active: true, tabs: [{ id: "t0", active: true, title: "sh", panes: 1 }] }],
+      panes: [{ pane: "p0", tab: "t0", cwd: hub, active: true, focused: true }],
+      shared: { "hub.focus": { space: "sp0", tab: "t0", pane: "p0", cwd: hub } },
+      files: {
+        [`${hub}/main/.vscode/settings.json`]: settingsFor("*.json"),
+        [`${hub}/feat/.vscode/settings.json`]: settingsFor("*.md"),
+      },
+      exec: async (cmd, args) => {
+        if (cmd === "sh" && listings[args[3]]) return { code: 0, stdout: listings[args[3]], stderr: "" };
+        if (args.includes("--show-toplevel")) return { code: 128, stdout: "", stderr: "fatal: this operation must be run in a work tree\n" };
+        if (args.includes("--git-common-dir")) return { code: 0, stdout: `${hub}/.git\n`, stderr: "" };
+        if (args.includes("symbolic-ref")) return { code: 0, stdout: "main\n", stderr: "" };
+        if (args.includes("worktree")) {
+          return { code: 0, stdout: `worktree ${hub}\nbare\n\nworktree ${hub}/feat\nHEAD 1\nbranch refs/heads/feat\n\nworktree ${hub}/main\nHEAD 2\nbranch refs/heads/main\n\n`, stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    },
+  });
+  const until = async (done) => {
+    for (let i = 0; i < 400 && !done(); i++) await new Promise((r) => setTimeout(r, 5));
+    assert.ok(done(), `timed out: ${done}`);
+  };
+  await until(() => m.view.nesting.enabled && !m.view.loading);
+  clickId(m.render(), "file-main", m.cx);
+  await until(() => byId(m.render(), "file-main/package.json"));
+  const tree = m.render();
+  assert.ok(byId(tree, "nest-main/package.json"), "package.json should hold nested files");
+  assert.equal(byId(tree, "file-main/turbo.json"), undefined, "turbo.json should be folded under package.json");
+  assert.ok(byId(tree, "file-main/README.md"), "another worktree's patterns must not apply");
+});
