@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import * as herdr from "herdr";
 import { NOW } from "./fixture.js";
+import { reading } from "./count-fs.js";
 
 const root = new URL("../../", import.meta.url);
 const json = (path) => JSON.parse(readFileSync(new URL(path, root), "utf8"));
@@ -9,7 +10,10 @@ export const hubLayout = json("config/layouts/hub.json");
 export const keyBindings = Object.entries(json("config/keys.json")).flatMap(([section, binds]) =>
   Object.entries(binds).map(([keys, action]) => ({ section, keys, action: typeof action === "string" ? action : action.command })));
 
-export const flush = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)); };
+// Lets what was started finish: 12 turns in a row with no file being read or written.
+export const flush = async () => {
+  for (let quiet = 0; quiet < 12; quiet = reading() ? 0 : quiet + 1) await new Promise((r) => setImmediate(r));
+};
 
 let now = NOW;
 Date.now = () => now;
