@@ -7,6 +7,9 @@ import { execGh, execGhAll } from "./gh-client.js";
 
 export const PREFETCH_TTL_MS = 45_000;
 export const REOPEN_FRESH_MS = 10_000;
+// How long the pointer rests on a row before its item is fetched: moving across a list, it stays on each
+// one a moment, and every fetch takes a program and half a dozen requests.
+export const HOVER_DELAY_MS = 300;
 const TOKEN_TTL_MS = 5 * 60_000;
 const MAX_ENTRIES = 30;
 const MAX_PREFETCH_INFLIGHT = 2;

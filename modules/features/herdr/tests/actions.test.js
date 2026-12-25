@@ -692,16 +692,16 @@ test("github-panel hover prefetch warms github-view and reopening an issue tab r
   const hover378 = row378.calls.find(([n]) => n === "on_hover")?.[1]?.[0];
   assert.ok(hover386 && hover378, "expected on_hover prefetch handlers");
 
-  // Brief hover (<120ms) then moving away cancels prefetch without spawning gh.
+  // Passing over a row (<300ms) cancels prefetch without spawning gh.
   hover378(true, m.cx);
-  await m.advance(60);
+  await m.advance(200);
   hover378(false, m.cx);
-  await m.advance(120);
+  await m.advance(300);
   assert.equal(issueFetchCount, 0);
 
-  // Sustained hover (>=120ms) on #386 prefetches its live bundle.
+  // Resting (>=300ms) on #386 prefetches its live bundle.
   hover386(true, m.cx);
-  await m.advance(150);
+  await m.advance(320);
   await flush();
   assert.equal(issueFetchCount, 1);
   assert.ok(getFreshPrefetch(repoEntry.name, "issue", 386), "expected warm prefetch cache entry for #386");

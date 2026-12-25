@@ -1,88 +1,28 @@
-// This computer's CPU, GPU, temperature, memory, and root disk usage (Linux): nothing kept running.
+// This computer's CPU, GPU, temperature, memory, and root disk usage (Linux).
+//
+// Starting a program stalls the window, so one takes many readings and leaves each in a file, which costs
+// nothing to read. It ends by itself after ROUNDS, or as soon as the app is gone.
 
-import { exec } from "herdr";
+import * as fs from "fs/promises";
+import { appHome, exec } from "herdr";
 import { summarizeDevTools } from "./lib/system-feed.js";
 
-// Default interval (seconds) each CPU reading averages over; actual delta between samples is reported dynamically.
+// Seconds between readings, which is also what each CPU reading averages over; the actual time is reported.
 export const WINDOW = 15;
-// Cache GPU telemetry (nvidia-smi is heavy) and probe misses so we don't shell out on every sample.
-const GPU_EVERY = 30_000;
-const GPU_RETRY_MISS = 60_000;
-let gpuCache = { at: 0, value: null };
-let gpuMissAt = 0;
+const ROUNDS = 20;
+// Behind other windows, one reading at a time and less often.
+const INACTIVE_MS = 45_000;
+// A little over WINDOW: with no newer reading by then, nothing is taking them.
+const STALE_MS = 20_000;
 
-const GPU_SYSFS_SCRIPT = `
-for card in /sys/class/drm/card*/device; do
-  [ -r "$card/gpu_busy_percent" ] || continue
-  busy=$(cat "$card/gpu_busy_percent" 2>/dev/null || echo "")
-  [ -n "$busy" ] || continue
-  vused=$(cat "$card/mem_info_vram_used" 2>/dev/null || echo 0)
-  vtot=$(cat "$card/mem_info_vram_total" 2>/dev/null || echo 0)
-  gtemp=0
-  for h in "$card"/hwmon/hwmon*; do
-    [ -r "$h/temp1_input" ] && { gtemp=$(cat "$h/temp1_input" 2>/dev/null || echo 0); break; }
-  done
-  printf '%s %s %s %s\\n' "$busy" "$vused" "$vtot" "$gtemp"
-  exit 0
-done
-exit 1
-`;
+// herdr-perf (in its own repository) tells a program meant to stay by the script's first line.
+export const PROC_SCRIPT = `# resident
+import glob, json, os, subprocess, sys, time
 
-const gpuDue = (now) => !(gpuCache.value && now - gpuCache.at < GPU_EVERY) && !(gpuMissAt && now - gpuMissAt < GPU_RETRY_MISS);
-
-// `nv` is what nvidia-smi said, or empty.
-async function readGpu(nv) {
-  if (nv) {
-    const line = nv.split("\n")[0];
-    const parts = line.split(",").map((s) => s.trim());
-    const util = Number(parts[1]);
-    if (Number.isFinite(util)) {
-      const usedMb = Number(parts[2]) || 0;
-      const totalMb = Number(parts[3]) || 0;
-      const temp = Number(parts[4]);
-      gpuMissAt = 0;
-      const val = {
-        gpu: Math.max(0, Math.min(100, Math.round(util))),
-        gpuName: parts[0] || "GPU",
-        gpuTemp: Number.isFinite(temp) && temp > 0 ? Math.round(temp) : null,
-        vramUsedGb: totalMb > 0 ? usedMb / 1024 : null,
-        vramTotalGb: totalMb > 0 ? totalMb / 1024 : null,
-        vramPct: totalMb > 0 ? Math.max(0, Math.min(100, Math.round((usedMb / totalMb) * 100))) : null,
-      };
-      gpuCache = { at: Date.now(), value: val };
-      return val;
-    }
-  }
-  const sysfs = await exec("sh", ["-c", GPU_SYSFS_SCRIPT], { timeout: 2_000 }).catch(() => null);
-  if (sysfs?.code === 0 && sysfs.stdout.trim()) {
-    const [busyRaw, vUsedRaw, vTotRaw, gTempRaw] = sysfs.stdout.trim().split(/\s+/);
-    const util = Number(busyRaw);
-    if (Number.isFinite(util)) {
-      const vUsed = Number(vUsedRaw) || 0;
-      const vTot = Number(vTotRaw) || 0;
-      const gTempMilli = Number(gTempRaw) || 0;
-      gpuMissAt = 0;
-      const val = {
-        gpu: Math.max(0, Math.min(100, Math.round(util))),
-        gpuName: "GPU",
-        gpuTemp: gTempMilli > 0 ? Math.round(gTempMilli / 1000) : null,
-        vramUsedGb: vTot > 0 ? vUsed / (1024 ** 3) : null,
-        vramTotalGb: vTot > 0 ? vTot / (1024 ** 3) : null,
-        vramPct: vTot > 0 ? Math.max(0, Math.min(100, Math.round((vUsed / vTot) * 100))) : null,
-      };
-      gpuCache = { at: Date.now(), value: val };
-      return val;
-    }
-  }
-  gpuMissAt = Date.now();
-  gpuCache = { at: 0, value: null };
-  return null;
-}
-
-const PROC_SCRIPT = `
-import glob, json, os, sys, time
-
-bootstrap = float(sys.argv[1])
+out_path, every, rounds = sys.argv[1], float(sys.argv[2]), int(sys.argv[3])
+bootstrap = 0.5
+gpu_every = 30.0
+app = os.getppid()
 self_pid = os.getpid()
 page_kb = os.sysconf("SC_PAGE_SIZE") / 1024.0
 run_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
@@ -243,67 +183,118 @@ def save_cur(t, i, ticks):
     except OSError:
         pass
 
-# From here rather than from the app: it is large, so each program it starts costs it far more.
-gpu = None
-if "gpu" in sys.argv[2:]:
-    import subprocess
+def gpu_nvidia():
     try:
-        gpu = subprocess.Popen(
+        r = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    except OSError:
-        pass
+            capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    line = r.stdout.strip().split("\\n")[0] if r.returncode == 0 else ""
+    return line or None
 
-def gpu_reading():
-    if gpu is None:
-        return ""
+# The same line from an AMD card's files.
+def gpu_sysfs():
+    def num(path):
+        try:
+            with open(path, "r") as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
+            return None
+    for card in sorted(glob.glob("/sys/class/drm/card*/device")):
+        busy = num(f"{card}/gpu_busy_percent")
+        if busy is None:
+            continue
+        mb = 1024 * 1024
+        used, total = num(f"{card}/mem_info_vram_used") or 0, num(f"{card}/mem_info_vram_total") or 0
+        temps = [t for t in map(num, sorted(glob.glob(f"{card}/hwmon/hwmon*/temp1_input"))) if t is not None]
+        return f"GPU, {busy}, {used / mb}, {total / mb}, {round(temps[0] / 1000) if temps else 0}"
+    return None
+
+# Readable by the user alone: it has the command lines of what is running.
+def write_out(reading):
+    tmp = f"{out_path}.{self_pid}.tmp"
     try:
-        out = gpu.communicate(timeout=3)[0]
-        return out.strip() if gpu.returncode == 0 else ""
-    except subprocess.TimeoutExpired:
-        gpu.kill()
-        return ""
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(reading, f, separators=(",", ":"))
+        os.replace(tmp, out_path)
+    except OSError as e:
+        sys.exit(f"could not save the reading: {e}")
+
+def app_gone():
+    return os.getppid() != app
 
 prev = load_prev()
 if prev is not None:
-    t1, i1, p1, win_sec = prev
+    t1, i1, ticks, win_sec = prev
 else:
     t1, i1 = cpu_stat()
-    p1 = proc_ticks()
+    ticks = proc_ticks()
     time.sleep(bootstrap)
     win_sec = bootstrap
 
-t2, i2 = cpu_stat()
-dt = max(1, t2 - t1)
-di = max(0, i2 - i1)
-gpu_text = gpu_reading()
-mem_total, mem_avail = mem_info()
-disk_total, disk_used = disk_info()
-procs, cur_ticks = proc_snap(p1, dt)
-save_cur(t2, i2, cur_ticks)
-print(json.dumps({
-    "dt": dt,
-    "di": di,
-    "windowSec": max(1, round(win_sec)),
-    "memTotalKb": mem_total,
-    "memAvailKb": mem_avail,
-    "diskTotalKb": disk_total,
-    "diskUsedKb": disk_used,
-    "psi": mem_psi(),
-    "cpuTempMilli": cpu_temp_milli(),
-    "gpu": gpu_text,
-    "procs": procs,
-}))
+os.makedirs(os.path.dirname(out_path), exist_ok=True)
+gpu, gpu_at = None, None
+for n in range(rounds):
+    if n:
+        time.sleep(every)
+        if app_gone():
+            break
+    began = time.monotonic()
+    if n:
+        win_sec = began - last
+    last = began
+    t2, i2 = cpu_stat()
+    dt = max(1, t2 - t1)
+    di = max(0, i2 - i1)
+    procs, ticks = proc_snap(ticks, dt)
+    save_cur(t2, i2, ticks)
+    t1, i1 = t2, i2
+    # nvidia-smi is heavy: what it said holds for a while.
+    if gpu_at is None or began - gpu_at >= gpu_every - 1:
+        gpu, gpu_at = gpu_nvidia() or gpu_sysfs(), began
+    mem_total, mem_avail = mem_info()
+    disk_total, disk_used = disk_info()
+    write_out({
+        "at": int(time.time() * 1000),
+        "dt": dt,
+        "di": di,
+        "windowSec": max(1, round(win_sec)),
+        "memTotalKb": mem_total,
+        "memAvailKb": mem_avail,
+        "diskTotalKb": disk_total,
+        "diskUsedKb": disk_used,
+        "psi": mem_psi(),
+        "cpuTempMilli": cpu_temp_milli(),
+        "gpu": gpu,
+        "procs": procs,
+    })
+if app_gone():
+    try:
+        os.unlink(out_path)
+    except OSError:
+        pass
 `;
+
+// "name, busy %, MB used, MB in all, °C", or null.
+function readGpu(line) {
+  const [name, busy, used, total, degrees] = String(line ?? "").split(",").map((s) => s.trim());
+  const util = Number(busy || NaN), usedMb = Number(used) || 0, totalMb = Number(total) || 0, temp = Number(degrees);
+  if (!Number.isFinite(util)) return null;
+  return {
+    gpu: Math.max(0, Math.min(100, Math.round(util))),
+    gpuName: name || "GPU",
+    gpuTemp: temp > 0 ? Math.round(temp) : null,
+    vramUsedGb: totalMb > 0 ? usedMb / 1024 : null,
+    vramTotalGb: totalMb > 0 ? totalMb / 1024 : null,
+    vramPct: totalMb > 0 ? Math.max(0, Math.min(100, Math.round((usedMb / totalMb) * 100))) : null,
+  };
+}
 
 // As fine as the meter shows; anything finer would make every reading look new.
 const tenth = (gb) => (gb === null ? null : Math.round(gb * 10) / 10);
 
-export async function sample() {
-  const askGpu = gpuDue(Date.now());
-  const r = await exec("python3", ["-c", PROC_SCRIPT, "0.5", ...(askGpu ? ["gpu"] : [])], { timeout: 6_000 });
-  if (r.code !== 0) throw new Error("proc sampling failed");
-  const parsed = JSON.parse(r.stdout || "{}");
+function summarize(parsed) {
   const dTotal = Number(parsed.dt), dIdle = Number(parsed.di);
   const totalKb = Number(parsed.memTotalKb), availKb = Number(parsed.memAvailKb);
   if (!dTotal || !totalKb) throw new Error("proc gave no reading");
@@ -323,7 +314,7 @@ export async function sample() {
   const disk = diskTotalKb > 0 ? Math.max(0, Math.min(100, Math.round((diskUsedKb / diskTotalKb) * 100))) : null;
   const diskUsedGb = diskTotalKb > 0 ? diskUsedKb / (1024 * 1024) : null;
   const diskTotalGb = diskTotalKb > 0 ? diskTotalKb / (1024 * 1024) : null;
-  const gpuInfo = askGpu ? await readGpu(parsed.gpu) : gpuCache.value;
+  const gpuInfo = readGpu(parsed.gpu);
   return {
     cpu,
     cpuExact,
@@ -344,4 +335,41 @@ export async function sample() {
     window: Number(parsed.windowSec) || WINDOW,
     devTools,
   };
+}
+
+export class Sampler {
+  constructor() {
+    this.path = `${appHome()}/data/status-bar/system.json`;
+    this.running = false;
+    this.startedAt = 0;
+    this.failed = false;
+    this.at = 0; // of the last reading handed out
+  }
+
+  // The newest reading, once: undefined when it was handed out before, null when none can be taken.
+  // Sees to it that there will be a next one; `onStart` hears when that took a program.
+  async next(active, onStart = () => {}) {
+    const raw = await fs.readFile(this.path, "utf8").then(JSON.parse).catch(() => null);
+    const now = Date.now(), at = Number(raw?.at) || 0, age = Math.abs(now - at);
+    // Another copy's program may still be at it (this mod was reloaded): the file tells.
+    if (!this.running && age >= (active ? STALE_MS : INACTIVE_MS) && now - this.startedAt >= WINDOW * 1000) {
+      this.start(active ? ROUNDS : 1);
+      onStart();
+    }
+    if (age < INACTIVE_MS && at !== this.at) {
+      this.at = at;
+      this.failed = false;
+      return summarize(raw);
+    }
+    return this.failed ? null : undefined;
+  }
+
+  async start(rounds) {
+    this.running = true;
+    this.startedAt = Date.now();
+    const r = await exec("python3", ["-c", PROC_SCRIPT, this.path, String(WINDOW), String(rounds)],
+      { timeout: (rounds * (WINDOW + 5) + 10) * 1000 }).catch(() => null);
+    this.running = false;
+    this.failed = r?.code !== 0;
+  }
 }

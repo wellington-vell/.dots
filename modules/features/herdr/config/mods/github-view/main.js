@@ -17,7 +17,7 @@ import { ago, openExternal as openUrl } from "./lib/rich/util.js";
 import { ghTabs, ghTabKey, ghOpenRequests, ghItemOpenKey, openGhTab, openGhInsightsTab, openLinearTab } from "./lib/issue-tabs.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
 import { published } from "./lib/published.js";
-import { REOPEN_FRESH_MS, prefetchGhItem, ghPrefetchKey } from "./lib/gh-prefetch.js";
+import { HOVER_DELAY_MS, REOPEN_FRESH_MS, prefetchGhItem, ghPrefetchKey } from "./lib/gh-prefetch.js";
 import { execGh } from "./lib/gh-client.js";
 import { countChecks, mutationReader, togglePin } from "./lib/github-store.js";
 import { findAgents, lastKnownAgents, openAgentPicker } from "./lib/agent-launcher.js";
@@ -443,7 +443,7 @@ export default class GhView extends Base {
     });
   }
 
-  scheduleHoverPrefetch(kind, item, cx, delayMs = 120) {
+  scheduleHoverPrefetch(kind, item, cx, delayMs = HOVER_DELAY_MS) {
     if (checking() || !item?.repoName || !item?.number) return;
     const key = ghPrefetchKey(item.repoName, kind, item.number);
     if (!key) return;

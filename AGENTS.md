@@ -281,6 +281,7 @@ read (`panes()`, `shared()`, `keys()`, …) also copies the whole value, so:
 `exec()` and `hc()` fork the whole app, which stalls its window for 25-30 ms per program once it is large,
 one after the other. So read local files with `fs/promises` (home folder only), ask git only when a ref moved
 (`track()` in space-list), and start several programs from one shell (`execGhAll()` in `lib/gh-client.js`).
+What is read again and again takes one program that stays and leaves its readings in a file (`status-bar/system.js`).
 `tests/spawns.test.js` counts them.
 
 Mods don't open one another's insides or write one another's keys. What several need is in `lib/`: git

@@ -120,9 +120,9 @@ query($owner:String!, $name:String!) {
 """
 
 GQL_OPEN_PRS = f"""
-query($owner:String!, $name:String!, $first:Int!, $after:String) {{
+query($owner:String!, $name:String!, $first:Int!, $after:String, $dir:OrderDirection = DESC) {{
   repository(owner:$owner, name:$name) {{
-    pullRequests(states:OPEN, first:$first, after:$after, orderBy:{{field:CREATED_AT, direction:DESC}}) {{
+    pullRequests(states:OPEN, first:$first, after:$after, orderBy:{{field:CREATED_AT, direction:$dir}}) {{
       totalCount
       pageInfo {{ hasNextPage endCursor }}
       nodes {{ {PR_OPEN_FIELDS} }}
@@ -166,14 +166,14 @@ query($owner:String!, $name:String!, $first:Int!, $after:String) {{
 """
 
 GQL_DELTA_BOTH = f"""
-query($owner:String!, $name:String!, $prFirst:Int!, $issFirst:Int!) {{
+query($owner:String!, $name:String!, $prFirst:Int!, $issFirst:Int!, $since:DateTime!) {{
   repository(owner:$owner, name:$name) {{
     openIssues: issues(states:OPEN) {{ totalCount }}
     pullRequests(first:$prFirst, orderBy:{{field:UPDATED_AT, direction:DESC}}) {{
       pageInfo {{ hasNextPage endCursor }}
       nodes {{ {PR_HISTORY_FIELDS} }}
     }}
-    issues(first:$issFirst, orderBy:{{field:UPDATED_AT, direction:DESC}}) {{
+    issues(first:$issFirst, filterBy:{{since:$since}}, orderBy:{{field:UPDATED_AT, direction:DESC}}) {{
       pageInfo {{ hasNextPage endCursor }}
       nodes {{ {ISSUE_FIELDS} }}
     }}
@@ -938,25 +938,45 @@ def sync_repo_meta(conn: sqlite3.Connection, owner: str, name: str, cwd: str | N
     return meta_obj
 
 
+# GitHub takes about a second for every 15 open PRs with their checks, however they are paged.
+OPEN_PRS_PAGE = 30
+
+
 def _fetch_open_prs(
-    owner: str, name: str, cwd: str | None, max_pages: int = 5
+    owner: str, name: str, cwd: str | None, max_pages: int = 9, expected: int = 0
 ) -> tuple[int, list[dict[str, Any]]]:
-    open_prs: list[dict[str, Any]] = []
-    pr_total = 0
-    cursor = None
-    for _ in range(max_pages):
+    """All open PRs and how many GitHub says there are. A page is only reached through the one before,
+    so when more than one is `expected`, the list is read from both ends at once."""
+
+    def page(direction: str, cursor: str | None = None) -> dict[str, Any]:
         parsed = run_graphql(
-            GQL_OPEN_PRS, {"owner": owner, "name": name, "first": 50, "after": cursor}, cwd=cwd
+            GQL_OPEN_PRS,
+            {"owner": owner, "name": name, "first": OPEN_PRS_PAGE, "after": cursor, "dir": direction},
+            cwd=cwd,
         )
-        pr_conn = ((parsed.get("data") or {}).get("repository") or {}).get("pullRequests") or {}
-        pr_total = int(pr_conn.get("totalCount") or 0)
-        nodes = [n for n in (pr_conn.get("nodes") or []) if n]
-        open_prs.extend(normalize_pr(n) for n in nodes)
-        pi = pr_conn.get("pageInfo") or {}
-        if not pi.get("hasNextPage") or not pi.get("endCursor"):
+        return ((parsed.get("data") or {}).get("repository") or {}).get("pullRequests") or {}
+
+    found: dict[int, dict[str, Any]] = {}
+
+    def keep(conn: dict[str, Any]) -> None:
+        for n in conn.get("nodes") or []:
+            if n:
+                found.setdefault(n["number"], normalize_pr(n))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        oldest = pool.submit(page, "ASC") if expected > OPEN_PRS_PAGE else None
+        newest = page("DESC")
+        keep(newest)
+        if oldest is not None:
+            keep(oldest.result())
+    total = int(newest.get("totalCount") or 0)
+    for _ in range(max_pages - 1):
+        pi = newest.get("pageInfo") or {}
+        if len(found) >= total or not pi.get("hasNextPage") or not pi.get("endCursor"):
             break
-        cursor = pi["endCursor"]
-    return pr_total, open_prs
+        newest = page("DESC", pi["endCursor"])
+        keep(newest)
+    return total, list(found.values())
 
 
 def _fetch_open_issues(
@@ -1055,9 +1075,12 @@ def _fetch_delta_combined(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, bool]:
     """Fetch first page of recently updated PRs + issues + open issue count in one GraphQL call.
     The last value is False when `max_pages` left out some of what changed since `since_ms`."""
+    # Between two syncs a few minutes apart hardly a PR changes, and each one listed takes time.
+    lately = now_ms() - since_ms < 15 * 60_000
+    since = datetime.fromtimestamp(since_ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     parsed = run_graphql(
         GQL_DELTA_BOTH,
-        {"owner": owner, "name": name, "prFirst": 30, "issFirst": 30},
+        {"owner": owner, "name": name, "prFirst": 8 if lately else 30, "issFirst": 30, "since": since},
         cwd=cwd,
     )
     repo = (parsed.get("data") or {}).get("repository") or {}
@@ -1991,9 +2014,11 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 or (now_ms() - open_iss_synced) > 30 * 60_000
             )
 
+            pr_expected = int(get_meta(conn, "pr_open_total", "0") or 0)
+
             # Run independent GitHub API queries concurrently; keep all SQLite writes on the main thread.
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                open_pr_fut = pool.submit(_fetch_open_prs, owner, name, args.cwd)
+                open_pr_fut = pool.submit(_fetch_open_prs, owner, name, args.cwd, expected=pr_expected)
                 open_iss_fut = (
                     pool.submit(_fetch_open_issues, owner, name, args.cwd) if need_full_open_issues else None
                 )

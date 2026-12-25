@@ -505,6 +505,43 @@ class CacheFiles(Temporary):
             self.assertTrue(json.loads(self.main("sync", "--repo", "a/b", "--mode", "backfill")[1])["backfillDone"])
         self.assertEqual(json.loads(self.main("stats", "--repo", "a/b")[1])["counts"], {"issue:CLOSED": 300, "pr:CLOSED": 300})
 
+    def test_open_pull_requests_are_read_from_both_ends_when_one_page_is_not_enough(self):
+        prs = [node(i, f"pr {i}") for i in range(1, 101)]
+        asked = []
+
+        def graphql(_query, variables, **_kw):
+            asked.append((variables["dir"], variables["after"]))
+            start, items = int(variables["after"] or 0), prs if variables["dir"] == "ASC" else prs[::-1]
+            end = start + variables["first"]
+            page = {"totalCount": len(prs), "pageInfo": {"hasNextPage": end < len(prs), "endCursor": str(end)}, "nodes": items[start:end]}
+            return {"data": {"repository": {"pullRequests": page}}}
+
+        def read(count, expected):
+            del prs[count:]
+            asked.clear()
+            total, found = cache._fetch_open_prs("a", "b", None, expected=expected)
+            self.assertEqual((total, sorted(p["number"] for p in found)), (count, list(range(1, count + 1))))
+            return sorted(asked, key=str)
+
+        with mock.patch.object(cache, "run_graphql", graphql):
+            self.assertEqual(read(100, 100), [("ASC", None), ("DESC", "30"), ("DESC", "60"), ("DESC", None)])
+            self.assertEqual(read(53, 53), [("ASC", None), ("DESC", None)])
+            self.assertEqual(read(40, 0), [("DESC", "30"), ("DESC", None)])
+            self.assertEqual(read(9, 9), [("DESC", None)])
+
+    def test_a_sync_minutes_after_the_last_asks_for_little(self):
+        asked = []
+
+        def graphql(_query, variables, **_kw):
+            asked.append(variables)
+            return {"data": {"repository": {}}}
+
+        now = 1_760_000_000_000
+        with mock.patch.object(cache, "run_graphql", graphql), mock.patch.object(cache, "now_ms", return_value=now):
+            cache._fetch_delta_combined("a", "b", now - 180_000, None)
+            cache._fetch_delta_combined("a", "b", now - 86_400_000, None)
+        self.assertEqual([(v["prFirst"], v["since"]) for v in asked], [(8, "2025-10-09T08:50:20Z"), (30, "2025-10-08T08:53:20Z")])
+
     def test_an_older_answer_does_not_replace_a_newer_row(self):
         at = lambda title, day: cache.normalize_issue(node(1, title, updatedAt=f"2026-01-0{day}T00:00:00Z"))
         path = self.make("a/b", [at("edited", 5)])

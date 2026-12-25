@@ -10,15 +10,15 @@ import { LinearSync } from "./linear-sync.js";
 import { UsageSync } from "./usage-sync.js";
 import { Prefix } from "./prefix.js";
 import { same } from "./same.js";
-import { WINDOW, sample } from "./system.js";
+import { WINDOW, Sampler } from "./system.js";
 import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
 import { rebuildNixos } from "./lib/nixos.js";
 import { shortcuts } from "./lib/shortcuts.js";
 import { publishTerminals } from "./lib/terminals-feed.js";
 import { hydrateTelemetry, publishReading, recordTelemetry, serializeTelemetry } from "./lib/system-feed.js";
 
-const SYSTEM_ACTIVE_MS = 15_000;
-const SYSTEM_INACTIVE_MS = 45_000;
+// How often to look for a new reading, which is only a file (system.js takes one every 15 seconds).
+const SYSTEM_LOOK_MS = 5_000;
 
 function snippet(text) {
   const lines = (text ?? "").split("\n")
@@ -34,13 +34,13 @@ export default class CcStatus extends View {
     this.settingsPath = `${appHome()}/hub.json`;
     this.settingsHandled = shared("hub.settings.update")?.at ?? 0;
     this.reading = new Set();
+    this.sampler = new Sampler();
     const settings = () => this.settings;
     this.github = new GithubSync(settings);
     this.linear = new LinearSync();
     this.limits = new UsageSync(settings);
     this.prefix = new Prefix(cx);
     this.telemetrySavedAt = 0;
-    this.lastSystemAt = 0;
     try {
       const saved = JSON.parse(localStorage.getItem("telemetry.v1") || "null");
       if (saved) hydrateTelemetry(saved);
@@ -53,7 +53,7 @@ export default class CcStatus extends View {
     });
     cx.timer.every(60_000, (cx) => this.tick(cx));
     cx.timer.every(10_000, (cx) => this.limits.checkClaudeCreds(cx));
-    cx.timer.every(SYSTEM_ACTIVE_MS, (cx) => this.readSystem(cx));
+    cx.timer.every(SYSTEM_LOOK_MS, (cx) => this.readSystem(cx));
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -78,13 +78,11 @@ export default class CcStatus extends View {
   readSystem(cx) {
     const win = window();
     if (this.sampling || checking() || win?.visible === false) return;
-    const now = Date.now();
-    if (win?.active === false && this.lastSystemAt && now - this.lastSystemAt < SYSTEM_INACTIVE_MS) return;
     this.sampling = true;
-    this.lastSystemAt = now;
-    cx.spawn(async () => {
-      const next = await sample().catch(() => null);
+    cx.spawn(async (cx) => {
+      const next = await this.sampler.next(win?.active !== false, () => cx.timer.after(1_000, (cx) => this.readSystem(cx))).catch(() => null);
       this.sampling = false;
+      if (next === undefined) return;
       const published = next ? { ...next, window: next.window ?? WINDOW } : null;
       const readingChanged = !same(published, this.system ?? null);
       if (readingChanged) {

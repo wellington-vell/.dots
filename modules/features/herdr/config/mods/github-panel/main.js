@@ -12,7 +12,7 @@ import { renderSettingsPicker } from "./lib/settings-picker.js";
 import { execGh, TRANSIENT_ERROR } from "./lib/gh-client.js";
 import { applyLinkedMutation, applyMutation, countChecks, findGithubRepo, githubSyncRequest, mutationReader, pinnedForRepo, readPins, requestGithubSync, togglePin, updatePins } from "./lib/github-store.js";
 import { ghCacheQuery } from "./lib/gh-cache.js";
-import { prefetchGhItem, ghPrefetchKey } from "./lib/gh-prefetch.js";
+import { HOVER_DELAY_MS, prefetchGhItem, ghPrefetchKey } from "./lib/gh-prefetch.js";
 import {
   GH_META_QUERY,
   GH_PR_PAGE_QUERY,
@@ -523,7 +523,7 @@ export default class GitHub extends View {
     return prev;
   }
 
-  schedulePrefetch(kind, item, cx, delayMs = 120) {
+  schedulePrefetch(kind, item, cx, delayMs = HOVER_DELAY_MS) {
     const repoName = item?.repoName || this._lastEntry?.name || "";
     if (checking() || !repoName || !item?.number) return;
     const key = ghPrefetchKey(repoName, kind, item.number);

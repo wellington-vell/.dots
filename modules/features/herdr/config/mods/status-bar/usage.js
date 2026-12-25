@@ -112,6 +112,9 @@ function windowLabel(w, fallback) {
   return w || fallback || "limit";
 }
 
+// The login read from the keyring, which takes a program: kept until it is refused.
+let keyringToken = null;
+
 async function grokToken() {
   const extract = (raw) => {
     try { const d = JSON.parse(raw); return d?.accessToken || d?.access_token || null; }
@@ -121,20 +124,27 @@ async function grokToken() {
     const t = await fs.readFile(p, "utf8").then(extract, () => null);
     if (t) return t;
   }
+  if (keyringToken) return keyringToken;
   const r = await exec("secret-tool", ["lookup", "service", "cursor-credentials", "account", "cursor-user"], { timeout: 10_000 }).catch(() => null);
   const t = r?.code === 0 ? extract((r.stdout || "").trim()) : null;
   if (!t) throw new Error("Grok login not found; run grok login");
-  return t;
+  return keyringToken = t;
 }
 
-export async function grokUsage() {
+export async function grokUsage(again = false) {
   const token = await grokToken();
   const res = await fetch("https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "Connect-Protocol-Version": "1", "User-Agent": "herdr-hub" },
     body: "{}",
   });
-  if (res.status === 401 || res.status === 403) throw new Error("Grok login has expired; run grok login");
+  if (res.status === 401 || res.status === 403) {
+    // The CLI may have renewed it since: ask the keyring again, once.
+    const kept = token === keyringToken;
+    keyringToken = null;
+    if (kept && !again) return grokUsage(true);
+    throw new Error("Grok login has expired; run grok login");
+  }
   if (!res.ok) throw new Error(`usage endpoint answered ${res.status}`);
   const u = await res.json();
   const plan = u.planUsage ?? {};
