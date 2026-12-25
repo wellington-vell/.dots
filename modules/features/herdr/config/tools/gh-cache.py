@@ -1004,7 +1004,8 @@ def fetch_all_open(
 
 def _fetch_delta_prs(
     owner: str, name: str, since_ms: int, cwd: str | None, max_pages: int = 4, cursor: str | None = None
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
+    """Items updated since `since_ms`, and whether that is all of them (False: `max_pages` cut it short)."""
     pr_rows: list[dict[str, Any]] = []
     for _ in range(max_pages):
         parsed = run_graphql(
@@ -1020,14 +1021,15 @@ def _fetch_delta_prs(
             pr_rows.append(normalize_pr(n, preserve_ci=True))
         pi = pr_conn.get("pageInfo") or {}
         if stop or not pi.get("hasNextPage") or not pi.get("endCursor"):
-            break
+            return pr_rows, True
         cursor = pi["endCursor"]
-    return pr_rows
+    return pr_rows, False
 
 
 def _fetch_delta_issues(
     owner: str, name: str, since_ms: int, cwd: str | None, max_pages: int = 4, cursor: str | None = None
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
+    """Items updated since `since_ms`, and whether that is all of them (False: `max_pages` cut it short)."""
     iss_rows: list[dict[str, Any]] = []
     for _ in range(max_pages):
         parsed = run_graphql(
@@ -1043,15 +1045,16 @@ def _fetch_delta_issues(
             iss_rows.append(normalize_issue(n))
         pi = iss_conn.get("pageInfo") or {}
         if stop or not pi.get("hasNextPage") or not pi.get("endCursor"):
-            break
+            return iss_rows, True
         cursor = pi["endCursor"]
-    return iss_rows
+    return iss_rows, False
 
 
 def _fetch_delta_combined(
     owner: str, name: str, since_ms: int, cwd: str | None, max_pages: int = 4
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Fetch first page of recently updated PRs + issues + open issue count in one GraphQL call."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, bool]:
+    """Fetch first page of recently updated PRs + issues + open issue count in one GraphQL call.
+    The last value is False when `max_pages` left out some of what changed since `since_ms`."""
     parsed = run_graphql(
         GQL_DELTA_BOTH,
         {"owner": owner, "name": name, "prFirst": 30, "issFirst": 30},
@@ -1069,8 +1072,10 @@ def _fetch_delta_combined(
             break
         pr_rows.append(normalize_pr(n, preserve_ci=True))
     pr_pi = pr_conn.get("pageInfo") or {}
-    if not pr_stop and max_pages > 1 and pr_pi.get("hasNextPage") and pr_pi.get("endCursor"):
-        pr_rows.extend(_fetch_delta_prs(owner, name, since_ms, cwd, max_pages - 1, cursor=pr_pi["endCursor"]))
+    pr_all = pr_stop or not (pr_pi.get("hasNextPage") and pr_pi.get("endCursor"))
+    if not pr_all and max_pages > 1:
+        more, pr_all = _fetch_delta_prs(owner, name, since_ms, cwd, max_pages - 1, cursor=pr_pi["endCursor"])
+        pr_rows.extend(more)
 
     iss_conn = repo.get("issues") or {}
     iss_rows: list[dict[str, Any]] = []
@@ -1081,32 +1086,19 @@ def _fetch_delta_combined(
             break
         iss_rows.append(normalize_issue(n))
     iss_pi = iss_conn.get("pageInfo") or {}
-    if not iss_stop and max_pages > 1 and iss_pi.get("hasNextPage") and iss_pi.get("endCursor"):
-        iss_rows.extend(_fetch_delta_issues(owner, name, since_ms, cwd, max_pages - 1, cursor=iss_pi["endCursor"]))
+    iss_all = iss_stop or not (iss_pi.get("hasNextPage") and iss_pi.get("endCursor"))
+    if not iss_all and max_pages > 1:
+        more, iss_all = _fetch_delta_issues(owner, name, since_ms, cwd, max_pages - 1, cursor=iss_pi["endCursor"])
+        iss_rows.extend(more)
 
-    return pr_rows, iss_rows, iss_open_total
+    return pr_rows, iss_rows, iss_open_total, pr_all and iss_all
 
 
-def sync_delta_since(
-    conn: sqlite3.Connection,
-    owner: str,
-    name: str,
-    since_iso: str,
-    cwd: str | None,
-    max_pages: int = 4,
-) -> tuple[int, int]:
-    since_ms = max(0, parse_iso_ms(since_iso) - 15_000)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        pr_fut = pool.submit(_fetch_delta_prs, owner, name, since_ms, cwd, max_pages)
-        iss_fut = pool.submit(_fetch_delta_issues, owner, name, since_ms, cwd, max_pages)
-        pr_rows = pr_fut.result()
-        iss_rows = iss_fut.result()
-
-    with conn:
-        upsert_items(conn, pr_rows)
-        upsert_items(conn, iss_rows)
-
-    return len(pr_rows), len(iss_rows)
+def restart_backfill(conn: sqlite3.Connection) -> None:
+    """Has the next backfill read all closed issues and PRs again. The caller commits."""
+    for kind in ("prs", "issues"):
+        set_meta(conn, f"backfill_{kind}_cursor", "")
+        set_meta(conn, f"backfill_{kind}_done", "0")
 
 
 def _fetch_comments_incremental(
@@ -2019,8 +2011,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
                     iss_total, open_issues = open_iss_fut.result()
                 delta_prs: list[dict[str, Any]] = []
                 delta_issues: list[dict[str, Any]] = []
+                delta_all = True
                 if delta_fut is not None:
-                    delta_prs, delta_issues, delta_iss_total = delta_fut.result()
+                    delta_prs, delta_issues, delta_iss_total, delta_all = delta_fut.result()
                     if iss_total is None:
                         iss_total = delta_iss_total
                 comments_res: tuple[list[dict[str, Any]], str] | None = None
@@ -2079,6 +2072,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
                         )
 
             with conn:
+                if not delta_all:
+                    # Too much changed since the last sync to list it here, and the next one starts
+                    # from now: without this, the rest would be missing for good.
+                    restart_backfill(conn)
                 set_meta(conn, "last_sync_at", sync_started_iso)
                 set_meta(conn, "last_sync_ms", now_ms())
 

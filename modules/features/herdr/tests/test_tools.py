@@ -469,6 +469,41 @@ class CacheFiles(Temporary):
             self.assertEqual((code, [r["error"] for r in map(json.loads, out.splitlines())]), (1, ["gone", "gone"]))
         self.assertTrue(asked)
 
+    def test_a_sync_that_cannot_list_every_change_reads_the_history_again(self):
+        at = lambda i: cache.datetime.fromtimestamp(1_760_000_000 - i * 60, cache.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        changed = {
+            kind: [node(first + i, f"{kind} {i}", state="CLOSED", updatedAt=at(i)) for i in range(300)]
+            for kind, first in (("pullRequests", 1), ("issues", 1001))
+        }
+
+        def graphql(query, variables, **_kw):
+            start = int(variables.get("after") or 0)
+            repo = {"openIssues": {"totalCount": 0}}
+            for kind, size in (("pullRequests", "prFirst"), ("issues", "issFirst")):
+                items = [] if "states:OPEN, first" in query else changed[kind]
+                end = start + (variables.get(size) or variables["first"])
+                repo[kind] = {"totalCount": 0, "pageInfo": {"hasNextPage": end < len(items), "endCursor": str(end)}, "nodes": items[start:end]}
+            return {"data": {"repository": repo}}
+
+        def synced(since):
+            with contextlib.closing(cache.open_db(path)) as conn, conn:
+                cache.set_meta(conn, "last_sync_at", since)
+                for kind in ("prs", "issues", "comments"):
+                    cache.set_meta(conn, f"backfill_{kind}_done", "1")
+            res = json.loads(self.main("sync", "--repo", "a/b")[1])
+            return res["totalIndexed"], res["backfillDone"]
+
+        path = self.make("a/b")
+        with (
+            mock.patch.object(cache, "run_graphql", graphql),
+            mock.patch.object(cache, "run_gh", return_value="[]"),
+            mock.patch.object(cache, "sync_repo_meta"),
+        ):
+            self.assertEqual(synced(at(100)), (202, True))
+            self.assertEqual(synced(at(1000)), (360, False))
+            self.assertTrue(json.loads(self.main("sync", "--repo", "a/b", "--mode", "backfill")[1])["backfillDone"])
+        self.assertEqual(json.loads(self.main("stats", "--repo", "a/b")[1])["counts"], {"issue:CLOSED": 300, "pr:CLOSED": 300})
+
     def test_an_older_answer_does_not_replace_a_newer_row(self):
         at = lambda title, day: cache.normalize_issue(node(1, title, updatedAt=f"2026-01-0{day}T00:00:00Z"))
         path = self.make("a/b", [at("edited", 5)])
