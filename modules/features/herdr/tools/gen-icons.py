@@ -320,6 +320,8 @@ CUSTOM_FOLDER_STEMS = {
     "codebuild": "folder-codebuild",
     "diagram": "folder-diagrams",
     "diagrams": "folder-diagrams",
+    "crate": "folder-lib",
+    "crates": "folder-lib",
     ".noctalia": "folder-noctalia",
     "noctalia": "folder-noctalia",
     ".herdr": "folder-herdr",
