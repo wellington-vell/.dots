@@ -182,6 +182,7 @@ export default class Spaces extends Base {
     this.lastAgentOrder = null;
     this.watchTimers = new Map(); // repo -> debounce seq
     this.foldedAgents = new Set();
+    this.foldableAgents = [];
     try {
       this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
       if (!this.reconnecting || typeof this.reconnecting !== "object" || Array.isArray(this.reconnecting)) this.reconnecting = {};
@@ -687,7 +688,17 @@ export default class Spaces extends Base {
       return /^\d+$/.test(raw) ? (a.program?.name || raw) : raw;
     };
 
+    // The agents "Fold all" acts on: those with something listed under them.
+    this.foldableAgents = topAgents.filter((a) => subsOf(a.address).length > 0).map((a) => a.address);
+
     return { listed, children, records, subsOf, shownAgent, pinnedAgents, bySpace, machineBySpace, labelOf };
+  }
+
+  // Folds every agent's list, or opens them all again when none is left open.
+  toggleAllAgents(cx) {
+    const fold = this.foldableAgents.some((addr) => !this.foldedAgents.has(addr));
+    for (const addr of this.foldableAgents) fold ? this.foldedAgents.add(addr) : this.foldedAgents.delete(addr);
+    cx.notify();
   }
 
   clearDragState(cx) {
@@ -1620,7 +1631,10 @@ export default class Spaces extends Base {
         if (e.pressed_button !== "left") this.clearDragState(cx);
       })
       .child(h_flex().h(31).flex_none().pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
-        .child("Spaces")
+        .child(div().flex_1().child("Spaces"))
+        .when(this.foldableAgents.length > 0, (el) => el.child(div().id("agents-fold-all").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip(this.foldableAgents.every((addr) => this.foldedAgents.has(addr)) ? "Unfold all agents" : "Fold all agents")
+          .on_click((_e, cx) => this.toggleAllAgents(cx)).child(svg("assets/icons/collapse-all.svg").size(14))))
         .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip("New space (<prefix> C)")
           .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))

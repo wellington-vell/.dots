@@ -191,3 +191,18 @@ test("tab-bar: groups an agent's running background shell record beside its tab"
   click(drawn, "subtab-t1:rec:bg1", cx);
   assert.deepEqual(log.run.at(-1), ["tab.select", { id: "tb0" }]);
 });
+
+test("space-list: the header folds every agent's list, and opens them again", async () => {
+  const over = workspace({ spaceCount: 1, agentCount: 2, finished: 0 });
+  for (const k of over.terminals.slice(0, 2)) k.records = { bg: { state: "working", title: "Run full round", app: "claude-code" } };
+  const { render, cx } = await mount("space-list", { over });
+  const shown = () => over.agents.map((a) => Boolean(byId(render(), `sub-${a.address}:rec:bg`)));
+  assert.deepEqual(shown(), [true, true]);
+  // One is folded already: the rest follow, instead of that one opening.
+  click(render(), `agent-fold-btn-${over.agents[0].address}`, cx);
+  assert.deepEqual(shown(), [false, true]);
+  click(render(), "agents-fold-all", cx);
+  assert.deepEqual(shown(), [false, false]);
+  click(render(), "agents-fold-all", cx);
+  assert.deepEqual(shown(), [true, true]);
+});
