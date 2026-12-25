@@ -4,10 +4,11 @@
 // palette(), openLink(url), lightboxTitle(), commentBodies() and makeLinkCtx(parsed).
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, settings, checking, openOverlay, nextCommand } from "herdr";
+import { exec, settings, checking, nextCommand } from "herdr";
 import { fetchMedia, fetchAvatar, prepareVideoClip } from "./media.js";
 import { renderMarkdownBlocks, renderInlineText, prewarmBlocks } from "./markdown.js";
 import { blockActions, copyWithFeedback, initBlocks } from "./blocks.js";
+import { openLightbox } from "./lightbox.js";
 import { highlightCode, highlightKey } from "./highlight.js";
 import { renderMermaidDiagram, mermaidKey } from "./diagrams.js";
 import { cleanImageLabel, fmtDur, openExternal } from "./util.js";
@@ -296,14 +297,7 @@ export class RichView extends View {
         gallery.unshift(c);
       }
     }
-    openOverlay({
-      mod: this.rich.mod,
-      kind: "dialog",
-      frame: "none",
-      width: 1,
-      height: 1,
-      props: { role: "lightbox", items: chosen, gallery, contextTitle: this.lightboxTitle() },
-    });
+    openLightbox({ items: chosen, gallery, contextTitle: this.lightboxTitle() });
   }
 
   handleImageClick(entry, alt, cx) {

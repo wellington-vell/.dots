@@ -275,8 +275,14 @@ read (`panes()`, `shared()`, `keys()`, …) also copies the whole value, so:
 
 - in `render()`, read once and pass it on; use `lib/published.js` for large shared values
 - don't read `layout()` (it changes at each step of a panel's animation) or `terminals()` (any
-  title): `lib/workspace.js` has `layoutNow()`, `narrow()`, `panelHidden()` and `relatedTerminals()`,
-  which tab-bar and status-bar publish
+  title): `lib/layout-feed.js` has `layoutNow()`, `narrow()` and `panelHidden()`, which tab-bar
+  publishes, and `lib/terminals-feed.js` has `relatedTerminals()`, which status-bar does
+
+Mods don't open one another's insides or write one another's keys. What several need is in `lib/`: git
+(`git.js`, `git-sync.js`), GitHub (`gh-client.js` runs `gh`, `github-store.js` passes on edits, pins
+and refreshes), agents (`agent-launcher.js`), and one small file per contract between two mods
+(`pane-drag.js`, `chat-bar-api.js`). A lib may import another; `herdr-sync --lint` says which links a
+mod lacks. A mod too big for one file is split in class mixins, put together in its `main.js`.
 
 `tests/render.test.js` and `tests/feeds.test.js` enforce this, and `herdr-bench.py` times it in
 Herdr's own engine.

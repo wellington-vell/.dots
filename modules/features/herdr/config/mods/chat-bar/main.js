@@ -6,11 +6,13 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Popover, ScrollHandle } from "gpui-base";
 import { CARD_W, COLLAPSED_W, ICON_W, MODES, PRIORITIES, deckLayout, modeOf, nextMode, pickFront, priorityOf, resolveMode, sortAlerts } from "./deck.js";
-import { cleanAgentTitle, layoutNow, relatedTerminals, wheelStep } from "./lib/workspace.js";
+import { announceChatBar, chatBarAnnounced, retireChatBar } from "./lib/chat-bar-api.js";
+import { cleanAgentTitle, relatedTerminals } from "./lib/terminals-feed.js";
+import { layoutNow } from "./lib/layout-feed.js";
+import { wheelStep } from "./lib/wheel-step.js";
 import { agents, spaces, panes, focused, shared, setShared, theme, run, hc, settings, nextCommand, checking, placement } from "herdr";
 import { parseScreen, parseDoneScreen, nextScreen, paragraphs, codey } from "./screen.js";
 
-const API_VERSION = 1;
 const MAX_OPEN = 8;
 const LIST_H = 560; // the expanded list scrolls past this
 const HOVER_RETRACT_MS = 220;
@@ -192,8 +194,8 @@ const PREVIEW_SAMPLES = {
 
 export default class ChatBar extends View {
   init(_props, cx) {
-    if (shared("chat-bar.api")?.version !== API_VERSION) {
-      setShared("chat-bar.api", { version: API_VERSION });
+    if (!chatBarAnnounced()) {
+      announceChatBar();
     }
     this.booted = false;
     this.seenDone = new Set(); // addresses whose current "done" cycle was already seen/dismissed
@@ -405,7 +407,7 @@ export default class ChatBar extends View {
   }
 
   close() {
-    setShared("chat-bar.api", null);
+    retireChatBar();
     for (const s of this.inputs ?? []) {
       try { s?.release(); } catch {}
     }
@@ -637,11 +639,11 @@ export default class ChatBar extends View {
     const now = Date.now();
     const all = agents();
 
-    if (shared("chat-bar.api")?.version !== API_VERSION && !this.announcing) {
+    if (!chatBarAnnounced() && !this.announcing) {
       this.announcing = true;
       cx.timer.after(0, () => {
         this.announcing = false;
-        setShared("chat-bar.api", { version: API_VERSION });
+        announceChatBar();
       });
     }
 

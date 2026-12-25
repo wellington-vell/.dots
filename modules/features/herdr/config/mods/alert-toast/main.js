@@ -3,7 +3,8 @@
 
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay, run, theme, shared } from "herdr";
+import { props, closeOverlay, run, theme } from "herdr";
+import { chatBarShown } from "./lib/chat-bar-api.js";
 
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 
@@ -17,7 +18,7 @@ function isAgentToast(p) {
 export default class AlertToast extends View {
   init(_props, cx) {
     const p = props() ?? {};
-    this.suppressed = Boolean(shared("chat-bar.api") && isAgentToast(p));
+    this.suppressed = Boolean(chatBarShown() && isAgentToast(p));
     if (this.suppressed && p.overlay) {
       cx.timer.after(0, () => closeOverlay(p.overlay));
     }

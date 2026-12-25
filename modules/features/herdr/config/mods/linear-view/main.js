@@ -12,10 +12,9 @@ import { parseRichBody, } from "./lib/rich/media.js";
 import { prewarmBlocks, estimateBlocksHeight } from "./lib/rich/markdown.js";
 import { highlightKey } from "./lib/rich/highlight.js";
 import { mermaidKey } from "./lib/rich/diagrams.js";
-import Lightbox from "./lib/rich/lightbox.js";
 import { RichView } from "./lib/rich/view.js";
 import { ago, isLightHex, openExternal as openExternalUrl } from "./lib/rich/util.js";
-import { linearCacheGet, linearCacheUpsert } from "./lib/linear-cache.js";
+import { linearCacheGet, linearCacheUpsert, linkOf } from "./lib/linear-cache.js";
 import { linearTabs, linearTabKey, openGhTab, openLinearTab } from "./lib/issue-tabs.js";
 
 const linearCompare = globalThis[Symbol.for("herdr.linearComparePick.v1")] ??= { pick: null };
@@ -176,16 +175,6 @@ function normalizeHex(color) {
   return null;
 }
 
-function linkOf(issue, allPanes, allSpaces) {
-  if (!issue?.identifier) return null;
-  const id = issue.identifier.toLowerCase();
-  const pane = allPanes.find((p) => p.branch && (p.branch === issue.branchName || p.branch.toLowerCase().includes(id)));
-  if (!pane) return null;
-  const space = allSpaces.find((s) => s.tabs.some((t) => t.id === pane.tab));
-  const tab = space?.tabs.find((t) => t.id === pane.tab);
-  return space && tab ? { space, tab, branch: pane.branch } : null;
-}
-
 // Convert Linear's collapsible sections (`+++ [Title]\n...\n+++`) into HTML <details>
 // outside fenced code blocks so markdown.js renders them interactively.
 function preprocessLinearMarkdown(md) {
@@ -323,12 +312,6 @@ const RICH = {
 export default class LinearView extends RichView {
   init(initialProps, cx) {
     this.p = initialProps ?? props() ?? {};
-    if (this.p?.role === "lightbox") {
-      this.lightbox = new Lightbox();
-      this.lightbox.init(this.p, cx);
-      return;
-    }
-    this.lightbox = null;
     this.handle = cx.focus_handle();
     if (this.p?.overlay) this.handle.focus();
     this.scroll = ScrollHandle.new();
@@ -931,8 +914,6 @@ export default class LinearView extends RichView {
   }
 
   render(cx) {
-    if (this.lightbox) return this.lightbox.render(cx);
-
     const ln = linearTheme(theme());
     const mono = settings().font_family ?? "JetBrains Mono";
     const p = this.p ?? {};

@@ -5,7 +5,8 @@ import * as herdr from "herdr";
 import { hubLayout, mount, setup } from "./support/mount.js";
 import { workspace } from "./support/fixture.js";
 import { byId } from "./support/fake-gpui.js";
-import { narrow, panelHidden, publishLayout, publishTerminals, relatedTerminals } from "../lib/workspace.js";
+import { narrow, panelHidden, publishLayout } from "../lib/layout-feed.js";
+import { publishTerminals, relatedTerminals } from "../lib/terminals-feed.js";
 
 const find = (n, id) => (n.id === id ? n : (n.children ?? []).map((c) => find(c, id)).find(Boolean));
 const layoutWith = (change) => { const l = structuredClone(hubLayout); change(l); return l; };

@@ -197,16 +197,27 @@ def lint(src, files, skipped, generated, shipped):
             for ns in COMMAND_REF.findall(text):
                 check_command(ns + ".", source(rel))
 
+    def imported(mod):
+        """Every file of the mod that its own files need, one lib through another included."""
+        todo = [rel for rel in files if rel.startswith(f"mods/{mod}/") and "/lib/" not in rel and rel.endswith(".js")]
+        seen = set()
+        while todo:
+            rel = todo.pop()
+            if rel in seen or rel not in files:
+                continue
+            seen.add(rel)
+            todo += [posixpath.normpath(posixpath.join(posixpath.dirname(rel), spec)) for spec in IMPORT.findall(files[rel].read_text())]
+        return seen
+
     for mod in mods:
         base = src / "config" / "mods" / mod / "lib"
         if not base.is_dir():
             continue
+        used = {rel.split("/")[3] for rel in imported(mod) if rel.startswith(f"mods/{mod}/lib/")}
         for link in sorted(base.iterdir()):
             if not link.is_symlink() or link.resolve() != (src / "lib" / link.name).resolve():
                 errors.append(f"config/mods/{mod}/lib/{link.name}: must be a link to herdr/lib/{link.name}")
-            used = f"./lib/{link.name}"
-            own = [p for r, p in files.items() if r.startswith(f"mods/{mod}/") and "/lib/" not in r and r.endswith(".js")]
-            if not any(used in p.read_text() for p in own):
+            if link.name not in used:
                 errors.append(f"config/mods/{mod}/lib/{link.name}: linked but never imported")
     return sorted(set(errors))
 

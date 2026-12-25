@@ -6,10 +6,9 @@ import { v_flex, h_flex } from "gpui-base";
 import { exec, readTextFile, theme, settings, window, props, home } from "herdr";
 import { isLightTheme, folderIcon, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
-import { hubWorktree, location, refreshDue, resolveGitRoot, watchRoot } from "./lib/workspace.js";
-
-// The panels share data in one VM, but their host tasks belong to separate copies.
-const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
+import { hubWorktree, parseStatus, repoStatus, resolveGitRoot } from "./lib/git.js";
+import { location } from "./lib/workspace.js";
+import { refreshDue, watchRoot } from "./lib/folder-watch.js";
 
 // VS Code's built-in default explorer.fileNesting.patterns (overridden by User & Workspace settings).
 const DEFAULT_NESTING_PATTERNS = {
@@ -233,46 +232,6 @@ async function loadNestingConfig(root, repoRoot, on) {
   };
 }
 
-async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
-  const repo = JSON.stringify([on, root]), now = Date.now();
-  for (const [key, scan] of scans) {
-    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
-  }
-  while (current()) {
-    let scan = scans.get(repo);
-    const pending = scan && !scan.pollAt && !scan.task.is_done();
-    const reusable = scan?.status?.code === 0 && Date.now() < scan.pollAt
-      && (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
-    if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
-      if (!allowInactive && window()?.active === false) return null;
-      const next = {};
-      next.task = cx.spawn(async cx => {
-        await cx.sleep(25);
-        if (!allowInactive && window()?.active === false) return;
-        next.started = Date.now();
-        try {
-          next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on });
-        } catch (error) {
-          next.error = error;
-        } finally {
-          const finished = Date.now(), duration = finished - next.started;
-          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
-          next.watchAt = finished + Math.max(1500, delay);
-          next.pollAt = finished + Math.max(10000, delay);
-          if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
-        }
-      });
-      scans.set(repo, next);
-      scan = next;
-    }
-    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
-    if (!current()) return null;
-    if (!scan.pollAt) continue;
-    return scan;
-  }
-  return null;
-}
-
 const key = () => JSON.stringify(location());
 const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
 const PER_FOLDER = 500, TOTAL = 5000;
@@ -467,9 +426,9 @@ export default class Files extends View {
           covered = Math.min(dirtyAtListing, started);
           if (request.urgent && request.after > started) context.catchUp = true;
           nextMarksSig = status?.code === 0 ? `${repoRoot}\0${status.stdout}` : "";
-          if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
-            const xy = entry.slice(0, 2);
-            marks[under(repoRoot, entry.slice(3))] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
+          if (status?.code === 0) for (const { xy, path, from } of parseStatus(status.stdout).slice(0, TOTAL)) {
+            if (from && xy.includes("R")) marks[under(repoRoot, from)] = "D";
+            marks[under(repoRoot, path)] = xy === "??" || /[ARC]/.test(xy) ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
           }
         } else {
           context.watchAt = Date.now() + 1500;

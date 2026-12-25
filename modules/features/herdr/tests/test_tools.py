@@ -92,6 +92,13 @@ class Sync(Temporary):
         self.link("my-panel", "extra.js")
         self.assertProblem("lib/extra.js: linked but never imported")
 
+    def test_a_lib_may_need_another(self):
+        self.write("lib/tool.js", 'export { b as a } from "./extra.js";\n')
+        self.write("lib/extra.js", "export const b = 1;\n")
+        self.assertProblem("import `./extra.js` does not resolve in mods/my-panel/ (missing lib link?)")
+        self.link("my-panel", "extra.js")
+        self.assertEqual(self.errors(), [])
+
     def test_finds_a_link_under_another_name(self):
         self.link("my-panel", "renamed.js", "../../../../lib/tool.js")
         self.assertProblem("must be a link to herdr/lib/renamed.js")

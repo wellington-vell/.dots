@@ -7,9 +7,15 @@ import { calls, log, state, resetCalls, setShared } from "./support/fake-herdr.j
 import { publish, published } from "../lib/published.js";
 import { nextReading, publishReading, systemReading } from "../lib/system-feed.js";
 import { cleanForMatch, extractNeedles } from "../lib/terminal-jump.js";
-import { bareHubRoot, changesState, clearGitRoot, gitPull, location, narrow, nextChanges, openTabOrSpace, panelHidden, publishChanges, refreshDue, resolveGitRepo, resolveGitRoot, shortcuts } from "../lib/workspace.js";
+import { bareHubRoot, changesState, clearGitRoot, nextChanges, publishChanges, resolveGitRepo, resolveGitRoot } from "../lib/git.js";
+import { gitPull } from "../lib/git-sync.js";
+import { location } from "../lib/workspace.js";
+import { narrow, panelHidden } from "../lib/layout-feed.js";
+import { openTabOrSpace } from "../lib/launch.js";
+import { refreshDue } from "../lib/folder-watch.js";
+import { shortcuts } from "../lib/shortcuts.js";
 import { parsePorcelainV2 } from "../config/mods/changes-panel/main.js";
-import { isRelevantGitChange, parseTrackCounts } from "../config/mods/space-list/main.js";
+import { isRelevantGitChange, parseTrackCounts } from "../config/mods/space-list/git-probe.js";
 import { analyzeBottlenecks } from "../config/mods/usage-meter/insights.js";
 import { cleanImageLabel, fmtDur, hashStr, isLightHex } from "../lib/rich/util.js";
 import { parseMarkdownBlocks } from "../lib/rich/markdown.js";
@@ -379,7 +385,7 @@ test("status-bar: slugOf skips gh repo view when repo has no origin remote", asy
     },
   });
   cmds.length = 0;
-  assert.equal(await m.view.slugOf("/tmp/local-only"), null);
+  assert.equal(await m.view.github.slugOf("/tmp/local-only"), null);
   assert.equal(cmds.some((c) => c[0] === "gh"), false, "must not spawn gh repo view when origin remote is absent");
 });
 

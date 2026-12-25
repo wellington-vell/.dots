@@ -30,7 +30,7 @@ export const EDITS = [
   ["drop a pending reviewer", (v, cx) => v.toggleReviewer({ login: "bo" }, cx), (v) => v.sidebar.reviewers.length === 1, "DELETE", "Couldn't remove reviewer bo"],
   ["add to a project", (v, cx) => v.toggleProject({ id: "p2", title: "Two" }, cx), (v) => v.sidebar.projects.length === 2, "contentId=N1", `Couldn't add to project "Two"`],
   ["remove from a project", (v, cx) => v.toggleProject({ id: "p1", title: "Board" }, cx), (v) => !v.sidebar.projects.length, "itemId=i1", `Couldn't remove from project "Board"`],
-  ["set the milestone", (v, cx) => v.selectMilestone({ number: 2, title: "v2" }, cx), (v) => v.sidebar.milestone.number === 2, "milestone=2", "Couldn't update milestone"],
+  ["set the milestone", (v, cx) => v.selectMilestone({ number: 2, title: "v2" }, cx), (v) => v.sidebar.milestone.number === 2, `{"milestone":2}`, "Couldn't update milestone"],
   ["clear the milestone", (v, cx) => v.selectMilestone(null, cx), (v) => v.sidebar.milestone === null, `{"milestone":null}`, "Couldn't update milestone"],
   ["link a pull request", (v, cx) => v.toggleDevelopmentLink({ id: "pr6", number: 6, repoName: "o/r" }, false, cx), (v) => v.sidebar.linkedPrs.length === 2, "prId=pr6", "Couldn't link #6"],
   ["unlink a pull request", (v, cx) => v.toggleDevelopmentLink({ id: "pr5", number: 5, repoName: "o/r" }, false, cx), (v) => !v.sidebar.linkedPrs.length, "issueId=N1", "Couldn't unlink #5"],
@@ -127,7 +127,7 @@ test("github-view: a new sub-issue appears once GitHub made it", async () => {
   m.view.createSubIssue(" New ", " text ", "t1", m.cx);
   await flush();
   assert.equal(m.view.subIssues.length, 1);
-  assert.deepEqual(JSON.parse(m.herdr.log.exec[0][1].at(-1)).variables.input, { repositoryId: "R1", title: "New", parentIssueId: "N1", body: "text", issueTypeId: "t1" });
+  assert.deepEqual(JSON.parse(m.herdr.log.exec[0][1][3]).variables.input, { repositoryId: "R1", title: "New", parentIssueId: "N1", body: "text", issueTypeId: "t1" });
   await m.answered();
   assert.deepEqual([m.view.subIssues[1].number, m.view.subIssues[1].repoName, m.view.subIssuesSummary], [13, "o/r", { total: 2, completed: 1, percentCompleted: 0 }]);
   m = await open(() => ({ code: 0, stdout: "{}", stderr: "" }));

@@ -70,44 +70,6 @@ export const GH_SEARCH_QUERY = `query($q:String!, $first:Int!, $after:String) {
   }
 }`;
 
-const CHECK_PASS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
-const CHECK_FAIL = new Set(["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE", "ERROR"]);
-
-export function countChecks(contexts) {
-  const counts = { pass: 0, fail: 0, pending: 0 };
-  if (!contexts) return { ci: "none", checks: counts, failed: [] };
-  // Support both lightweight *CountsByState and legacy contexts.nodes shape.
-  const byState = [
-    ...(contexts.checkRunCountsByState ?? []),
-    ...(contexts.statusContextCountsByState ?? []),
-  ];
-  if (byState.length > 0) {
-    for (const { state, count } of byState) {
-      if (!count) continue;
-      const st = String(state || "").toUpperCase();
-      counts[CHECK_PASS.has(st) ? "pass" : CHECK_FAIL.has(st) ? "fail" : "pending"] += count;
-    }
-    const ci = counts.fail > 0 ? "fail" : counts.pending > 0 ? "pending" : counts.pass > 0 ? "pass" : "none";
-    return { ci, checks: counts, failed: [] };
-  }
-  const nodes = contexts.nodes ?? [];
-  if (!nodes.length) return { ci: "none", checks: counts, failed: [] };
-  const failed = [];
-  for (const c of nodes) {
-    const result = (c.conclusion || c.state || "").toUpperCase();
-    if (CHECK_FAIL.has(result)) {
-      counts.fail++;
-      failed.push({ name: c.name || c.context || "check", url: c.detailsUrl || c.targetUrl || null });
-    } else if ((c.__typename === "CheckRun" && (c.status || "").toUpperCase() !== "COMPLETED") || result === "PENDING" || result === "EXPECTED") {
-      counts.pending++;
-    } else {
-      counts.pass++;
-    }
-  }
-  const ci = counts.fail > 0 ? "fail" : counts.pending > 0 ? "pending" : counts.pass > 0 ? "pass" : "none";
-  return { ci, checks: counts, failed };
-}
-
 const COMMON_QUALIFIERS = [
   { key: "label", desc: "Filter by label" },
   { key: "author", desc: "Filter by author" },

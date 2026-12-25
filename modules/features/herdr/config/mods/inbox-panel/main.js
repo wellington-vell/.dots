@@ -5,6 +5,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, spaces, shared, setShared, theme, run, exec, knownAgents } from "herdr";
 import { published } from "./lib/published.js";
+import { dismissFinished, inboxOf } from "./lib/inbox.js";
 import { openGhTab } from "./lib/issue-tabs.js";
 
 const FILTERS = [
@@ -21,15 +22,6 @@ function since(ms) {
 }
 
 const openUrl = (url) => url && exec("xdg-open", [url]);
-// Finished agents you dismissed: address -> the finish it was for, so the next finish shows again. panel-rail's count reads it too.
-const finish = (a) => a.since ?? a.seq;
-const dismissed = (a, all) => all[a.address] === finish(a);
-function dismiss(address) {
-  const before = shared("hub.inbox.dismissed") ?? {};
-  const kept = agents().filter((a) => a.status === "done" && (a.address === address || dismissed(a, before)));
-  setShared("hub.inbox.dismissed", Object.fromEntries(kept.map((a) => [a.address, finish(a)])));
-}
-
 export default class Inbox extends View {
   init(_props, cx) {
     this.claude = ["claude"];
@@ -54,26 +46,24 @@ export default class Inbox extends View {
     const tabs = new Map(spaces().flatMap((s) => s.tabs.map((t) => [t.id, t])));
     const snippets = shared("hub.snippets") ?? {};
     const gh = published("hub.github") ?? {};
-    const hidden = shared("hub.inbox.dismissed") ?? {};
+    const all = agents(), { blocked, done, ci, reviews } = inboxOf(all, gh);
+    const focus = (a) => () => run("agent.focus", { terminal: a.address });
+    const time = (a) => tabs.get(a.tab)?.changed_at;
     const out = [];
-    for (const a of agents()) {
-      const focus = () => run("agent.focus", { terminal: a.address });
-      const time = tabs.get(a.tab)?.changed_at;
-      if (a.status === "blocked") {
-        out.push({ key: `a-${a.address}`, group: "agents", section: 0, kind: "AGENT", tone: "blocked", time, open: focus,
-          title: `${a.space_name} · ${a.tab_name}`, body: snippets[a.address] || "Waiting for you", actions: [] });
-      } else if (a.status === "done" && !dismissed(a, hidden)) {
-        out.push({ key: `a-${a.address}`, group: "agents", section: 1, kind: "DONE", tone: "done", time, open: focus, dismiss: () => dismiss(a.address),
-          title: `${a.space_name} · ${a.tab_name} finished`, body: a.title || a.program?.name || "", actions: [] });
-      }
+    for (const a of blocked) {
+      out.push({ key: `a-${a.address}`, group: "agents", section: 0, kind: "AGENT", tone: "blocked", time: time(a), open: focus(a),
+        title: `${a.space_name} · ${a.tab_name}`, body: snippets[a.address] || "Waiting for you", actions: [] });
     }
-    for (const p of gh.prs ?? []) {
-      if (p.ci !== "fail") continue;
+    for (const a of done) {
+      out.push({ key: `a-${a.address}`, group: "agents", section: 1, kind: "DONE", tone: "done", time: time(a), open: focus(a), dismiss: () => dismissFinished(a.address, all),
+        title: `${a.space_name} · ${a.tab_name} finished`, body: a.title || a.program?.name || "", actions: [] });
+    }
+    for (const p of ci) {
       out.push({ key: `ci-${p.url}`, group: "github", section: 1, kind: "CI", tone: "blocked", open: () => openGhTab("pr", { ...p, repoName: p.repoName || p.repo }),
         title: `#${p.number} failed: ${p.failed.map((f) => f.name).slice(0, 2).join(", ")}`, body: `${p.repoName || p.spaceName} · ${p.title}`,
         actions: [{ label: "Fix CI", primary: true, run: () => this.fixCi(p) }, { label: "Logs", run: () => openUrl(p.failed[0]?.url ?? p.url) }] });
     }
-    for (const r of gh.reviews ?? []) {
+    for (const r of reviews) {
       out.push({ key: `rv-${r.url}`, group: "github", section: 1, kind: "PR", tone: "accent", open: () => openGhTab("pr", { ...r, repoName: r.repo, repo: r.repoPath }),
         title: `Review requested: #${r.number}`, body: `${r.repo} · ${r.title}${r.author ? ` · ${r.author}` : ""}`, actions: [] });
     }

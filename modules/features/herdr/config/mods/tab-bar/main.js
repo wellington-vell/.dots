@@ -2,10 +2,13 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, agents, focused, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
 import { published } from "./lib/published.js";
-import { cleanAgentTitle, liveRecords, shortcuts, findNode, publishLayout, publishNarrow, relatedTerminals } from "./lib/workspace.js";
+import { endPaneDrag, paneDrag } from "./lib/pane-drag.js";
+import { runSmoothTerminalJump } from "./lib/terminal-jump.js";
+import { issueOfBranches } from "./lib/linear-cache.js";
+import { cleanAgentTitle, liveRecords, relatedTerminals } from "./lib/terminals-feed.js";
+import { shortcuts } from "./lib/shortcuts.js";
+import { findNode, publishLayout, publishNarrow, publishSidebarHiding, isNarrow, PANEL_IDS } from "./lib/layout-feed.js";
 
-// Side panels: panel-rail draws their buttons and sends clicks here.
-const PANELS = ["inbox", "github", "linear", "files", "search", "changes"];
 const GAP = 6, INNER_GAP = 3, MORE = 44, NEW_BTN = 26, DRAG_PX = 5;
 const OPEN_MS = 180, CLOSE_MS = 160, RAIL_MS = 170, FRAME_MS = 16;
 const DEFAULT_PANEL_W = 392, DEFAULT_SIDEBAR_W = 268;
@@ -24,45 +27,6 @@ function tabDisplayName(tab, pane) {
     return pane?.name || (telling ? live : rawName) || prog || rawName;
   }
   return rawName;
-}
-
-// The Linear issue a tab works on, by its panes' branch (as linear-panel links them).
-const issueIndexCache = new WeakMap();
-function getIssueIndex(issues) {
-  let idx = issueIndexCache.get(issues);
-  if (idx) return idx;
-  const byBranch = new Map();
-  const list = [];
-  for (const i of issues) {
-    const id = i?.identifier;
-    if (!id) continue;
-    const br = (i.branchName ?? "").toLowerCase();
-    if (br && !byBranch.has(br)) byBranch.set(br, id);
-    list.push({ id, idLower: id.toLowerCase() });
-  }
-  idx = { byBranch, list };
-  issueIndexCache.set(issues, idx);
-  return idx;
-}
-
-function issueOf(tabPanes, issues) {
-  if (!issues?.length) return null;
-  let branches = null;
-  for (const p of tabPanes) {
-    if (p.branch) (branches ??= []).push(p.branch.toLowerCase());
-  }
-  if (!branches) return null;
-  const { byBranch, list } = getIssueIndex(issues);
-  for (const b of branches) {
-    const exact = byBranch.get(b);
-    if (exact) return exact;
-  }
-  for (const item of list) {
-    for (const b of branches) {
-      if (b.includes(item.idLower)) return item.id;
-    }
-  }
-  return null;
 }
 
 function subAgentStatus(k, agentStatuses) {
@@ -110,7 +74,7 @@ function buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusSt
       name: tabDisplayName(c, leadPane),
       icon: program?.icon ?? null,
       tint: Boolean(program?.tint),
-      issue: issueOf(tabPanes, issues),
+      issue: issueOfBranches(tabPanes.map((p) => p.branch), issues),
       status: c.status,
       active: Boolean(c.active),
       children: [],
@@ -306,6 +270,7 @@ export default class Tabs extends View {
     this.sidebarWidth = Number(localStorage.getItem("sidebar.width")) || DEFAULT_SIDEBAR_W;
     this.anims = {};
     this.animSeq = 0;
+    this.jumpGen = 0;
     this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
     cx.spawn(async (cx) => {
       for (;;) {
@@ -313,6 +278,7 @@ export default class Tabs extends View {
         if (c === "search-open") this.openPanel("search", cx);
         else if (c === "github-search") { this.openPanel("github", cx); setShared("hub.github.focus", Date.now()); }
         else if (c === "terminal-focus") this.focusTerminal();
+        else if (c === "scroll-jump") this.scrollJump(cx);
         else if (c === "quick-open") openOverlay({ mod: "quick-open", kind: "dialog", width: 580, height: 420 });
         else if (c === "panel-close") this.closePanel(cx);
         else if (c === "panel-toggle") this.toggleRightPanel(cx);
@@ -320,7 +286,7 @@ export default class Tabs extends View {
         else if (c === "panels-hide") this.toggleHideAllPanels(cx);
         else if (c === "sidebar-toggle" || c === "sidebar-rail") this.toggleSidebarRail(cx);
         else if (c === "sidebar-expand") this.expandSidebar(cx);
-        else if (PANELS.includes(c)) this.togglePanel(c, cx);
+        else if (PANEL_IDS.includes(c)) this.togglePanel(c, cx);
         cx.notify();
       }
     });
@@ -354,6 +320,14 @@ export default class Tabs extends View {
         return;
       }
     }
+  }
+
+  // terminal-search closes as it picks a line, so the scrolling to it goes on here.
+  scrollJump(cx) {
+    const job = shared("terminal-search.jump");
+    if (!job?.terminalId) return;
+    this.jumpGen += 1;
+    cx.spawn((cx2) => runSmoothTerminalJump(job, cx2, () => this.jumpGen));
   }
 
   savedPanelWidth() {
@@ -459,22 +433,22 @@ export default class Tabs extends View {
     const sidebar = findNode(layout(), "sidebar");
     if (!sidebar || sidebar.hidden) {
       delete this.anims.sidebar;
-      setShared("hub.sidebar.hiding", null);
+      publishSidebarHiding(null);
       return;
     }
     if (this.anims.sidebar?.hiding) return;
     const curW = Math.max(1, Math.round(sidebar.size?.px ?? this.savedSidebarWidth()));
-    if (!this.anims.sidebar && curW >= 160) {
+    if (!this.anims.sidebar && !isNarrow(curW)) {
       this.sidebarWidth = curW;
       setShared("sidebar.width", curW);
       localStorage.setItem("sidebar.width", String(curW));
     }
-    setShared("hub.sidebar.hiding", { narrow: curW < 160 });
+    publishSidebarHiding({ narrow: isNarrow(curW) });
     this.animateSize("sidebar", curW, 1, CLOSE_MS, {
       closing: true,
       onDone: () => {
         run("layout.hide", { id: "sidebar" });
-        setShared("hub.sidebar.hiding", null);
+        publishSidebarHiding(null);
       },
     }, cx);
     if (this.anims.sidebar) this.anims.sidebar.hiding = true;
@@ -484,15 +458,15 @@ export default class Tabs extends View {
     const sidebar = findNode(layout(), "sidebar");
     const targetW = targetPx ?? this.savedSidebarWidth();
     const startW = sidebar && !sidebar.hidden ? Math.max(1, Math.round(sidebar.size?.px ?? 1)) : 1;
-    setShared("sidebar.collapsed", targetW < 160);
-    setShared("hub.sidebar.hiding", { narrow: targetW < 160 });
+    setShared("sidebar.collapsed", isNarrow(targetW));
+    publishSidebarHiding({ narrow: isNarrow(targetW) });
     if (!sidebar || sidebar.hidden) {
       run("layout.resize", { id: "sidebar", px: 1 });
       run("layout.show", { id: "sidebar" });
     }
     this.animateSize("sidebar", startW, targetW, OPEN_MS, {
       closing: false,
-      onDone: () => setShared("hub.sidebar.hiding", null),
+      onDone: () => publishSidebarHiding(null),
     }, cx);
   }
 
@@ -528,13 +502,13 @@ export default class Tabs extends View {
     }
     const railW = this.railWidth();
     const curW = Math.max(railW, Math.round(sidebar.size?.px ?? this.savedSidebarWidth()));
-    if (!this.anims.sidebar && curW >= 160) {
+    if (!this.anims.sidebar && !isNarrow(curW)) {
       this.sidebarWidth = curW;
       setShared("sidebar.width", curW);
       localStorage.setItem("sidebar.width", String(curW));
     }
     setShared("sidebar.collapsed", true);
-    setShared("hub.sidebar.hiding", null);
+    publishSidebarHiding(null);
     if (curW <= railW) return;
     this.animateSize("sidebar", curW, railW, RAIL_MS, { closing: true }, cx);
   }
@@ -547,7 +521,7 @@ export default class Tabs extends View {
     }
     const railW = this.railWidth();
     const curW = Math.max(railW, Math.round(sidebar.size?.px ?? this.savedSidebarWidth()));
-    const collapsing = this.anims.sidebar ? !this.anims.sidebar.closing : curW >= 160;
+    const collapsing = this.anims.sidebar ? !this.anims.sidebar.closing : !isNarrow(curW);
     if (collapsing) this.collapseSidebar(cx);
     else this.expandSidebar(cx);
   }
@@ -559,7 +533,7 @@ export default class Tabs extends View {
       return;
     }
     setShared("sidebar.collapsed", false);
-    setShared("hub.sidebar.hiding", null);
+    publishSidebarHiding(null);
     const railW = this.railWidth();
     const curW = Math.max(railW, Math.round(sidebar.size?.px ?? railW));
     const targetW = this.savedSidebarWidth();
@@ -888,11 +862,8 @@ export default class Tabs extends View {
     const t = theme();
     const space = spaces().find(p => p.active);
     const shown = space?.tabs ?? [];
-    const rawPaneDrag = shared("hub.pane.drag");
-    const paneDrag = rawPaneDrag && typeof rawPaneDrag === "object" && rawPaneDrag.terminal && Date.now() - (Number(rawPaneDrag.startedAt) || 0) < 30_000
-      ? rawPaneDrag
-      : null;
-    if (!paneDrag && this.paneDrop) this.paneDrop = null;
+    const dragged = paneDrag(), draggedPane = dragged?.terminal ? dragged : null;
+    if (!draggedPane && this.paneDrop) this.paneDrop = null;
     if (this.pressed !== null && !shown.some((c) => c.id === this.pressed)) {
       this.pressed = null;
       this.dragStart = null;
@@ -907,7 +878,7 @@ export default class Tabs extends View {
     const focusState = focused();
     const { roots, dfsNodes, desiredTabIds, drawn, agentStatuses } = buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusState);
 
-    if (space?.id && !this.dragging && !paneDrag && !this.detaching) {
+    if (space?.id && !this.dragging && !draggedPane && !this.detaching) {
       this.syncTabOrder(space.id, shown, desiredTabIds);
     }
 
@@ -948,7 +919,7 @@ export default class Tabs extends View {
       const isDragged = this.dragging && this.pressed === c.id;
       const dropSide = (this.dragging && this.drop?.tabId === c.id)
         ? this.drop.side
-        : (paneDrag && this.paneDrop?.over && this.paneDrop?.tabId === c.id ? this.paneDrop.side : null);
+        : (draggedPane && this.paneDrop?.over && this.paneDrop?.tabId === c.id ? this.paneDrop.side : null);
 
       const pillH = !inGroup ? 29 : depth === 0 ? 25 : (isSubCoord || depth >= 2) ? 22 : 24;
       const pillPx = !inGroup ? 10 : depth === 0 ? 8 : (isSubCoord || depth >= 2) ? 6 : 7;
@@ -1098,17 +1069,17 @@ export default class Tabs extends View {
       ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 10;
     publishLayout(root);
-    this.syncPanel(space, findNode(root, "panel"), findNode(root, "panel-body"), PANELS);
+    this.syncPanel(space, findNode(root, "panel"), findNode(root, "panel-body"), PANEL_IDS);
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center()
-      .bg(paneDrag && this.paneDrop?.over ? t.accent + "14" : t.chrome)
+      .bg(draggedPane && this.paneDrop?.over ? t.accent + "14" : t.chrome)
       .border_b(1)
-      .border_color(paneDrag ? (this.paneDrop?.over ? t.accent : t.accent + "55") : t.border)
+      .border_color(draggedPane ? (this.paneDrop?.over ? t.accent : t.accent + "55") : t.border)
       .on_scroll_wheel(e => { if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next"); })
       .child(h_flex().id("tab-strip").flex_1().min_w(0).h_full().items_center().gap(GAP).overflow_hidden()
         .on_size_change((size, cx) => { if (this.stripWidth !== size.width) { this.stripWidth = size.width; this.measured(cx); } })
         .on_window_mouse_move((e, cx) => {
           const zoom = Number(settings()?.zoom) || 1;
-          const activePaneDrag = shared("hub.pane.drag");
+          const activePaneDrag = paneDrag();
           if (activePaneDrag?.terminal) {
             if (e.pressed_button !== "left") {
               if (this.paneDrop) { this.paneDrop = null; cx.notify(); }
@@ -1150,14 +1121,14 @@ export default class Tabs extends View {
           }
         })
         .on_window_mouse_up("left", (e, cx) => {
-          const activePaneDrag = shared("hub.pane.drag");
+          const activePaneDrag = paneDrag();
           if (activePaneDrag?.terminal) {
             const zoom = Number(settings()?.zoom) || 1;
             const localX = (e.local_position ? e.local_position.x : (e.position && e.bounds ? e.position.x - e.bounds.x : 0)) / zoom;
             const localY = (e.local_position ? e.local_position.y : (e.position && e.bounds ? e.position.y - e.bounds.y : 0)) / zoom;
             const finalDrop = this.computePaneDropTarget(localX, localY, visibleRoots, shown, drawn) ?? this.paneDrop;
             this.paneDrop = null;
-            setShared("hub.pane.drag", null);
+            endPaneDrag();
             if (finalDrop?.over) {
               cx.spawn((cx2) => this.detachPaneToTab(activePaneDrag, finalDrop.targetIndex, cx2));
             }
@@ -1181,7 +1152,7 @@ export default class Tabs extends View {
         .children(visibleRoots.map((item) => renderTreeItem(item, 0, false)))
         .when(hidden.size > 0, el => el.child(more()))
         .child(button("tab-new", "+", newTabTip, () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
-        .when(Boolean(paneDrag), (el) => el.child(
+        .when(Boolean(draggedPane), (el) => el.child(
           h_flex()
             .id("tab-pane-drop-hint")
             .h(26)
@@ -1197,12 +1168,12 @@ export default class Tabs extends View {
             .text_size(11.5)
             .font_medium()
             .text_color(this.paneDrop?.over ? t.accent : t.muted)
-            .when(Boolean(paneDrag.icon), (b) => b.child(
-              paneDrag.tint
-                ? svg(paneDrag.icon).size(13).flex_none().text_color(this.paneDrop?.over ? t.accent : t.muted)
-                : image(paneDrag.icon).size(13).flex_none(),
+            .when(Boolean(draggedPane.icon), (b) => b.child(
+              draggedPane.tint
+                ? svg(draggedPane.icon).size(13).flex_none().text_color(this.paneDrop?.over ? t.accent : t.muted)
+                : image(draggedPane.icon).size(13).flex_none(),
             ))
-            .child(this.paneDrop?.over ? `Solte para separar "${paneDrag.label || "pane"}"` : "Arraste aqui para separar em nova aba"),
+            .child(this.paneDrop?.over ? `Solte para separar "${draggedPane.label || "pane"}"` : "Arraste aqui para separar em nova aba"),
         )));
   }
 }

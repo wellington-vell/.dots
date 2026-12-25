@@ -7,7 +7,7 @@ import { workspace } from "./support/fixture.js";
 import { byId, called, click as clickId, texts, walk } from "./support/fake-gpui.js";
 import { buildFileTree, flattenFileTree, ancestorDirPaths, formatRenameFrom } from "../config/mods/github-view/file-tree.js";
 import { buildSearchQuery } from "../config/mods/github-panel/filter.js";
-import { parseAgyModels } from "../config/mods/github-view/main.js";
+import { parseAgyModels } from "../lib/agent-launcher.js";
 import { clearGhPrefetchCache, getFreshPrefetch } from "../lib/gh-prefetch.js";
 import { ghTabs, openGhTab } from "../lib/issue-tabs.js";
 import { formatLatexMath } from "../lib/rich/diagrams.js";
@@ -49,7 +49,7 @@ for (const [name, click, flag, command, fallback] of BRANCH) test(`github-view: 
   assert.ok(!m.view[flag]);
   assert.equal(m.view.loads, 1);
   assert.ok(herdr.log.setShared.includes("hub.github.request"));
-  assert.equal(herdr.state.shared["hub.github.mutated"]?.draft, name === "mark ready" ? false : undefined);
+  assert.equal(herdr.state.shared["hub.github.mutations"]?.at(-1)?.draft, name === "mark ready" ? false : undefined);
   assert.equal(herdr.log.overlays.filter((o) => o.mod === "github-view" && o.kind === "dialog").length, name === "revert" ? 1 : 0);
   assert.equal(herdr.log.run.filter(([c]) => c.startsWith("tab.")).length, 0);
 
@@ -653,7 +653,7 @@ test("github-panel hover prefetch warms github-view and reopening an issue tab r
   clearGhPrefetchCache();
 });
 
-test("github-view agent-action-menu: shows versioned Claude and Antigravity model names", async () => {
+test("agent-picker: shows versioned Claude and Antigravity model names", async () => {
   // parseAgyModels handles both tab-separated and space-separated/spinner-prefixed lines.
   const parsedAgy = parseAgyModels(
     "\r⠋ Fetching...\rgemini-4-neon-high\tGemini Neon (High)\n"
@@ -668,7 +668,7 @@ test("github-view agent-action-menu: shows versioned Claude and Antigravity mode
     { key: "claude", name: "Claude Code", run: ["claude"] },
     { key: "antigravity", name: "Antigravity", run: ["agy"] },
   ];
-  const m = await mount("github-view", {
+  const m = await mount("agent-picker", {
     over: {
       exec: (cmd, args) => {
         if (cmd === "sh" && String(args[1]).includes(".claude/settings.json")) {
@@ -682,7 +682,6 @@ test("github-view agent-action-menu: shows versioned Claude and Antigravity mode
       },
     },
     props: {
-      role: "agent-action-menu",
       menuTitle: "Work on issue with…",
       actionLabel: "Work on issue",
       agents,
@@ -698,7 +697,7 @@ test("github-view agent-action-menu: shows versioned Claude and Antigravity mode
   assert.ok(!claudeText.includes("claude-opus-5-6"), "should not duplicate claude-opus-5-6 alongside Opus 5.6");
 
   // Switch provider to Antigravity -> shows all Antigravity model names immediately (even when agy CLI fails).
-  clickId(m.render(), "ghv-cap-antigravity", m.cx);
+  clickId(m.render(), "agent-antigravity", m.cx);
   await flush();
   const agyText = texts(m.render());
   for (const name of ["Gemini Neon", "Gemini Carbon", "Gemini Helium", "Gemini Hydrogen", "Orchestrator (Neon)", "Orchestrator (Carbon)", "Claude Opus 5.5", "Claude Sonnet 5.5"]) {
@@ -706,14 +705,13 @@ test("github-view agent-action-menu: shows versioned Claude and Antigravity mode
   }
 });
 
-test("github-view agent-action-menu: creates a space via space.new when no space exists and closes parentOverlay", async () => {
+test("agent-picker: creates a space via space.new when no space exists and closes parentOverlay", async () => {
   herdr.state.spaces = [];
   const agents = [{ key: "claude", name: "Claude Code", run: ["claude"] }];
-  const m = await mount("github-view", {
+  const m = await mount("agent-picker", {
     props: {
       overlay: "popup-1",
       parentOverlay: "perf-dialog-1",
-      role: "agent-action-menu",
       menuTitle: "Fix Herdr Performance with…",
       actionLabel: "Start fix",
       agents,
@@ -722,7 +720,7 @@ test("github-view agent-action-menu: creates a space via space.new when no space
     },
   });
   await flush();
-  clickId(m.render(), "ghv-cap-go", m.cx);
+  clickId(m.render(), "agent-go", m.cx);
   await flush();
   const [cmd, args] = herdr.log.run.at(-1);
   assert.equal(cmd, "space.new");
@@ -735,13 +733,12 @@ test("github-view agent-action-menu: creates a space via space.new when no space
   assert.ok(herdr.log.closedOverlays.includes("perf-dialog-1"));
 });
 
-test("github-view agent-action-menu: passes Antigravity task via --prompt-interactive instead of positional arg", async () => {
+test("agent-picker: passes Antigravity task via --prompt-interactive instead of positional arg", async () => {
   const agents = [{ key: "antigravity", name: "Antigravity", run: ["agy"] }];
-  const m = await mount("github-view", {
+  const m = await mount("agent-picker", {
     props: {
       overlay: "popup-2",
       parentOverlay: "perf-dialog-2",
-      role: "agent-action-menu",
       menuTitle: "Fix Herdr Performance with…",
       actionLabel: "Start fix",
       agents,
@@ -750,7 +747,7 @@ test("github-view agent-action-menu: passes Antigravity task via --prompt-intera
     },
   });
   await flush();
-  clickId(m.render(), "ghv-cap-go", m.cx);
+  clickId(m.render(), "agent-go", m.cx);
   await flush();
   const [cmd, args] = herdr.log.run.at(-1);
   assert.equal(cmd, "tab.new");
@@ -822,7 +819,7 @@ test("status-bar: hydrates GitHub list from local SQLite snapshot immediately wh
     },
   });
 
-  m.view.refresh(m.cx, false);
+  m.view.github.refresh(m.cx, false);
   await flush();
 
   // While sync is still blocked, hub.github must ALREADY contain the hydrated cached list with running=true.
@@ -841,8 +838,8 @@ test("status-bar: hydrates GitHub list from local SQLite snapshot immediately wh
 
   // If a subsequent sync fails, cached items must stay visible with error attached instead of being wiped.
   syncResult = { code: 1, stdout: "", stderr: "HTTP 502 Bad Gateway" };
-  m.view.lastRun = 0;
-  m.view.refresh(m.cx, false);
+  m.view.github.lastRun = 0;
+  m.view.github.refresh(m.cx, false);
   await flush();
   const afterErr = herdr.state.shared["hub.github"];
   assert.equal(afterErr?.running, false);
@@ -1458,7 +1455,7 @@ test("bare-repo hub space: status-bar, github-panel, panel-rail, quick-open, cha
   const sb = await mount("status-bar", {
     over: { spaces: spacesList, panes: panesList, focused: focusedState, shared: {}, exec: bareExec },
   });
-  sb.view.refresh(sb.cx, false);
+  sb.view.github.refresh(sb.cx, false);
   await flush();
   const gh = herdr.state.shared["hub.github"];
   assert.equal(gh?.spaceRepos?.sp0, hubDir, "status-bar must map the bare-hub space to its hub root");

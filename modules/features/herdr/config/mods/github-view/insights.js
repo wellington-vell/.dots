@@ -8,8 +8,8 @@ import { ghTheme } from "./theme.js";
 import { ago, openExternal as openUrl } from "./lib/rich/util.js";
 import { published } from "./lib/published.js";
 import { openGhTab } from "./lib/issue-tabs.js";
-import { copyWithFeedback } from "./lib/rich/blocks.js";
 import { ghCacheInsights, ghCacheInsightsReport, ghCacheSync } from "./lib/gh-cache.js";
+import { copyWithFeedback } from "./lib/rich/blocks.js";
 
 const ICON = {
   prOpen: "assets/octicons/git-pull-request.svg",

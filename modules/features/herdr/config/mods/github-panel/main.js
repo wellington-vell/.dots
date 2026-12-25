@@ -4,20 +4,20 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, shared, setShared, theme, run, exec, knownAgents, checking, props, openOverlay, } from "herdr";
+import { spaces, panes, focused, shared, theme, run, exec, knownAgents, checking, props, openOverlay, } from "herdr";
 import { spaceCwd } from "./lib/workspace.js";
 import { published } from "./lib/published.js";
 import { openGhTab, openGhInsightsTab } from "./lib/issue-tabs.js";
 import { renderSettingsPicker } from "./lib/settings-picker.js";
+import { execGh, TRANSIENT_ERROR } from "./lib/gh-client.js";
+import { applyLinkedMutation, applyMutation, countChecks, findGithubRepo, githubSyncRequest, mutationReader, pinnedForRepo, readPins, requestGithubSync, togglePin, updatePins } from "./lib/github-store.js";
 import { ghCacheQuery } from "./lib/gh-cache.js";
 import { prefetchGhItem, ghPrefetchKey } from "./lib/gh-prefetch.js";
 import {
-  TRANSIENT_ERROR,
   GH_META_QUERY,
   GH_PR_PAGE_QUERY,
   GH_ISSUE_PAGE_QUERY,
   GH_SEARCH_QUERY,
-  countChecks,
   normalizeQuery,
   isDefaultView,
   buildSearchQuery,
@@ -32,14 +32,6 @@ import {
 const SEARCH_TTL_MS = 3 * 60_000;
 const DEBOUNCE_MS = 320;
 const CACHE_DEBOUNCE_MS = 45;
-
-async function execGh(args, cwd, timeout = 25_000) {
-  let res = await exec("gh", args, { cwd, timeout });
-  if (res.code !== 0 && TRANSIENT_ERROR.test(res.stderr || res.stdout || "")) {
-    res = await exec("gh", args, { cwd, timeout });
-  }
-  return res;
-}
 
 function mapPrNode(p, space, entry) {
   const contexts = p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts ?? null;
@@ -94,49 +86,6 @@ function activeLinkedPrs(item) {
     .sort((a, b) => linkedPrRank(a) - linkedPrRank(b));
 }
 
-function pinSnapshot(item, kind) {
-  const k = kind ?? item.kind ?? "issue";
-  const base = {
-    kind: k,
-    number: Number(item.number),
-    title: String(item.title || ""),
-    url: String(item.url || ""),
-    state: String(item.state || "OPEN").toUpperCase(),
-    author: String(item.author || ""),
-    assignees: Array.isArray(item.assignees) ? item.assignees : [],
-    labels: Array.isArray(item.labels) ? item.labels.slice(0, 10) : [],
-    updatedAt: Number(item.updatedAt) || 0,
-    pinnedAt: Date.now(),
-  };
-  if (k === "pr") {
-    return {
-      ...base,
-      draft: Boolean(item.draft),
-      branch: String(item.branch || ""),
-      base: String(item.base || ""),
-      additions: Number(item.additions) || 0,
-      deletions: Number(item.deletions) || 0,
-      review: String(item.review || ""),
-      ci: String(item.ci || "none"),
-      checks: item.checks ?? null,
-      failed: Array.isArray(item.failed) ? item.failed : [],
-      stack: item.stack ?? null,
-    };
-  }
-  return {
-    ...base,
-    comments: Number(item.comments) || 0,
-    linkedPrs: Array.isArray(item.linkedPrs) ? item.linkedPrs.slice(0, 5) : [],
-  };
-}
-
-function pinnedForRepo(pinnedAll, slug, kind) {
-  if (!slug || !pinnedAll || typeof pinnedAll !== "object") return [];
-  const list = pinnedAll[String(slug).toLowerCase()];
-  if (!Array.isArray(list)) return [];
-  return list.filter((p) => p && p.kind === kind && Number.isFinite(Number(p.number)));
-}
-
 function mapIssueNode(i, space, entry) {
   const linkedPrs = normalizeLinkedPrs(i.closedByPullRequestsReferences?.nodes);
   return {
@@ -169,23 +118,6 @@ function activeCwd(space) {
   const liveCwd = paneInSpace?.cwd || (paneInSpace ? f?.cwd : null) || spacePaneCwd || f?.cwd;
   if (space?.id && liveCwd) spaceCwd.set(space.id, liveCwd);
   return liveCwd || (space?.id ? spaceCwd.get(space.id) : null) || space?.folder || null;
-}
-
-function resolveRepoForSpace(gh, space) {
-  const repos = gh?.repos ?? {};
-  const cwd = activeCwd(space);
-  if (cwd) {
-    let best = null;
-    for (const [root, entry] of Object.entries(repos)) {
-      if ((cwd === root || cwd.startsWith(`${root}/`)) && (!best || root.length > best.repo.length)) {
-        best = entry;
-      }
-    }
-    if (best) return { entry: best, cwd, matchedByCwd: true };
-  }
-  const mapped = space?.id ? gh?.spaceRepos?.[space.id] : null;
-  const fallback = mapped && repos[mapped] ? repos[mapped] : null;
-  return { entry: fallback, cwd, matchedByCwd: false };
 }
 
 const openUrl = (url) => url && exec("xdg-open", [url]);
@@ -223,8 +155,8 @@ export default class GitHub extends View {
     this.showTop = false;
     this.scrollCheckPending = false;
     this.lastFocusTs = shared("hub.github.focus") ?? 0;
-    this.lastMutatedAt = shared("hub.github.mutated")?.at ?? 0;
-    this.lastGhReq = shared("hub.github.request") ?? 0;
+    this.newMutations = mutationReader();
+    this.lastGhReq = githubSyncRequest();
     this._lastEntry = null;
     this._lastSpace = null;
     this._lastState = null;
@@ -371,7 +303,7 @@ export default class GitHub extends View {
           "-f", `owner=${owner}`,
           "-f", `name=${name}`,
           "-f", `query=${GH_META_QUERY}`,
-        ], entry.repo, 20_000);
+        ], { cwd: entry.repo, timeout: 20_000 });
         if (res.code === 0) {
           const data = JSON.parse(res.stdout || "{}")?.data;
           const r = data?.repository;
@@ -617,45 +549,12 @@ export default class GitHub extends View {
     }
   }
 
-  applyMutation(mut, gh, pinnedAll) {
-    if (!mut || (mut.number == null && !Array.isArray(mut.numbers))) return;
-    const nums = new Set(
-      (Array.isArray(mut.numbers) && mut.numbers.length ? mut.numbers : [mut.number])
-        .map((n) => Number(n))
-        .filter((n) => Number.isFinite(n) && n > 0),
-    );
-    if (!nums.size) return;
-    const slug = String(mut.repoName || "").toLowerCase();
+  // Shows an edit made elsewhere at once, in the pages already loaded and in the pins.
+  showMutation(mut, gh) {
+    const slug = String(mut.repoName || "").toLowerCase(), nums = new Set(mut.numbers);
     const isClosedOrMerged = mut.state === "MERGED" || mut.state === "CLOSED";
-    const patchFields = mut.patch && typeof mut.patch === "object" ? mut.patch : null;
-    const applyPatch = (item) => {
-      if (!nums.has(Number(item?.number))) return item;
-      const next = { ...item };
-      if (mut.state) next.state = mut.state;
-      if (typeof mut.draft === "boolean") next.draft = mut.draft;
-      if (patchFields) {
-        if (typeof patchFields.title === "string" && patchFields.title) next.title = patchFields.title;
-        if (typeof patchFields.state === "string" && patchFields.state) next.state = patchFields.state;
-        if (typeof patchFields.draft === "boolean") next.draft = patchFields.draft;
-        if (Number.isFinite(Number(patchFields.comments))) next.comments = Number(patchFields.comments);
-        if (Array.isArray(patchFields.labels)) next.labels = patchFields.labels;
-        if (Number.isFinite(Number(patchFields.updatedAt)) && patchFields.updatedAt > 0) next.updatedAt = Number(patchFields.updatedAt);
-        if (Array.isArray(patchFields.linkedPrs)) next.linkedPrs = patchFields.linkedPrs;
-      }
-      return next;
-    };
-    const patchLinked = (item) => {
-      if (!Array.isArray(item?.linkedPrs) || !item.linkedPrs.some((pr) => nums.has(Number(pr?.number)))) return item;
-      return {
-        ...item,
-        linkedPrs: item.linkedPrs.map((pr) => {
-          if (!nums.has(Number(pr?.number))) return pr;
-          if (isClosedOrMerged) return { ...pr, state: mut.state };
-          if (typeof mut.draft === "boolean") return { ...pr, draft: mut.draft };
-          return pr;
-        }),
-      };
-    };
+    const applyPatch = (item) => (nums.has(Number(item?.number)) ? applyMutation(item, mut) : item);
+    const patchLinked = (item) => applyLinkedMutation(item, mut);
     const matchRepos = new Set();
     if (mut.repo) matchRepos.add(mut.repo);
     if (slug && gh?.repos) {
@@ -741,21 +640,7 @@ export default class GitHub extends View {
         }
       }
     }
-    if (slug && pinnedAll && Array.isArray(pinnedAll[slug])) {
-      let changed = false;
-      const nextList = pinnedAll[slug].map((p) => {
-        if (mut.kind === p.kind && nums.has(Number(p.number))) {
-          const next = applyPatch(p);
-          if (JSON.stringify(next) !== JSON.stringify(p)) { changed = true; return next; }
-        }
-        if (mut.kind === "pr" && p.kind === "issue") {
-          const next = patchLinked(p);
-          if (next !== p) { changed = true; return next; }
-        }
-        return p;
-      });
-      if (changed) setShared("hub.github.pinned", { ...pinnedAll, [slug]: nextList });
-    }
+    updatePins(mut);
   }
 
   findLiveItem(kind, number, state) {
@@ -787,25 +672,6 @@ export default class GitHub extends View {
       repo: entry?.repo ?? "",
       repoName: entry?.name ?? "",
     };
-  }
-
-  togglePin(item, kind, entry, cx) {
-    const slug = String(entry?.name || item?.repoName || "").toLowerCase();
-    const num = Number(item?.number);
-    if (!slug || !Number.isFinite(num) || num <= 0) return;
-    const k = kind ?? item.kind ?? (this.tab === "prs" ? "pr" : "issue");
-    const raw = shared("hub.github.pinned");
-    const all = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-    const list = Array.isArray(all[slug]) ? all[slug] : [];
-    const idx = list.findIndex((p) => p && p.kind === k && Number(p.number) === num);
-    const nextList = idx >= 0
-      ? list.filter((_, i) => i !== idx)
-      : [...list, pinSnapshot(item, k)];
-    const nextAll = { ...all };
-    if (nextList.length) nextAll[slug] = nextList;
-    else delete nextAll[slug];
-    setShared("hub.github.pinned", nextAll);
-    cx.notify();
   }
 
   // Pool of locally known items for instant 0ms client-side filtering while typing or waiting on GitHub.
@@ -927,7 +793,7 @@ export default class GitHub extends View {
             "-f", `query=${GH_SEARCH_QUERY}`,
           ];
           if (after) args.push("-f", `after=${after}`);
-          const res = await execGh(args, entry.repo, 25_000);
+          const res = await execGh(args, { cwd: entry.repo });
           if (res.code !== 0) throw new Error((res.stderr || "gh search failed").trim().split("\n")[0]);
           const parsed = JSON.parse(res.stdout || "{}");
           const s = parsed?.data?.search;
@@ -978,7 +844,7 @@ export default class GitHub extends View {
       "-F", `first=${state.pageSize}`,
       "-f", `after=${cursor}`,
       "-f", `query=${query}`,
-    ], entry.repo, 25_000);
+    ], { cwd: entry.repo });
     if (res.code !== 0) throw new Error((res.stderr || "gh api graphql failed").trim().split("\n")[0]);
     const parsed = JSON.parse(res.stdout || "{}");
     const conn = kind === "pr" ? parsed?.data?.repository?.pullRequests : parsed?.data?.repository?.issues;
@@ -1074,8 +940,7 @@ export default class GitHub extends View {
         sb.invalidatedAt = now;
       }
     }
-    this.lastGhReq = now;
-    setShared("hub.github.request", now);
+    this.lastGhReq = requestGithubSync();
     if (!isDefaultView(this.query[this.tab])) {
       this.triggerRemoteSearch(1, cx, { force: true });
     }
@@ -1117,21 +982,18 @@ export default class GitHub extends View {
     }
     const space = spaces().find((s) => s.active);
     const gh = published("hub.github") ?? {};
-    const { entry, cwd, matchedByCwd } = resolveRepoForSpace(gh, space);
+    const cwd = activeCwd(space);
+    const { entry, byCwd: matchedByCwd } = findGithubRepo(gh, { cwd, space: space?.id });
     const state = this.getRepoState(entry, gh.at ?? 0);
     this._lastEntry = entry;
     this._lastSpace = space;
     this._lastState = state;
     if (entry) this.ensureMeta(entry, cx);
 
-    const mut = shared("hub.github.mutated");
-    const pinnedAll = shared("hub.github.pinned") ?? {};
-    const hasNewMut = Boolean(mut && typeof mut.at === "number" && mut.at > this.lastMutatedAt);
-    if (hasNewMut) {
-      this.lastMutatedAt = mut.at;
-      this.applyMutation(mut, gh, pinnedAll);
-    }
-    const ghReq = shared("hub.github.request") ?? 0;
+    const muts = this.newMutations(), hasNewMut = muts.length > 0;
+    for (const mut of muts) this.showMutation(mut, gh);
+    const pinnedAll = readPins();
+    const ghReq = githubSyncRequest();
     const hasExtReq = typeof ghReq === "number" && ghReq > this.lastGhReq;
     if (hasExtReq) {
       this.lastGhReq = ghReq;
@@ -1260,11 +1122,11 @@ export default class GitHub extends View {
       if (!entry) {
         this.lastAsked = Date.now();
         this.lastAskedCwd = cwd;
-        setShared("hub.github.request", this.lastAsked);
+        requestGithubSync();
       } else if (!matchedByCwd && cwd && cwd !== this.lastAskedCwd) {
         this.lastAsked = Date.now();
         this.lastAskedCwd = cwd;
-        setShared("hub.github.request", this.lastAsked);
+        requestGithubSync();
       }
     }
 
@@ -1329,7 +1191,8 @@ export default class GitHub extends View {
         .on_mouse_down("left", stop)
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          this.togglePin(item, kind, entry, cx);
+          togglePin(entry?.name || item?.repoName, kind, item);
+          cx.notify();
         })
         .child(svg("mods/workspace-chrome/pin.svg").size(11));
 

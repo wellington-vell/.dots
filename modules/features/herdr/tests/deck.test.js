@@ -5,7 +5,7 @@ import * as herdr from "herdr";
 import { mount } from "./support/mount.js";
 import { workspace } from "./support/fixture.js";
 import { CARD_W, COLLAPSED_W, ICON_W, MODES, PRIORITIES, deckLayout, modeOf, nextMode, pickFront, priorityOf, resolveMode, sortAlerts } from "../config/mods/chat-bar/deck.js";
-import { wheelStep } from "../lib/workspace.js";
+import { wheelStep } from "../lib/wheel-step.js";
 
 const find = (n, id) => {
   if (!n?.$) return undefined;
