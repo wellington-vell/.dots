@@ -3,6 +3,8 @@
 import { openOverlay, setShared } from "herdr";
 
 const DIALOG = { kind: "dialog", width: 0.86, height: 0.88 };
+// Taller, so that the sidebar of a pull request or an issue fits without scrolling.
+const ITEM_DIALOG = { ...DIALOG, height: 0.97 };
 
 export const ghTabs = globalThis[Symbol.for("herdr.ghTabs.v1")] ??= new Map();
 export const ghOpenRequests = globalThis[Symbol.for("herdr.ghOpenRequests.v1")] ??= new Map();
@@ -28,7 +30,7 @@ export function openGhTab(kind, item) {
   setShared("hub.ghView.openTick", now);
   return openOverlay({
     mod: "github-view",
-    ...DIALOG,
+    ...ITEM_DIALOG,
     props: { kind, repo: item.repo || null, repoName, number, title, url },
   });
 }
