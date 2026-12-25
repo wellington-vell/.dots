@@ -184,6 +184,29 @@ export async function hubWorktree(cwd, on = null, { any = false } = {}) {
   return list?.code === 0 ? pickHubWorktree(list.stdout, head?.code === 0 ? head.stdout.trim() : null, { any }) : null;
 }
 
+// Where to look for a project's files from `cwd`: there, but in a bare hub in the worktree that stands
+// for it. The hub itself has no .gitignore, and holds every worktree and its caches.
+const SEARCH_ROOT_TTL = 60_000;
+const searchRoots = new Map();
+export async function searchRoot(cwd, on = null) {
+  if (!cwd) return cwd;
+  const key = JSON.stringify([on ?? null, cwd]), hit = searchRoots.get(key);
+  if (hit && Date.now() - hit.at < SEARCH_ROOT_TTL) return hit.root;
+  let root = cwd;
+  try {
+    if (!(await resolveGitRoot(cwd, on)) && (await probeGitRepo(cwd, on)).bare) root = await hubWorktree(cwd, on, { any: true }) ?? cwd;
+  } catch { return cwd; }
+  if (searchRoots.size > 64) searchRoots.clear();
+  searchRoots.set(key, { root, at: Date.now() });
+  return root;
+}
+
+// What to call it: `hub/worktree` when it isn't the folder itself.
+export function searchRootName(root, cwd) {
+  const base = (p) => String(p ?? "").split(/[\\/]/).pop();
+  return root && cwd && root !== cwd ? `${base(cwd)}/${base(root)}` : base(root);
+}
+
 // `git status` of a repository, one run for every panel that asks around the same time. Only plain
 // data and the task's own is_done() are shared: the panels are separate copies in one VM.
 const statusScans = globalThis[Symbol.for("herdr.repoStatus.v3")] ??= new Map();

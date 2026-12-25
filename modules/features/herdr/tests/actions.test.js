@@ -185,6 +185,61 @@ for (const bare of [false, true]) test(`changes-panel: a stash dropped in a term
   }
 });
 
+test("quick-open and search-panel: a bare hub is searched in its branch's worktree, a worktree in itself", async () => {
+  const at = (cwd, bare) => ({
+    spaces: [{ id: "s1", name: "x", folder: cwd, active: true, tabs: [] }], panes: [], focused: null, shared: {},
+    exec: async (cmd, args) => {
+      const ok = (stdout) => ({ code: 0, stdout, stderr: "" });
+      if (cmd === "rg") return args.includes("--files") ? ok("src/a.js\n")
+        : ok(JSON.stringify({ type: "match", data: { path: { text: "./src/a.js" }, lines: { text: "needle\n" }, line_number: 3, submatches: [{ start: 0, end: 6 }] } }));
+      if (cmd !== "git") return ok("");
+      if (args.includes("--show-toplevel")) return bare ? { code: 128, stdout: "", stderr: "fatal: this operation must be run in a work tree" } : ok(`${cwd}\n`);
+      if (args.includes("--git-dir")) return ok(`${cwd}/.git\n${cwd}/.git\n`);
+      if (args.includes("--git-common-dir")) return ok(`${cwd}/.git\n`);
+      if (args.includes("symbolic-ref")) return ok("main\n");
+      if (args.includes("worktree")) return ok(`worktree ${cwd}\nbare\n\nworktree ${cwd}/wt/x\nbranch refs/heads/x\n\nworktree ${cwd}/main\nbranch refs/heads/main\n`);
+      return ok("");
+    },
+  });
+  for (const [cwd, bare, root, label] of [["/hubs/one", true, "/hubs/one/main", "one/main"], ["/hubs/plain", false, "/hubs/plain", "plain"]]) {
+    const rgAt = () => herdr.log.exec.filter(([c]) => c === "rg").map(([, , o]) => o.cwd);
+    const qo = await mount("quick-open", { props: { overlay: "o1" }, over: at(cwd, bare) });
+    await flush();
+    assert.deepEqual(rgAt(), [root]);
+    assert.ok(JSON.stringify(texts(qo.render())).includes(label), label);
+    qo.view.openSelected(qo.cx);
+    await flush();
+    const opened = herdr.log.overlays.at(-1);
+    assert.deepEqual([opened.mod, opened.props.root, opened.props.path], ["file-view", root, "src/a.js"]);
+
+    const sp = await mount("search-panel", { over: at(cwd, bare) });
+    sp.render();
+    sp.view.query = "needle";
+    sp.view.runSearch(sp.cx);
+    await flush();
+    assert.deepEqual(rgAt(), [root]);
+    assert.equal(sp.view.root, root, "matches open from where they were found");
+    assert.equal(sp.view.files.length, 1);
+    sp.render();
+    assert.equal(sp.view.root, root, "a redraw keeps it");
+  }
+});
+
+test("quick-open: typing on finds what a fresh search would, and so does going back", async () => {
+  const m = await mount("quick-open", { props: { overlay: "o1" } }), v = m.view;
+  await flush();
+  v.allFiles = ["src/study.js", "src/Study/form.js", "src/steady.js", "docs/usage.md", "s/t/u.txt"];
+  const search = (q) => { v.rawQuery = q; v.recompute(); return v.filtered.map((f) => f.path); };
+  for (const q of ["s", "st", "stu", "STUD", "stud:12", "study", "st", "", "us", "u"]) {
+    const typed = search(q);
+    v.matched = null;
+    assert.deepEqual(typed, search(q), q);
+  }
+  search("stu");
+  v.allFiles = ["stuff.js"];
+  assert.deepEqual(search("stuf"), ["stuff.js"], "a new list is searched whole");
+});
+
 test("search-panel: an emptied search clears its results", async () => {
   const m = await mount("search-panel"), v = m.view;
   for (const clear of [() => v.scheduleSearch(m.cx), () => v.runSearch(m.cx)]) {

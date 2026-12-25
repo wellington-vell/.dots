@@ -11,6 +11,7 @@ import { linearCacheSearch, linearEnabled } from "./lib/linear-cache.js";
 import { published } from "./lib/published.js";
 import { findGithubRepo } from "./lib/github-store.js";
 import { ghCacheQuery } from "./lib/gh-cache.js";
+import { searchRoot, searchRootName } from "./lib/git.js";
 import { location } from "./lib/workspace.js";
 
 const MAX_SHOWN = 60;
@@ -130,11 +131,13 @@ function renderMatchedText(text, indexSet, offset, baseColor, hiColor) {
 export default class QuickOpen extends View {
   init(_props, cx) {
     const loc = location();
-    this.root = loc.cwd;
+    this.cwd = loc.cwd;
+    this.root = loc.cwd; // or, in a bare hub, its worktree once loadFiles() knows it
     this.space = loc.space;
     this.on = loc.on;
     this.rawQuery = "";
     this.allFiles = [];
+    this.matched = null; // the files the last query matched
     this.recent = readRecent(this.root);
     this.filtered = [];
     this.ghItems = [];
@@ -188,6 +191,8 @@ export default class QuickOpen extends View {
     }
     cx.spawn(async (cx) => {
       try {
+        this.root = await searchRoot(this.cwd, this.on);
+        this.recent = readRecent(this.root);
         const r = await exec("rg", ["--files", "--hidden", "--glob", "!.git/**", "--color", "never"], { cwd: this.root, on: this.on });
         if (r.code !== 0 && !r.stdout) {
           this.error = (r.stderr || "Cannot list project files").trim().split("\n")[0];
@@ -230,14 +235,19 @@ export default class QuickOpen extends View {
       return;
     }
 
-    const scored = [];
-    for (const path of this.allFiles) {
+    // What a longer query matches, its beginning matched too: typing on only looks at those again.
+    const low = q.toLowerCase(), last = this.matched;
+    const from = last?.of === this.allFiles && low.startsWith(last.q) ? last.paths : this.allFiles;
+    const scored = [], paths = [];
+    for (const path of from) {
       const m = fuzzyScore(path, q);
       if (!m) continue;
+      paths.push(path);
       const rIdx = recentRank.get(path);
       const bonus = rIdx !== undefined ? Math.max(5, 40 - rIdx) : 0;
       scored.push({ path, score: m.score + bonus, indices: m.indices, recent: rIdx !== undefined });
     }
+    this.matched = { of: this.allFiles, q: low, paths };
     scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
     this.filtered = scored.slice(0, MAX_SHOWN).map((item) => {
       const slash = item.path.lastIndexOf("/");
@@ -274,7 +284,7 @@ export default class QuickOpen extends View {
   scheduleGhSearch(cx) {
     const dseq = ++this.ghDebounceSeq;
     const raw = (this.rawQuery ?? "").trimStart().slice(1).trim();
-    const entry = findGithubRepo(published("hub.github"), { cwd: this.root, space: this.space }).entry;
+    const entry = findGithubRepo(published("hub.github"), { cwd: this.cwd, space: this.space }).entry;
     if ((!entry?.name && !linearEnabled()) || checking()) {
       this.ghItems = [];
       this.ghLoading = false;
@@ -381,11 +391,11 @@ export default class QuickOpen extends View {
   render() {
     const t = theme();
     const light = isLightTheme(t);
-    const rootName = this.root?.split(/[\\/]/).pop() ?? "";
+    const rootName = searchRootName(this.root, this.cwd);
     const { line } = parseQuery(this.rawQuery);
 
     const ghMode = this.isGhMode();
-    const ghEntry = ghMode ? findGithubRepo(published("hub.github"), { cwd: this.root }).entry : null;
+    const ghEntry = ghMode ? findGithubRepo(published("hub.github"), { cwd: this.cwd }).entry : null;
     const shown = this.activeList();
 
     const ghRowIcon = (it) => {

@@ -5,6 +5,7 @@ import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualLi
 import { exec, theme, props, nextCommand, shared } from "herdr";
 import { isLightTheme, fileIcon } from "./lib/material-icons/icons.js";
 import { openViewerTab } from "./lib/viewer-tabs.js";
+import { searchRoot, searchRootName } from "./lib/git.js";
 import { location } from "./lib/workspace.js";
 
 const MAX_MATCHES = 500;
@@ -203,12 +204,20 @@ export default class Search extends View {
     });
   }
 
+  // In a bare hub, a search then moves `root` to its worktree.
+  moveTo(loc) {
+    const key = JSON.stringify([loc.cwd, loc.on]);
+    if (key === this.rootKey) return false;
+    this.root = loc.cwd;
+    this.on = loc.on;
+    this.rootKey = key;
+    return true;
+  }
+
   runSearch(cx) {
     const q = this.query;
     const loc = location();
-    this.root = loc.cwd;
-    this.on = loc.on;
-    this.rootKey = JSON.stringify([loc.cwd, loc.on]);
+    this.moveTo(loc);
 
     if (!q || !q.trim()) {
       this.clearResults(cx);
@@ -246,8 +255,11 @@ export default class Search extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("rg", args, { cwd: loc.cwd, on: loc.on });
+        const root = await searchRoot(loc.cwd, loc.on);
         if (this.seq !== seq) return;
+        const r = await exec("rg", args, { cwd: root, on: loc.on });
+        if (this.seq !== seq) return;
+        this.root = root;
         // rg exit codes: 0 = matches found, 1 = no matches, 2 = error (may still include matches in stdout)
         if (r.code === 1) {
           this.files = [];
@@ -300,13 +312,7 @@ export default class Search extends View {
 
   render(cx) {
     const loc = location();
-    const nextKey = JSON.stringify([loc.cwd, loc.on]);
-    if (nextKey !== this.rootKey) {
-      this.root = loc.cwd;
-      this.on = loc.on;
-      this.rootKey = nextKey;
-      if (this.query.trim()) cx.timer.after(0, (cx) => this.runSearch(cx));
-    }
+    if (this.moveTo(loc) && this.query.trim()) cx.timer.after(0, (cx) => this.runSearch(cx));
 
     const focusTs = shared("hub.search.focus");
     if (typeof focusTs === "number" && focusTs !== this.lastFocusTs) {
@@ -317,7 +323,7 @@ export default class Search extends View {
     const t = theme();
     const light = isLightTheme(t);
     const bare = props()?.bare === true;
-    const rootName = this.root?.split(/[\\/]/).pop() ?? "";
+    const rootName = searchRootName(this.root, loc.cwd);
 
     const toggleBtn = (id, label, tip, active, onClick) => div()
       .id(id)
