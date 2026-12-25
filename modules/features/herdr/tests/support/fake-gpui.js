@@ -91,6 +91,8 @@ export function* walk(el) {
 export const texts = (el) => [...walk(el)].filter((n) => "text" in n).map((n) => n.text);
 export const called = (node, name) => node.calls.filter(([n]) => n === name).map(([, a]) => a);
 export const byId = (el, id) => [...walk(el)].find((n) => n.calls && called(n, "id").some(([x]) => x === id));
+// Whether an icon turns inside the element with that id.
+export const spins = (el, id) => [...walk({ $: byId(el, id) })].some((n) => n.calls && called(n, "spin").length > 0);
 export function click(el, id, cx, event = {}) {
   const node = byId(el, id);
   if (!node) throw new Error(`nothing drawn with id ${id}`);

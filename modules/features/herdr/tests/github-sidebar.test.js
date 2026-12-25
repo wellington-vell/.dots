@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { flush, mount } from "./support/mount.js";
+import { click, spins } from "./support/fake-gpui.js";
 
 const start = () => ({
   issue: { labels: [{ name: "bug", color: "f00", description: "" }] },
@@ -135,4 +136,16 @@ test("github-view: a new sub-issue appears once GitHub made it", async () => {
   await m.answered();
   assert.equal(m.view.subIssues.length, 1);
   assert.equal(m.view.taskError, "Couldn't create sub-issue: permission denied");
+});
+
+test("github-view: the reload button spins from the press until GitHub answers", async () => {
+  const m = await open(() => ({ code: 1, stdout: "", stderr: "offline" }));
+  Object.assign(m.view, { sidebar: null, subIssues: [] }); // the made-up ones lack what drawing needs
+  assert.equal(spins(m.render(), "ghv-reload"), false);
+  const { notified } = m.cx;
+  click(m.render(), "ghv-reload", m.cx);
+  assert.ok(m.cx.notified > notified, "drawn again at once");
+  assert.equal(spins(m.render(), "ghv-reload"), true);
+  await m.answered();
+  assert.equal(spins(m.render(), "ghv-reload"), false);
 });

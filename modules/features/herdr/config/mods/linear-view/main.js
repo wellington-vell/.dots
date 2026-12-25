@@ -1014,7 +1014,9 @@ export default class LinearView extends RichView {
         // Right subtle actions
         .child(h_flex().flex_none().gap(6).items_center()
           .when(Boolean(url), (el) => el.child(ghostBtn("linv-web", "Open in Linear", () => openExternalUrl(url), ICON.external)))
-          .child(ghostBtn("linv-reload", "↻", (cx2) => this.load(cx2)))
+          .child(ghostBtn("linv-reload", this.loading ? null : "↻", (cx2) => this.load(cx2)).w(30).px(0).justify_center()
+            .tooltip(this.loading ? "Updating from Linear…" : "Update from Linear")
+            .when(this.loading, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(ln.link).spin(900))))
           .when(Boolean(overlayId), (el) => el.child(ghostBtn("linv-close", "×", () => closeOverlay(overlayId)).tooltip("Close (Esc)")))))
       // -----------------------------------------------------------------------
       // Main Two-Column Content Area

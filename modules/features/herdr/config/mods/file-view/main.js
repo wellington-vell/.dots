@@ -166,6 +166,7 @@ export default class Viewer extends Base {
     this.del = 0;
     this.lineCount = 0;
     this.loading = false;
+    this.reloadShown = false;
     this.busy = false;
     this.error = null;
     this.staged = Boolean(this.p.staged);
@@ -279,6 +280,15 @@ export default class Viewer extends Base {
         }
       } catch {}
     });
+  }
+
+  // The reload button. A local file is read in a few ms, so its spinner stays long enough to be seen.
+  // (load() itself doesn't redraw at the start: it also runs at every change in the folder.)
+  reload(cx) {
+    this.reloadShown = true;
+    this.load(cx);
+    cx.notify();
+    cx.timer.after(450, (cx2) => { this.reloadShown = false; cx2.notify(); });
   }
 
   setRows(rows) {
@@ -552,6 +562,7 @@ export default class Viewer extends Base {
       Math.ceil(this.longest * charWidth(size)) + this.gutter(size) + (isDiff ? 14 : 0) + 48
     );
 
+    const reloading = this.loading || this.reloadShown;
     const headerBtn = (id, label, tip, onClick, active = false) => div()
       .id(id)
       .px(8)
@@ -652,7 +663,8 @@ export default class Viewer extends Base {
         .when(!(p.kind !== "commit" && isRasterImagePath(p.path)) && !(this.mdPreview && p.kind === "file" && isMarkdownPath(p.path)) && !(this.htmlPreview && p.kind === "file" && isHtmlPath(p.path)), (el) => el
           .child(headerBtn("v-find", "Find", "Find in file (Ctrl+F)", (cx) => this.findOpen ? this.closeFind(cx) : this.openFind(cx), this.findOpen))
           .child(headerBtn("v-wrap", "Wrap", this.wrap ? "Word wrap ON (Alt+Z to disable)" : "Word wrap OFF (Alt+Z to enable)", (cx) => this.toggleWrap(cx), this.wrap)))
-        .child(headerBtn("v-reload", "↻", "Reload", (cx) => this.load(cx)))
+        .child(headerBtn("v-reload", reloading ? svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.accent).spin(900) : "↻",
+          reloading ? "Reloading…" : "Reload", (cx) => this.reload(cx)).w(28).px(0).justify_center())
         .when(Boolean(overlayId), (el) => el.child(headerBtn("v-close", "×", "Close (Esc)", () => closeOverlay(overlayId)))))
       // In-file find bar (Ctrl+F)
       .when(this.findOpen, (el) => el.child(

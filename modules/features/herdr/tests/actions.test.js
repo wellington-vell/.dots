@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import * as herdr from "herdr";
 import { flush, mount } from "./support/mount.js";
 import { workspace } from "./support/fixture.js";
-import { byId, called, click as clickId, texts, walk } from "./support/fake-gpui.js";
+import { byId, called, click as clickId, spins, texts, walk } from "./support/fake-gpui.js";
 import { buildFileTree, flattenFileTree, ancestorDirPaths, formatRenameFrom } from "../config/mods/github-view/file-tree.js";
 import { buildSearchQuery } from "../config/mods/github-panel/filter.js";
 import { parseAgyModels } from "../lib/agent-launcher.js";
@@ -1250,6 +1250,24 @@ test("file-view: commit viewer falls back to GitHub API patch when not available
   const tree = m.render();
   assert.ok(texts(tree).some((t) => t.includes("update lock secrets")));
   assert.ok(byId(tree, "v-commit-browser"), "expected Browser fallback button for commit with url");
+});
+
+test("file-view: the reload button spins long enough to be seen, but not for a change in the folder", async () => {
+  const m = await mount("file-view", { props: { kind: "file", root: "/tmp", path: "a.txt" } });
+  await flush();
+  const spinning = () => spins(m.render(), "v-reload");
+  assert.equal(spinning(), false);
+  let { notified } = m.cx;
+  clickId(m.render(), "v-reload", m.cx);
+  assert.ok(m.cx.notified > notified, "drawn again at once");
+  await flush();
+  assert.equal(m.view.loading, false);
+  assert.equal(spinning(), true);
+  await m.advance(500);
+  assert.equal(spinning(), false);
+  ({ notified } = m.cx);
+  m.view.load(m.cx); // what the folder watch does
+  assert.equal(m.cx.notified, notified);
 });
 
 test("github-view link handler: terminal commit URL opens file-view commit overlay", async () => {

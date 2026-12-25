@@ -782,7 +782,9 @@ export default class GhView extends Base {
             .when(Boolean(this.issue?.html_url || p.url), (el) => el.child(
               headerBtn("ghv-web", "Open in Browser", () => openUrl(this.issue?.html_url || p.url), ICON.external)
             ))
-            .child(headerBtn("ghv-reload", this.loading && this.issue ? "↻ …" : "↻", (cx2) => this.load(cx2, { force: true })))
+            .child(headerBtn("ghv-reload", this.loading ? null : "↻", (cx2) => this.load(cx2, { force: true })).w(34).px(0).justify_center()
+              .tooltip(this.loading ? "Updating from GitHub…" : "Update from GitHub")
+              .when(this.loading, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(13).flex_none().text_color(gh.link).spin(900))))
             .when(Boolean(overlayId), (el) => el.child(
               headerBtn("ghv-close", "×", () => closeOverlay(overlayId)).tooltip("Close (Esc)")
             ))))

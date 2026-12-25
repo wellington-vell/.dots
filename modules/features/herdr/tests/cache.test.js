@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as herdr from "herdr";
 import { flush, mount } from "./support/mount.js";
-import { click, texts } from "./support/fake-gpui.js";
+import { click, spins, texts } from "./support/fake-gpui.js";
 import { publishMutation } from "../lib/github-store.js";
 
 const ok = (value) => ({ code: 0, stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "" });
@@ -160,6 +160,24 @@ test("linear-view: Linear's answer replaces the copy, and refreshes the cache wh
   assert.match(said, /Import sheets/);
   assert.doesNotMatch(said, /Cached title|this is the copy/);
   assert.deepEqual(runs("linear-cache"), ["get COR-9", "upsert COR-9"]);
+});
+
+test("linear-view: the reload button spins until Linear answers", async () => {
+  let held = null, release;
+  const live = ok({ data: { issue: { ...NODE, comments: { nodes: [] } } } });
+  const m = await linearView(async () => { await held; return live; });
+  assert.equal(spins(m.render(), "linv-reload"), false);
+  held = new Promise((r) => { release = r; });
+  const { notified } = m.cx;
+  click(m.render(), "linv-reload", m.cx);
+  assert.ok(m.cx.notified > notified, "drawn again at once");
+  await flush();
+  assert.equal(spins(m.render(), "linv-reload"), true);
+  const before = m.cx.notified;
+  release();
+  await flush();
+  assert.ok(m.cx.notified > before, "drawn again when done");
+  assert.equal(spins(m.render(), "linv-reload"), false);
 });
 
 test("github-view: the sidebar lists the Linear issues of a pull request", async () => {

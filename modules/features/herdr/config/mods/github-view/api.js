@@ -62,6 +62,7 @@ export const Api = (Base) => class extends Base {
     this.fileDiffLoading.clear();
     this.fileDiffFailed.clear();
     this.invalidateFilesRows();
+    cx.notify(); // turns the reload button's spinner on
     const seq = (this.seq = (this.seq ?? 0) + 1);
     const [owner, repo] = p.repoName.split("/");
     const isPr = p.kind === "pr";
