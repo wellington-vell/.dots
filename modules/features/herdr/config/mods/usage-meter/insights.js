@@ -1210,9 +1210,9 @@ export function renderInsightsDashboard({
               div().id("dash-reset").h(24).px(9).flex().items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
                 .text_size(11).text_color(t.muted).cursor_pointer()
                 .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .tooltip("Clear accumulated local telemetry history")
+                .tooltip("Forget everything measured until now, here and in what Review gives the agent")
                 .on_click((_e, cx) => onReset(cx))
-                .child("Reset history"),
+                .child("Clean up"),
             )
             .when(Boolean(onClose), (el) => el.child(
               div().id("dash-close").h(24).px(7).flex().items_center().justify_center().rounded(6).bg(t.raised).border_1().border_color(t.border)

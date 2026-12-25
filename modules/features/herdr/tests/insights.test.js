@@ -1,7 +1,7 @@
 // Local telemetry collection and bottleneck insights (sidebar section + full-tab dashboard).
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { setup, mount } from "./support/mount.js";
+import { setup, mount, flush } from "./support/mount.js";
 import { NOW } from "./support/fixture.js";
 import { log, state } from "./support/fake-herdr.js";
 import { byId, click, texts } from "./support/fake-gpui.js";
@@ -154,6 +154,29 @@ test("usage-meter: renders compact Insights row and full-tab Machine Insights da
 
   click(dTree, "dash-reset", dash.cx);
   assert.equal(telemetrySnapshot().rollups.samples, 0);
+});
+
+test("insights: what was cleaned up does not come back when Herdr restarts right after", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  const m = await mount("status-bar");
+  const take = async (cpu) => {
+    m.view.sampler.next = async () => ({ cpu, ram: 40, window: 15 });
+    m.view.readSystem(m.cx);
+    await flush();
+  };
+  const saved = () => JSON.parse(localStorage.getItem("telemetry.v1")).rollups;
+  await take(99);
+  assert.equal(saved().peaks.cpu, 99);
+  t.mock.timers.tick(5_000);
+  await take(98);
+  assert.equal(saved().samples, 1, "saved once a minute");
+  t.mock.timers.tick(5_000);
+  resetTelemetry();
+  await take(20);
+  assert.deepEqual([saved().samples, saved().peaks.cpu], [1, 20]);
+  t.mock.timers.tick(5_000);
+  await take(21);
+  assert.equal(saved().samples, 1, "and then once a minute again");
 });
 
 test("insights: excludes API quota from bottleneck analysis and review prompt (Usage already shows quotas)", () => {

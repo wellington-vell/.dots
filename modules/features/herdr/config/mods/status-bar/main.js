@@ -15,7 +15,7 @@ import { withDefaults, patch, loadSettings, saveSettings } from "./settings.js";
 import { rebuildNixos } from "./lib/nixos.js";
 import { shortcuts } from "./lib/shortcuts.js";
 import { publishTerminals } from "./lib/terminals-feed.js";
-import { hydrateTelemetry, publishReading, recordTelemetry, serializeTelemetry } from "./lib/system-feed.js";
+import { hydrateTelemetry, publishReading, recordTelemetry, serializeTelemetry, telemetrySnapshot } from "./lib/system-feed.js";
 
 // How often to look for a new reading, which is only a file (system.js takes one every 15 seconds).
 const SYSTEM_LOOK_MS = 5_000;
@@ -91,7 +91,8 @@ export default class CcStatus extends View {
       }
       if (published) {
         recordTelemetry(published, agents());
-        if (Date.now() - this.telemetrySavedAt >= 60_000) {
+        // Once cleaned up, at once: a restart would bring the old ones back.
+        if (Date.now() - this.telemetrySavedAt >= 60_000 || telemetrySnapshot().rollups.startedAt > this.telemetrySavedAt) {
           this.telemetrySavedAt = Date.now();
           try { localStorage.setItem("telemetry.v1", JSON.stringify(serializeTelemetry())); } catch {}
         }
