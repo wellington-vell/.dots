@@ -14,6 +14,24 @@ export const GitOps = (Base) => class extends Base {
     this.runGitAction([() => gitPush({ cwd, on, args })], cx);
   }
 
+  // Shows what went wrong, until the next action here or until the branch moves on (branchSeen).
+  fail(text) {
+    this.note = text;
+    this.noteAt = Date.now();
+    this.noteBranch = null;
+  }
+
+  // `state`: the branch as a refresh begun at `started` found it. The first one after the failure is
+  // what it left behind (a pull that can't fast-forward has still fetched); a later one that differs
+  // means it was dealt with, here or in a terminal.
+  branchSeen(state, started) {
+    if (!this.note || started < this.noteAt) return false;
+    if (this.noteBranch === null) this.noteBranch = state;
+    if (this.noteBranch === state) return false;
+    this.note = null;
+    return true;
+  }
+
   // Each step is git's arguments, or a function that runs it and resolves to exec's result.
   runGitAction(steps, cx) {
     if (!this.root || this.busy || !this.context || !this.current(this.context)) return;
@@ -27,7 +45,7 @@ export const GitOps = (Base) => class extends Base {
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         }
       } catch (e) {
-        if (this.current(context)) this.note = String(e);
+        if (this.current(context)) this.fail(String(e));
       } finally {
         this.busy = false;
         this.refresh(cx, true);
@@ -234,7 +252,7 @@ export const GitOps = (Base) => class extends Base {
           this.input.set_value("");
         }
       } catch (e) {
-        if (this.current(context)) this.note = `Commit failed: ${e}`;
+        if (this.current(context)) this.fail(`Commit failed: ${e}`);
       } finally {
         this.busy = false;
         this.refresh(cx, true);

@@ -358,6 +358,7 @@ export default class Changes extends Base {
           const branch = refRes?.code === 0 ? (refRes.stdout.trim() || null) : null;
           const nextSig = `bare\0${bareRoot}\0${headHash ?? ""}\0${branch ?? ""}`;
           const bareChanged = nextSig !== this.statusSig;
+          if (this.branchSeen(nextSig, started)) changed = true;
           if (bareChanged || !this.root || !this.isBare) {
             this.statusSig = nextSig;
             this.root = bareRoot;
@@ -401,6 +402,7 @@ export default class Changes extends Base {
 
         const nextSig = `${root}\0${statusRes.stdout}`;
         const statusChanged = nextSig !== this.statusSig;
+        if (this.branchSeen(statusRes.stdout.split("\0").filter((l) => l.startsWith("# branch.")).join("\n"), started)) changed = true;
         if (statusChanged || !this.root) {
           this.statusSig = nextSig;
           changed = true;

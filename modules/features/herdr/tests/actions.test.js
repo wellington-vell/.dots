@@ -1637,3 +1637,26 @@ test("files-panel: a bare hub nests files by the settings of the worktree on its
   assert.equal(byId(tree, "file-main/turbo.json"), undefined, "turbo.json should be folded under package.json");
   assert.ok(byId(tree, "file-main/README.md"), "another worktree's patterns must not apply");
 });
+
+test("changes-panel: a failed pull's error stays until the branch moves on", async () => {
+  let ab = "+2 -0", files = "", oid = "a".repeat(40);
+  const exec = async (cmd, args) => {
+    if (cmd !== "git") return { code: 1, stdout: "", stderr: "" };
+    if (args.includes("--show-toplevel")) return { code: 0, stdout: "/src/r\n", stderr: "" };
+    if (args.includes("pull")) { ab = "+2 -3"; return { code: 128, stdout: "", stderr: "fatal: Not possible to fast-forward, aborting." }; }
+    if (args.includes("status")) return { code: 0, stdout: `# branch.oid ${oid}\0# branch.head main\0# branch.upstream origin/main\0# branch.ab ${ab}\0${files}`, stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const m = await mount("changes-panel", { over: { exec } }), v = m.view;
+  const again = async () => { v.refresh(m.cx, true); await flush(); };
+  await again();
+  v.pull(m.cx);
+  await flush();
+  assert.match(v.note, /Not possible to fast-forward/, "what the pull fetched does not hide its error");
+  files = "? new.txt\0";
+  await again();
+  assert.ok(v.note, "nor does an edited file");
+  ab = "+2 -0"; oid = "b".repeat(40);
+  await again();
+  assert.equal(v.note, null, "rebased in a terminal");
+});
