@@ -56,6 +56,7 @@
         python3
         uv
         just
+        openssl
         # Required by the Rust `clang` crate (https://docs.rs/clang/latest/clang/)
         # via `clang-sys`: needs `libclang.so` at build/run time.
         clang
