@@ -26,6 +26,21 @@ export default class Pane extends View {
     this.hovered = false;
     this.drag = null;
     this.lastDragEndAt = 0;
+    this.copiedTerminal = null;
+    this.copiedSeq = 0;
+  }
+
+  copyTerminal(addr, cx) {
+    if (!addr) return;
+    cx.write_to_clipboard(addr);
+    const seq = ++this.copiedSeq;
+    this.copiedTerminal = addr;
+    cx.notify();
+    cx.timer.after(1200, (cx2) => {
+      if (this.copiedSeq !== seq) return;
+      this.copiedTerminal = null;
+      cx2.notify();
+    });
   }
 
   close() {
@@ -176,6 +191,33 @@ export default class Pane extends View {
           .when(canDetach, (el) => el.child(grip))
           .when(Boolean(pic), (el) => el.child(pic))
           .child(div().flex_none().truncate().max_w(260).font_medium().text_color(t.foreground).child(name))
+          .when(Boolean(p.terminal), (el) => {
+            const copied = this.copiedTerminal === p.terminal;
+            return el.child(
+              div()
+                .id(`ph-id-${pane}`)
+                .flex_none()
+                .px(5)
+                .h(18)
+                .flex()
+                .items_center()
+                .rounded(4)
+                .cursor_pointer()
+                .font_family("JetBrains Mono")
+                .text_size(10.5)
+                .bg(copied ? t.done + "22" : t.raised)
+                .text_color(copied ? t.done : t.dim)
+                .hover((s) => s.bg(copied ? t.done + "22" : t.hover).text_color(copied ? t.done : t.foreground))
+                .tooltip(copied ? `Copied ${p.terminal}` : `Click to copy ${p.terminal}`)
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.copyTerminal(p.terminal, cx);
+                })
+                .child(copied ? "copied" : p.terminal),
+            );
+          })
           .child(
             div()
               .flex_1()

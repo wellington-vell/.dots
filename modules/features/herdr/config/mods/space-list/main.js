@@ -13,7 +13,7 @@ import { cleanAgentTitle, liveRecords, relatedTerminals } from "./lib/terminals-
 import { narrow } from "./lib/layout-feed.js";
 import { MARK, normPath, appearanceKey, loadAppearances, hydrateAppearances, getSpaceAppearance, getAutoIcons, setAutoIcon, scanProjectIcons, materializeIcon, renderSpaceMark } from "./icons.js";
 import { SpaceContextMenu, SpaceIconPicker } from "./picker.js";
-import { pinKey, recordTooltip, kidStatus, where, spacePullRequest, duration, prLook, place, agentProgramIcon, sameAgentOver } from "./look.js";
+import { pinKey, recordTooltip, kidStatus, where, spacePullRequest, duration, prLook, place, agentProgramIcon, sameAgentOver, shortAddress } from "./look.js";
 import { GitProbe } from "./git-probe.js";
 import { Rail } from "./rail.js";
 
@@ -184,6 +184,8 @@ export default class Spaces extends Base {
     this.watchTimers = new Map(); // repo -> debounce seq
     this.foldedAgents = new Set();
     this.foldableAgents = [];
+    this.copiedAddr = null;
+    this.copiedAddrSeq = 0;
     try {
       this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
       if (!this.reconnecting || typeof this.reconnecting !== "object" || Array.isArray(this.reconnecting)) this.reconnecting = {};
@@ -645,6 +647,10 @@ export default class Spaces extends Base {
     this.trackAgents(rawAgents, now);
     const listed = new Map(rawAgents.map((a) => [a.address, a.status]));
     const related = relatedTerminals();
+    const termNameByAddr = new Map();
+    for (const k of related) {
+      if (k.state === "live" && k.name) termNameByAddr.set(k.address, k.name);
+    }
     const children = liveChildren(related);
     const records = liveRecordChildren(related);
     const shownAgent = focused()?.agent ?? null;
@@ -692,7 +698,7 @@ export default class Spaces extends Base {
     // The agents "Fold all" acts on: those with something listed under them.
     this.foldableAgents = topAgents.filter((a) => subsOf(a.address).length > 0).map((a) => a.address);
 
-    return { listed, children, records, subsOf, shownAgent, pinnedAgents, bySpace, machineBySpace, labelOf };
+    return { listed, children, records, termNameByAddr, subsOf, shownAgent, pinnedAgents, bySpace, machineBySpace, labelOf };
   }
 
   // Folds every agent's list, or opens them all again when none is left open.
@@ -868,6 +874,52 @@ export default class Spaces extends Base {
     this.reorderPinnedAgents(src.address, null, false, currentPinned);
   }
 
+  copyAddress(addr, cx) {
+    if (!addr) return;
+    cx.write_to_clipboard(addr);
+    const seq = ++this.copiedAddrSeq;
+    this.copiedAddr = addr;
+    cx.notify();
+    cx.timer.after(1200, (cx2) => {
+      if (this.copiedAddrSeq !== seq) return;
+      this.copiedAddr = null;
+      cx2.notify();
+    });
+  }
+
+  agentIdBadge(t, id, addr, { label = null, name = null, compact = false, maxW = null } = {}) {
+    const copied = this.copiedAddr === addr;
+    const shown = label || addr;
+    const tip = copied
+      ? `Copied ${addr}`
+      : name && name !== addr
+        ? `${addr} (${name}) · Click to copy`
+        : `Click to copy ${addr}`;
+    const text = copied ? "copied" : shown;
+    return div()
+      .id(id)
+      .flex_none()
+      .px(compact ? 3 : 4)
+      .h(compact ? 16 : 17)
+      .flex()
+      .items_center()
+      .rounded(4)
+      .cursor_pointer()
+      .font_family("JetBrains Mono")
+      .text_size(compact ? 9.5 : 10)
+      .when(Boolean(maxW), (el) => el.max_w(maxW))
+      .when(copied, (el) => el.bg(t.done + "22").text_color(t.done))
+      .when(!copied, (el) => el.text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground)))
+      .tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        this.copyAddress(addr, cx);
+      })
+      .child(maxW ? div().min_w(0).truncate().child(text) : text);
+  }
+
   subAgentRow(t, s, indentPx, listed, shownAgent) {
     const k = s.t;
     const isRecord = k.kind === "record";
@@ -875,6 +927,8 @@ export default class Spaces extends Base {
     const pic = k.program?.icon ? agentProgramIcon(k.program, 13, isRecord ? t.dim : t.foreground, t.dim) : null;
     const on = !isRecord && k.address === shownAgent;
     const tip = isRecord ? recordTooltip(k, st) : null;
+    const subLabel = k.name || k.template || k.program?.name || k.address;
+    const showAddr = !isRecord && Boolean(k.address) && subLabel !== k.address;
     return h_flex()
       .id(`sub-${k.address}`)
       .pl(indentPx + 14)
@@ -897,7 +951,14 @@ export default class Spaces extends Base {
         .when(Boolean(l), (el) => el.border_l(1.5).border_color(t.input))
         .when(l === "└" || l === "├", (el) => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), (el) => el.child(div().mr(7).child(pic)))
-      .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
+      .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(subLabel))
+      .when(showAddr, (el) => el.child(
+        this.agentIdBadge(t, `sub-id-${k.address}`, k.address, {
+          label: shortAddress(k.address),
+          name: k.name || null,
+          compact: true,
+        }).ml(4).mr(3),
+      ))
       .when(isRecord && k.progress != null, (el) => el.child(div().flex_none().mr(4).text_size(10.5).text_color(t.dim).child(`${k.progress}%`)))
       .child(this.agentStatusBadge(t, st, true));
   }
@@ -910,7 +971,6 @@ export default class Spaces extends Base {
     const idle = a.status === "idle" && !a.focused;
     const isPinned = Boolean(a.pinned);
     const spaceMachine = ctx.machineBySpace.get(a.space) ?? (a.address.includes("/") ? a.address.split("/")[0] : null);
-    const machine = showSpace && a.address.includes("/") ? a.address.split("/")[0] : null;
     const pic = agentProgramIcon(a.program, 14, t.foreground, t.dim);
     const draggingAgent = this.pressedAgent !== null;
     const isDraggedAway = draggingAgent
@@ -1072,7 +1132,13 @@ export default class Spaces extends Base {
           .child(div().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(name))
           .when(Boolean(extra), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${extra}`))),
       )
-      .when(Boolean(machine), (el) => el.child(div().text_size(10).text_color(t.dim).child(machine)))
+      .when(Boolean(a.address), (el) => el.child(
+        this.agentIdBadge(t, `ag-id-${a.address}`, a.address, {
+          label: showSpace ? a.address : shortAddress(a.address),
+          name: ctx.termNameByAddr.get(a.address) ?? null,
+          maxW: showSpace && a.address.includes("/") ? 88 : null,
+        }),
+      ))
       .when(subs.length > 0, (el) => el.child(foldBtn()))
       .when(hovered, (el) => el.child(pinBtn))
       .when(!hovered && Boolean(when), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(duration(now - when))))

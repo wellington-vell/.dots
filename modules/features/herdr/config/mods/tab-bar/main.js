@@ -235,6 +235,7 @@ function buildTabHierarchy(shown, allPanes, allTerms, allAgents, issues, focusSt
       n.tabId,
       {
         index: n.index,
+        leadAddr: n.leadAddr,
         name: n.name,
         icon: n.icon,
         tint: n.tint,
@@ -915,7 +916,8 @@ export default class Tabs extends View {
         descendantCount > 0 ? `${descendantCount} ${descendantCount === 1 ? "subagent" : "subagents"}` : null,
         shellCount > 0 ? `${shellCount} ${shellCount === 1 ? "shell" : "shells"}` : null,
       ].filter(Boolean).join(" · ");
-      const tipBase = `${pathText}${issue ? ` · ${issue}` : ""}${countText ? ` · ${countText}` : ""}`;
+      const idTag = node.leadAddr ? ` [${node.leadAddr}]` : "";
+      const tipBase = `${pathText}${idTag}${issue ? ` · ${issue}` : ""}${countText ? ` · ${countText}` : ""}`;
       const tabTip = tipWithKey(tipBase, index <= 9 ? `tab.select:${index}` : null);
       const isDragged = this.dragging && this.pressed === c.id;
       const dropSide = (this.dragging && this.drop?.tabId === c.id)
@@ -972,9 +974,10 @@ export default class Tabs extends View {
 
     const renderSubPill = (node, { depth = 1 } = {}) => {
       const isRecord = node.kind === "record";
+      const idTag = node.address && node.name !== node.address ? ` [${node.address}]` : "";
       const tip = isRecord
         ? [node.breadcrumb.join(" › "), node.detail, node.progress != null ? `${node.progress}%` : null].filter(Boolean).join(" · ")
-        : `${node.breadcrumb.join(" › ")} · Click to peek`;
+        : `${node.breadcrumb.join(" › ")}${idTag} · Click to peek`;
       const pillH = depth >= 2 ? 22 : 24;
       const iconSize = 12;
       const statusEl = renderStatus(node.status, true);

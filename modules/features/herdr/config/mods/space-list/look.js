@@ -23,6 +23,7 @@ export function place(s, ps) {
 
 export const where = (s, ps) => JSON.stringify([s.machine ?? null, normPath(place(s, ps))]);
 export const pinKey = (machine, folder) => JSON.stringify([machine ?? null, normPath(folder)]);
+export const shortAddress = (addr) => (addr && addr.includes("/") ? addr.slice(addr.indexOf("/") + 1) : (addr ?? ""));
 export const RAIL_SAYS = { working: "working", blocked: "needs you", done: "done", idle: "idle" };
 
 export function duration(ms) {

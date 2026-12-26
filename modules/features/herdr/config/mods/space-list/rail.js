@@ -9,7 +9,7 @@ import { toggleSidebar } from "./lib/layout-feed.js";
 import { shortcuts } from "./lib/shortcuts.js";
 import { wheelStep } from "./lib/wheel-step.js";
 import { getSpaceAppearance, getAutoIcons, renderSpaceMark } from "./icons.js";
-import { recordTooltip, kidStatus, RAIL_SAYS, duration, pinKey, prLook, spacePullRequest, agentProgramIcon, sameAgentOver } from "./look.js";
+import { recordTooltip, kidStatus, RAIL_SAYS, duration, pinKey, prLook, spacePullRequest, agentProgramIcon, sameAgentOver, shortAddress } from "./look.js";
 
 const STACK_RANK = { blocked: 4, working: 3, done: 2, idle: 1 };
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -187,7 +187,7 @@ export const Rail = (Base) => class extends Base {
       .cursor_pointer()
       .when(a.focused, (el) => el.bg(t.selected))
       .when(!a.focused, (el) => el.hover((s) => s.bg(t.hover)))
-      .tooltip(`${titleText} · ${statusText}${whereMachine}`)
+      .tooltip(`${titleText} (${a.address}) · ${statusText}${whereMachine}`)
       .on_click(() => run("pane.focus", { pane: a.pane }))
       .child(
         div()
@@ -517,6 +517,13 @@ export const Rail = (Base) => class extends Base {
           })
           .child(div().flex_none().when(idle, (el) => el.opacity(0.82)).child(pic))
           .child(div().flex_1().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(label))
+          .when(Boolean(a.address), (el) => el.child(
+            this.agentIdBadge(t, `rail-hc-ag-id-${a.address}`, a.address, {
+              label: shortAddress(a.address),
+              name: ctx.termNameByAddr.get(a.address) ?? null,
+              compact: true,
+            }),
+          ))
           .when(Boolean(when), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(duration(now - when))))
           .child(this.agentStatusBadge(t, a.status, true)),
       );
@@ -529,6 +536,8 @@ export const Rail = (Base) => class extends Base {
         const isSubPreview = activePreview && !on && k.address === activeAddr;
         const subPic = k.program?.icon ? agentProgramIcon(k.program, 12, isRecord ? t.dim : t.foreground, t.dim) : null;
         const tip = isRecord ? recordTooltip(k, st) : null;
+        const subLabel = k.name || k.template || k.program?.name || k.address;
+        const showSubAddr = !isRecord && Boolean(k.address) && subLabel !== k.address;
         cardRows.push(
           h_flex()
             .id(`rail-hc-sub-${k.address}`)
@@ -557,7 +566,14 @@ export const Rail = (Base) => class extends Base {
               .when(Boolean(l), (el) => el.border_l(1.5).border_color(t.input))
               .when(l === "└" || l === "├", (el) => el.border_b(1.5).rounded_bl(6))))
             .when(Boolean(subPic), (el) => el.child(div().mr(6).child(subPic)))
-            .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
+            .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(subLabel))
+            .when(showSubAddr, (el) => el.child(
+              this.agentIdBadge(t, `rail-hc-sub-id-${k.address}`, k.address, {
+                label: shortAddress(k.address),
+                name: k.name || null,
+                compact: true,
+              }).ml(4).mr(2),
+            ))
             .when(isRecord && k.progress != null, (el) => el.child(div().flex_none().mr(4).text_size(10).text_color(t.dim).child(`${k.progress}%`)))
             .child(this.agentStatusBadge(t, st, true)),
         );

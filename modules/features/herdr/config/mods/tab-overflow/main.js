@@ -42,6 +42,7 @@ export default class TabList extends View {
         .when(depth > 0, (el) => el.child(div().text_size(11).text_color(t.dim).child("└")))
         .when(Boolean(c.icon), el => el.child(c.tint ? svg(c.icon).size(14).flex_none().text_color(t.muted) : image(c.icon).size(14).flex_none()))
         .child(div().flex_1().min_w(0).truncate().child(c.name))
+        .when(Boolean(c.leadAddr), el => el.child(div().flex_none().font_family("JetBrains Mono").text_size(10.5).text_color(t.dim).child(c.leadAddr)))
         .when(Boolean(c.issue), el => el.child(div().flex_none().text_size(11).text_color(t.accent).child(c.issue)))
         .when(Boolean(STATUS[c.status]), el => el.child(div().flex_none().text_size(11).text_color(t[c.status]).child(STATUS[c.status])))
         .child(div().id(`tl-close-${c.id}`).flex_none().p(3).rounded(4).text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip(`Close ${c.name}`)

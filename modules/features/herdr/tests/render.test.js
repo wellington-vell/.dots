@@ -263,6 +263,116 @@ test("image-strip: collapses into a stack that fans out, and closes into a butto
   assert.ok(byId(m.render(), "image-strip-root"));
 });
 
+test("space-list: shows copyable terminal addresses for agents and sub-agents without replacing titles", async () => {
+  const over = workspace({ spaceCount: 1, agentCount: 2, finished: 0 });
+  over.terminals[0].parent = null;
+  over.terminals[1].parent = null;
+  over.terminals.push({
+    ...over.terminals[0],
+    address: "t9",
+    parent: "t1",
+    name: "thread-proofs",
+    status: "working",
+  });
+  over.terminals[0].records = { bg1: { state: "working", title: "Run build", app: "claude-code" } };
+  const { render, cx, advance } = await mount("space-list", { over });
+  const tree = render();
+
+  // Top-level agent keeps its tab title alongside its clickable address badge.
+  const agRow = byId(tree, "ag-t1");
+  assert.ok(texts({ $: agRow }).includes("task 0"));
+  assert.deepEqual(texts({ $: byId(tree, "ag-id-t1") }), ["t1"]);
+
+  // Clicking the badge copies the address without focusing the pane, then reverts after 1.2s.
+  log.run.length = 0;
+  click(tree, "ag-id-t1", cx);
+  assert.equal(cx.clipboard, "t1");
+  assert.equal(log.run.length, 0);
+  assert.deepEqual(texts({ $: byId(render(), "ag-id-t1") }), ["copied"]);
+  await advance(1300);
+  assert.deepEqual(texts({ $: byId(render(), "ag-id-t1") }), ["t1"]);
+
+  // Sub-agent shows both its --name label and its address badge; clicking copies without peeking.
+  const subRow = byId(tree, "sub-t9");
+  assert.ok(texts({ $: subRow }).includes("thread-proofs"));
+  assert.deepEqual(texts({ $: byId(tree, "sub-id-t9") }), ["t9"]);
+  log.overlays.length = 0;
+  click(tree, "sub-id-t9", cx);
+  assert.equal(cx.clipboard, "t9");
+  assert.equal(log.overlays.length, 0);
+
+  // Background shell records do not get a fake terminal ID badge.
+  assert.equal(byId(tree, "sub-id-t1:rec:bg1"), undefined);
+
+  // Collapsed rail hover card also shows copyable IDs for agents and sub-agents.
+  await advance(1300);
+  state.shared["hub.sidebar.hiding"] = { narrow: true };
+  const rail = render();
+  const hc = [...walk(rail)].find((n) => n.tag === "hover_card" && n.args[0] === "rail-stack-hc-sp0");
+  const content = called(hc, "content")[0]?.[0];
+  assert.deepEqual(texts({ $: byId(content, "rail-hc-ag-id-t1") }), ["t1"]);
+  assert.deepEqual(texts({ $: byId(content, "rail-hc-sub-id-t9") }), ["t9"]);
+  click(content, "rail-hc-sub-id-t9", cx);
+  assert.equal(cx.clipboard, "t9");
+});
+
+test("space-list: remote agent badges display short ID under machine group and copy full address", async () => {
+  const over = workspace({ spaceCount: 1, agentCount: 1, finished: 0 });
+  over.spaces[0].machine = "vps";
+  over.agents[0].address = "vps/t7";
+  over.panes[0].terminal = "vps/t7";
+  over.terminals[0].address = "vps/t7";
+  over.machines = [{ name: null, layout: "ready" }, { name: "vps", layout: "ready" }];
+  const { render, cx, advance } = await mount("space-list", { over });
+  let tree = render();
+  assert.deepEqual(texts({ $: byId(tree, "ag-id-vps/t7") }), ["t7"]);
+  click(tree, "ag-id-vps/t7", cx);
+  assert.equal(cx.clipboard, "vps/t7");
+
+  // When pinned (after copied state clears), the badge shows the full machine/id address.
+  await advance(1300);
+  state.agents = [{ ...state.agents[0], pinned: true }];
+  tree = render();
+  assert.deepEqual(texts({ $: byId(tree, "ag-id-vps/t7") }), ["vps/t7"]);
+});
+
+test("pane-header: shows clickable terminal address for terminal panes and hides it for mod panes", async () => {
+  const { render, cx, advance } = await mount("pane-header", { props: { pane: "p0" } });
+  const tree = render();
+  assert.ok(texts(tree).includes("Claude Code"));
+  assert.deepEqual(texts({ $: byId(tree, "ph-id-p0") }), ["t1"]);
+  log.run.length = 0;
+  click(tree, "ph-id-p0", cx);
+  assert.equal(cx.clipboard, "t1");
+  assert.equal(log.run.length, 0);
+  assert.deepEqual(texts({ $: byId(render(), "ph-id-p0") }), ["copied"]);
+  await advance(1300);
+  assert.deepEqual(texts({ $: byId(render(), "ph-id-p0") }), ["t1"]);
+
+  // Mod panes have terminal: null and must not show an address pill.
+  const modPane = { pane: "pm1", terminal: null, mod: "github-view", tab: "tb0", title: "PR #7", name: null, cwd: null, branch: null, status: null, app: null, program: null, focused: true, zoomed: false, movable: false, program_background: null };
+  const m2 = await mount("pane-header", { props: { pane: "pm1" }, over: { panes: [modPane] } });
+  assert.equal(byId(m2.render(), "ph-id-pm1"), undefined);
+});
+
+test("tab-bar and tab-overflow: surface terminal addresses in tooltips and overflow rows", async () => {
+  const over = workspace({ spaceCount: 1, agentCount: 1, finished: 0 });
+  over.terminals.push({ ...over.terminals[0], address: "t9", parent: "t1", name: "thread-proofs", status: "working" });
+  const tb = await mount("tab-bar", { over });
+  const drawn = tb.render();
+  const tabTip = called(byId(drawn, "tab-tb0"), "tooltip")[0]?.[0] ?? "";
+  const subTip = called(byId(drawn, "subtab-t9"), "tooltip")[0]?.[0] ?? "";
+  assert.ok(tabTip.includes("[t1]"), tabTip);
+  assert.ok(subTip.includes("[t9]"), subTip);
+
+  const ov = await mount("tab-overflow", {
+    over,
+    props: { overlay: "o1", tabs: { tb0: { index: 1, name: "task 0", leadAddr: "t1", hidden: true, order: 0 } } },
+  });
+  const ovTexts = texts(ov.render());
+  assert.ok(ovTexts.includes("task 0") && ovTexts.includes("t1"));
+});
+
 test("space-list: a sub-agent without a pane opens in a popup that has its own image strip", async () => {
   const over = workspace({ spaceCount: 1, agentCount: 1, finished: 0 });
   over.terminals.push({ ...over.terminals[0], address: "t9", parent: "t1", status: "working" });
