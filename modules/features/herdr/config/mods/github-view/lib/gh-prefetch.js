@@ -1,1 +1,0 @@
-../../../../lib/gh-prefetch.js

@@ -1,1 +1,0 @@
-../../../../lib/published.js

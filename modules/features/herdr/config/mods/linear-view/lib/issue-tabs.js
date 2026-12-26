@@ -1,1 +1,0 @@
-../../../../lib/issue-tabs.js

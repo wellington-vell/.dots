@@ -1,1 +1,0 @@
-../../../../lib/shortcuts.js

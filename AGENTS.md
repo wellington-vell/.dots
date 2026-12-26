@@ -257,38 +257,3 @@ sudo nixos-rebuild switch --flake .#alpha
 
 `nix flake check` may print `unknown flake output 'modules'`; that is expected — the
 dendritic `flake.modules` grouping also gets published as a flake output. Harmless.
-
-### Herdr mods
-
-From `modules/features/herdr` (the system build runs the first three as well):
-
-```console
-herdr-sync --lint
-node --import ./tests/support/register.js --test tests/*.test.js
-python3 tests/test_tools.py
-python3 tools/herdr-bench.py
-```
-
-A mod redraws when anything it has ever read changes: one read, even in a handler, subscribes it
-until it is reloaded. A changed `setShared()` redraws every mod; an unchanged one is free. Each
-read (`panes()`, `shared()`, `keys()`, …) also copies the whole value, so:
-
-- in `render()`, read once and pass it on; use `lib/published.js` for large shared values
-- don't read `layout()` (it changes at each step of a panel's animation) or `terminals()` (any
-  title): `lib/layout-feed.js` has `layoutNow()`, `narrow()` and `panelHidden()`, which tab-bar
-  publishes, and `lib/terminals-feed.js` has `relatedTerminals()`, which status-bar does
-
-`exec()` and `hc()` fork the whole app, which stalls its window for 25-30 ms per program once it is large,
-one after the other. So read local files with `fs/promises` (home folder only), ask git only when a ref moved
-(`track()` in space-list), and start several programs from one shell (`execGhAll()` in `lib/gh-client.js`).
-What is read again and again takes one program that stays and leaves its readings in a file (`status-bar/system.js`).
-`tests/spawns.test.js` counts them.
-
-Mods don't open one another's insides or write one another's keys. What several need is in `lib/`: git
-(`git.js`, `git-sync.js`), GitHub (`gh-client.js` runs `gh`, `github-store.js` passes on edits, pins
-and refreshes), agents (`agent-launcher.js`), and one small file per contract between two mods
-(`pane-drag.js`, `chat-bar-api.js`). A lib may import another; `herdr-sync --lint` says which links a
-mod lacks. A mod too big for one file is split in class mixins, put together in its `main.js`.
-
-`tests/render.test.js` and `tests/feeds.test.js` enforce this, and `herdr-bench.py` times it in
-Herdr's own engine.

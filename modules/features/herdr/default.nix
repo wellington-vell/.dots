@@ -1,6 +1,6 @@
 {
   # Herdr: desktop app for terminals and coding agents (https://herdr.dev).
-  # This file packages the programs; home.nix deploys the interface (config/).
+  # This file packages the programs; custom config lives in ~/.secrets.
   # Upstream only ships a curl|sh installer into ~/.local; wrap its prebuilt
   # tarballs instead. The app is the GUI; herdr-core (`hc`) is the runtime
   # that keeps terminals alive, found via /run/current-system/sw/bin.
