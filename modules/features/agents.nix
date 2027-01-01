@@ -68,10 +68,10 @@
       # `agent` makes Herdr list Cursor next to Grok. Bump from https://x.ai/cli/unified/latest
       # and https://x.ai/cli/unified/agent-host-<ver>-linux-x86_64.sha256.
       grokBuild = unstable.grok-build.overrideAttrs (old: rec {
-        version = "2.0.25";
+        version = "2.0.31";
         src = pkgs.fetchurl {
           url = "https://x.ai/cli/unified/agent-host-${version}-linux-x86_64";
-          hash = "sha256-vqtVh02ADQwSlG80nyUI6Dxkz0dzwD83dhHa/PMOb28=";
+          hash = "sha256-CW3MJsYlx0XcBFdhtcowJcLJW5VPBJrx3ktK9uxih/w=";
         };
         dontStrip = true;
         # After the install check, which insists on the `agent` link.
@@ -84,10 +84,10 @@
       # https://downloads.claude.ai/claude-code-releases/<ver>/manifest.zst.json
       claudeCode = unstable.claude-code.override {
         manifest = {
-          version = "2.1.357";
+          version = "2.1.358";
           platforms.linux-x64 = {
             binary = "claude.zst";
-            checksum = "c81b613497998c45b2e87dfb0416a35aefbe0656a7401a05b98d4b108032d2df";
+            checksum = "b6c7bb2d1f4e027908d26d995486368c4e28b394a9f2534d3dadfbc1660b3612";
           };
         };
       };
@@ -118,10 +118,10 @@
       # Bump from
       # https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json
       antigravityCli = unstable.antigravity-cli.overrideAttrs (old: {
-        version = "1.6.3";
+        version = "1.6.7";
         src = pkgs.fetchurl {
-          url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.3-6436761342181376/linux-x64/cli_linux_x64.tar.gz";
-          hash = "sha512-9UAH73qq/qNlNUWXgMRFD4a/N8QCUDqH2IA2NkVADqtj/aGfzy3rVeRRu/kBlo7OFZDmSKkeQ746wHIxTOEQTw==";
+          url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.7-6098544143237120/linux-x64/cli_linux_x64.tar.gz";
+          hash = "sha512-LeIVUNjuv5iyHnxbu0MNrezj3GahrgIcqz/uqy/kK3b8Vyn0RvTXFY9kUiUDS3hGXcvbzaS3yrIFAHRN5Y+6aw==";
         };
         # Store paths are read-only, so the background self-updater can never
         # replace the binary; disable it instead of letting it fail on every run.
